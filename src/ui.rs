@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::{App, Focus, Role};
+use crate::art::ArtSize;
 use crate::enrage::{self, MODE_NAME};
 use crate::icons::{self, Icon};
 use crate::interact;
@@ -312,8 +313,9 @@ fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     render_input(frame, input_area, app, focused, input_rows);
 }
 
-/// Centered first-run card: dragon title, the Ctrl+N call to action and key hints.
-fn render_welcome(frame: &mut Frame, area: Rect, app: &App) {
+/// Lines of the welcome card's text. `tour` includes the F2 and Tab hints;
+/// they are the first to go when the area is too short for the card.
+fn welcome_text(app: &App, tour: bool) -> Vec<Line<'static>> {
     let key = |k: &str| {
         Span::styled(
             format!("{k:<7}"),
@@ -353,21 +355,46 @@ fn render_welcome(frame: &mut Frame, area: Rect, app: &App) {
         ])
         .alignment(Alignment::Center),
         Line::default(),
-        hint("F2", "ajustes"),
-        hint("Tab", "cambiar foco"),
     ];
+    if tour {
+        lines.push(hint("F2", "ajustes"));
+        lines.push(hint("Tab", "cambiar foco"));
+    }
     if app.enrage.is_some() {
         lines.push(hint("E", &format!("modo {MODE_NAME}")));
     }
     lines.push(hint("q", "salir"));
-    if crate::art::full_art_fits(area.height, lines.len() + 1) {
-        let mut art: Vec<Line<'static>> = crate::art::art_lines()
-            .into_iter()
-            .map(|l| l.alignment(Alignment::Center))
-            .collect();
-        art.push(Line::default());
-        art.extend(lines);
-        lines = art;
+    lines
+}
+
+/// Centered first-run card: dragon title, the Ctrl+N call to action and key hints.
+///
+/// The biggest dragon that fits is shown above the text. When even the compact
+/// dragon does not fit, the F2/Tab hints go first, then the title block; the
+/// Ctrl+N call to action stays.
+fn render_welcome(frame: &mut Frame, area: Rect, app: &App) {
+    let mut lines = welcome_text(app, true);
+    let area_height = usize::from(area.height);
+    let art = match crate::art::pick(area.height, lines.len()) {
+        ArtSize::Full => Some(crate::art::art_lines()),
+        ArtSize::Small => Some(crate::art::small_art_lines()),
+        ArtSize::None => None,
+    };
+    match art {
+        Some(mut with_art) => {
+            with_art.push(Line::default());
+            with_art.extend(lines);
+            lines = with_art;
+        }
+        None => {
+            if lines.len() > area_height {
+                lines = welcome_text(app, false);
+            }
+            if lines.len() > area_height {
+                // Keep the prompt line (the Ctrl+N hint) and the rest below it.
+                lines.drain(..3);
+            }
+        }
     }
 
     let card_height = (lines.len() as u16).min(area.height);
@@ -739,9 +766,45 @@ mod tests {
             assert!(tall.contains('█'), "full art on tall screens");
             assert!(tall.contains("DRAGON TUI"));
             let short = buffer_text(&render_height(&App::new(), 20));
-            assert!(!short.contains('█'), "short card has no art");
+            assert!(!short.contains('█'), "short card has no full art");
             assert!(short.contains("DRAGON TUI"));
             assert!(!short.contains('♨') && !tall.contains('♨'));
+        });
+    }
+
+    fn has_block_art(text: &str) -> bool {
+        text.contains('▀') || text.contains('▄') || text.contains('█')
+    }
+
+    #[test]
+    fn welcome_shows_small_art_on_normal_terminals() {
+        crate::icons::with_ascii(false, || {
+            let text = buffer_text(&render_height(&App::new(), 30));
+            assert!(has_block_art(&text), "compact art on a 30-row terminal");
+            assert!(text.contains(WELCOME_HINT));
+            assert!(text.contains("DRAGON TUI"));
+            assert!(text.contains("F2"), "hints stay when the compact art fits");
+        });
+    }
+
+    #[test]
+    fn welcome_keeps_ctrl_n_hint_on_very_short_areas() {
+        crate::icons::with_ascii(false, || {
+            let text = buffer_text(&render_height(&App::new(), 12));
+            assert!(!text.contains('█'), "no art when the card is short");
+            assert!(text.contains(WELCOME_HINT), "Ctrl+N hint always shows");
+            assert!(!text.contains("cambiar foco"), "F2/Tab hints go first");
+        });
+    }
+
+    #[test]
+    fn welcome_drops_title_only_as_last_resort() {
+        crate::icons::with_ascii(false, || {
+            // The chat area is the terminal height minus 6 rows, so 9 rows
+            // leaves 3, which fits only the prompt, a blank line and q.
+            let text = buffer_text(&render_height(&App::new(), 9));
+            assert!(text.contains(WELCOME_HINT), "Ctrl+N hint always shows");
+            assert!(!text.contains("DRAGON TUI"), "title goes last");
         });
     }
 
