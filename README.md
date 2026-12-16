@@ -81,10 +81,11 @@ Al abrir un agente del panel (Enter), su vista ocupa las tres columnas y muestra
 
 ### Modo Enrage
 
-Enrage (`src/enrage.rs`) reemplaza el área principal por dos zonas:
+Enrage (`src/enrage.rs`) reemplaza el área principal por tres zonas (más el chat del orquestador a la derecha):
 
 - **Pipeline** (arriba): las features de un flujo de trabajo en cuatro columnas, *Refinar*, *Implementar*, *Testear* y *Desplegar*, con el estado de cada tarjeta.
-- **Paneles por rol** (abajo): un panel por rol (*Orquestador*, *Refinador*, *Programador*, *Tester* y *Desplegador*). Cada rol agrupa sus instancias de agente; el Orquestador es único, los demás admiten varias.
+- **Visor** (abajo, `src/enrage_viewer.rs`): barra de tabs donde cada tab es la sesión en vivo de un agente (detalle, transcripción y entrada de texto) o un archivo de solo lectura (números de línea, scroll, límite de 1 MB con aviso, binarios rechazados, solo rutas dentro del proyecto). El orquestador no se duplica en el visor.
+- **Resumen por rol** (cabecera): una línea compacta con las instancias vivas por rol (*Refinador*, *Programador*, *Tester*, *Desplegador*); el Orquestador es único y los demás admiten varias instancias.
 
 Enrage solo está disponible si el directorio desde el que se lanza dragon-tui contiene un flujo de features reconocible. La app lo vigila y actualiza el pipeline cuando cambia el estado. Desde Enrage se pueden crear instancias de cualquiera de los cinco agentes, escribirles, interrumpirlas, reanudarlas, cerrarlas y asignarles la tarjeta seleccionada del pipeline. La lectura del flujo es de solo lectura: la app no escribe en el proyecto.
 
@@ -100,7 +101,7 @@ Enrage solo está disponible si el directorio desde el que se lanza dragon-tui c
   +-------------+                            |  conversacion        |
         |   ^                                +----------+-----------+
         |   |                                           |
-        |   +-- Enrage: pipeline + paneles por rol      | AgentAdapter
+        |   +-- Enrage: pipeline + visor                | AgentAdapter
         |                                               v
         v                                  Strata | Claude Code | Codex | Pi | Opencode
   %APPDATA%\dragon-tui\<id>.jsonl          (cada uno habla con su CLI o servidor)
@@ -237,23 +238,26 @@ Verificados contra `src/app.rs`, `src/interact.rs`, `src/dialog.rs`, `src/panels
 
 ### Enrage
 
-Con el foco en el pipeline o en un panel de rol:
+Con el foco en el pipeline, el visor o el orquestador:
 
 | Tecla | Acción |
 |---|---|
-| `Tab` / `Shift+Tab` | Cambiar entre el pipeline y los paneles de rol. |
-| `Izquierda` / `Derecha` | En el pipeline: cambiar de columna. En un panel de rol: cambiar de instancia. |
-| `Arriba` / `Abajo` | En el pipeline: cambiar de tarjeta. En un panel de rol: desplazar el contenido. |
-| `[` / `]` o `Ctrl+Izquierda` / `Ctrl+Derecha` | Cambiar la instancia del panel de rol enfocado. |
+| `Tab` / `Shift+Tab` | Cambiar el foco: pipeline, visor, orquestador. |
+| `Izquierda` / `Derecha` | En el pipeline: cambiar de columna. |
+| `Arriba` / `Abajo` | En el pipeline: cambiar de tarjeta. En el visor con un archivo: desplazar (también `PgUp`, `PgDn`, `Inicio`, `Fin`). |
+| `[` / `]` o `Ctrl+Izquierda` / `Ctrl+Derecha` | Con el visor enfocado: cambiar de tab. Desde el pipeline: recorrer los agentes y abrir su tab. |
+| `v` | En el pipeline: abrir el archivo de la feature de la tarjeta como tab del visor. |
+| `Ctrl+O` | Pedir una ruta (relativa al proyecto) y abrirla como tab. |
+| `w` | Cerrar la tab actual del visor. |
 | `n` | Abrir el formulario de nueva instancia (rol, tipo de agente, modelo). |
-| `Enter` | Con una instancia seleccionada, entrar en modo escritura. En el formulario de nueva instancia, crea la instancia. |
+| `Enter` | En una tarjeta con agente asignado, abrir su tab. Con un agente en el visor, entrar en modo escritura. En el formulario de nueva instancia, crea la instancia y abre su tab. |
 | `Esc` | En modo escritura, salir de él. Con una instancia lanzada, interrumpirla. Si no, salir de Enrage. |
 | `o` | Enfocar el chat del orquestador y escribirle (`Esc` devuelve el foco al pipeline). |
 | `Ctrl+X` | Interrumpir la instancia seleccionada. |
 | `r` | Reanudar la instancia seleccionada tras una interrupción (o reintentar el orquestador si no arrancó). |
 | `x` | Cerrar la instancia seleccionada (se detiene y se quita del panel). |
 | `a` | Asignar la tarjeta seleccionada del pipeline a la instancia seleccionada. |
-| Clic izquierdo | Dar el foco al pipeline o a un panel de rol y seleccionar la instancia pulsada. |
+| Clic izquierdo | Dar el foco al pipeline o al visor y, sobre la barra de tabs, seleccionar la tab pulsada. |
 
 **Orquestador.** Al activar Enrage se crea y lanza solo la instancia Orquestador (agente y modelo de `enrage.orchestrator {agent, model}` en `config.json`; por defecto Claude Code `sonnet`, o el primer adaptador disponible). Su chat queda siempre visible a la derecha. Coordina a los demás con bloques de código cercados con la etiqueta `dragon`, un comando JSON por bloque, que la app ejecuta cuando el bloque está completo y solo si salen del propio orquestador:
 
@@ -306,7 +310,8 @@ src/
   live.rs          Hub: adaptadores por conversación y canal hacia la UI
   dialog.rs        Diálogo "Nueva conversación"
   settings.rs      Pantalla de Ajustes (estado de adaptadores)
-  enrage.rs        Modo Enrage: pipeline y paneles por rol
+  enrage.rs        Modo Enrage: pipeline y visor inferior
+  enrage_viewer.rs Visor de Enrage: tabs de agentes y archivos
   pipeline.rs      Vista del pipeline de features
   interact.rs      Interacción con las instancias de Enrage
   transition.rs    Animación de transición al entrar y salir de Enrage

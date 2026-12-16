@@ -11,6 +11,7 @@ use crate::agent::event::AgentEvent;
 use crate::blocks::{self, Block, BlockState, HitTarget};
 use crate::config::AppConfig;
 use crate::enrage::EnrageState;
+use crate::enrage_viewer::PromptOutcome;
 use crate::harness::watcher::{HarnessEvent, HarnessWatcher};
 use crate::interact::{self, Interact};
 use crate::live::{Hub, LiveMsg};
@@ -519,6 +520,17 @@ impl App {
             self.enrage_active = false;
             return;
         };
+        if state.viewer.prompting() {
+            match state.viewer.prompt_key(key) {
+                PromptOutcome::Submit(path) => {
+                    if let Err(err) = state.open_file(&path) {
+                        self.notice = Some(err);
+                    }
+                }
+                PromptOutcome::Pending | PromptOutcome::Cancel => {}
+            }
+            return;
+        }
         let outcome = self.interact.handle_key(key, state);
         if let Some(notice) = outcome.notice {
             self.notice = Some(notice);
@@ -537,7 +549,32 @@ impl App {
             {
                 self.should_quit = true
             }
-            code => state.handle_key(code),
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.viewer.open_prompt()
+            }
+            KeyCode::Enter if !state.viewer_focus && state.focus == 0 => {
+                let assigned = state.selected_card_id().and_then(|card| {
+                    self.interact
+                        .pool
+                        .list()
+                        .iter()
+                        .find(|i| i.feature.as_deref() == Some(card.as_str()))
+                        .map(|i| i.id.clone())
+                });
+                match assigned {
+                    Some(id) if state.open_instance(&id) => state.focus_viewer(),
+                    _ => {
+                        if let Some(notice) = state.handle_key(KeyCode::Enter) {
+                            self.notice = Some(notice);
+                        }
+                    }
+                }
+            }
+            code => {
+                if let Some(notice) = state.handle_key(code) {
+                    self.notice = Some(notice);
+                }
+            }
         }
     }
 
@@ -681,7 +718,8 @@ impl App {
         }
 
         // While typing to an instance or filling the spawn prompt, every key goes there.
-        if self.enrage_active && self.interact.captures_input() {
+        let prompting = self.enrage.as_ref().is_some_and(|e| e.viewer.prompting());
+        if self.enrage_active && (self.interact.captures_input() || prompting) {
             self.on_enrage_key(key);
             return;
         }
@@ -1058,7 +1096,10 @@ impl App {
         };
         match actions::run(action, &block, &ctx) {
             Ok(actions::Outcome::View { title, text }) => {
-                self.viewer = Some(Viewer::new(&title, &text));
+                match self.enrage.as_mut().filter(|_| self.enrage_active) {
+                    Some(enrage) => enrage.open_text(&title, &text),
+                    None => self.viewer = Some(Viewer::new(&title, &text)),
+                }
             }
             Ok(actions::Outcome::Notice(text)) => self.notice = Some(text),
             Ok(actions::Outcome::Save(prompt)) => self.save_prompt = Some(prompt),
@@ -2036,14 +2077,28 @@ mod tests {
         app.on_key(key(KeyCode::Right));
         assert_eq!(app.enrage.as_ref().unwrap().view.cursor.column, 1);
 
-        app.on_key(key(KeyCode::Tab)); // pipeline -> programador panel
-        app.on_key(key(KeyCode::Right));
-        let panel = &app.enrage.as_ref().unwrap().role_panels[0];
-        assert_eq!(panel.selected_id(), Some("programador-2"));
+        app.on_key(key(KeyCode::Char(']'))); // pipeline: opens the first agent tab
+        app.on_key(key(KeyCode::Char(']')));
+        app.on_key(key(KeyCode::Tab)); // pipeline -> viewer
+        let state = app.enrage.as_ref().unwrap();
+        assert!(state.viewer_focus);
+        assert_eq!(
+            state.selected_instance_id().as_deref(),
+            Some("programador-2")
+        );
+        app.on_key(key(KeyCode::Char('w')));
+        assert_eq!(app.enrage.as_ref().unwrap().viewer.tabs.len(), 1);
 
-        // The orchestrator has no bottom-row panel: Tab skips it and wraps to the pipeline.
-        app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.enrage.as_ref().unwrap().focus, 0);
+        // Tab walks viewer -> (orchestrator) -> pipeline.
+        for _ in 0..2 {
+            app.on_key(key(KeyCode::Tab));
+            let state = app.enrage.as_ref().unwrap();
+            if !state.viewer_focus && state.focus == 0 {
+                break;
+            }
+        }
+        let state = app.enrage.as_ref().unwrap();
+        assert!(!state.viewer_focus && state.focus == 0);
         assert!(!app.should_quit);
     }
 
@@ -2057,7 +2112,8 @@ mod tests {
         let state = EnrageState::build(fx.path(), &app.interact.pool).unwrap();
         app.enrage = Some(state);
         app.enrage_active = true;
-        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Char(']'))); // opens the agent tab
+        app.on_key(key(KeyCode::Tab)); // viewer
         app.on_key(key(KeyCode::Enter));
         assert!(app.interact.typing);
         app.on_key(key(KeyCode::Char('e')));
@@ -2525,6 +2581,73 @@ mod tests {
         fx.app.blocks.expanded.insert(k);
         fx.app.on_key(key(KeyCode::Char('v')));
         assert_eq!(fx.app.viewer.as_ref().unwrap().lines, vec!["mio"]);
+    }
+
+    #[test]
+    fn ver_opens_a_viewer_tab_while_enrage_is_active() {
+        let mut fx = fixture("ver-enrage");
+        let harness = FakeHarness::new("ver-enrage", HISTORY);
+        live(
+            &mut fx.app,
+            call(
+                "w1",
+                "Write",
+                json!({"file_path":"nota.txt","content":"hola visor"}),
+            ),
+        );
+        let k = keys_of(&fx.app)[0].clone();
+        fx.app.blocks.expanded.insert(k.clone());
+        fx.app.enrage = EnrageState::build(harness.path(), &fx.app.interact.pool);
+        fx.app.enrage_active = true;
+        fx.app.run_block_action(&k, Action::View);
+        assert!(fx.app.viewer.is_none(), "no full-screen viewer in Enrage");
+        let state = fx.app.enrage.as_ref().unwrap();
+        assert!(state.viewer_focus);
+        assert_eq!(state.viewer.tabs.len(), 1);
+        assert_eq!(state.viewer.tabs[0].title, "nota.txt");
+    }
+
+    #[test]
+    fn ctrl_o_prompts_for_a_path_and_opens_it_inside_the_project() {
+        let fx = FakeHarness::new("ctrl-o", HISTORY);
+        let mut app = enrage_app("ctrl-o", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        app.on_key(with_mods(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(app.enrage.as_ref().unwrap().viewer.prompting());
+        type_str(&mut app, "e"); // swallowed by the prompt, Enrage stays on
+        assert!(app.enrage_active);
+        app.on_key(key(KeyCode::Backspace));
+        type_str(&mut app, ".claude/history.md");
+        app.on_key(key(KeyCode::Enter));
+        let state = app.enrage.as_ref().unwrap();
+        assert!(!state.viewer.prompting());
+        assert_eq!(state.viewer.tabs[0].title, "history.md");
+
+        app.on_key(with_mods(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        type_str(&mut app, "../fuera.txt");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.notice.is_some(), "outside path rejected with a notice");
+        assert_eq!(app.enrage.as_ref().unwrap().viewer.tabs.len(), 1);
+    }
+
+    #[test]
+    fn enter_on_an_assigned_card_opens_its_agent_tab() {
+        use crate::roles::Role;
+        let fx = FakeHarness::new("enter-card", HISTORY);
+        let mut app = enrage_app("enter-card", &fx);
+        app.interact.spawn(Role::Programador, "nope", "m1").ok();
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
+        app.enrage_active = true;
+        app.enrage.as_mut().unwrap().view.select_column(1); // 002 IN_PROCESS
+        app.interact
+            .pool
+            .assign_feature("programador-1", "002")
+            .unwrap();
+        app.on_key(key(KeyCode::Enter));
+        let state = app.enrage.as_ref().unwrap();
+        assert!(state.viewer_focus);
+        assert_eq!(state.viewer.active_agent(), Some("programador-1"));
     }
 
     #[test]

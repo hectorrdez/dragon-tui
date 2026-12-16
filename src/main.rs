@@ -9,6 +9,7 @@ mod config;
 mod confirm;
 mod dialog;
 mod enrage;
+mod enrage_viewer;
 #[allow(dead_code)]
 mod harness;
 mod icons;

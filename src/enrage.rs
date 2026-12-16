@@ -1,5 +1,5 @@
 //! Modo Enrage: when the working directory holds a dev harness, the main area
-//! becomes the harness pipeline (top) and one panel per role (bottom).
+//! becomes the harness pipeline (top) and the viewer (bottom, feature 042).
 //!
 //! Read-only: the harness is read through `harness::detect` and kept in sync
 //! with `HarnessEvent`s from the watcher. Nothing here writes to the project.
@@ -14,9 +14,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::agent::event::AgentEvent;
+use crate::enrage_viewer::{self, EnrageViewer};
 use crate::harness::watcher::HarnessEvent;
 use crate::harness::{self, HarnessState};
 use crate::icons::{self, Icon};
+use crate::interact::Interact;
 use crate::panels::roles::{self, RolePanel};
 use crate::pipeline::{self, PipelineView};
 use crate::roles::Role;
@@ -26,8 +28,10 @@ use crate::theme;
 /// Visible name of the harness mode. The only place it is defined.
 pub const MODE_NAME: &str = "Enrage";
 
-/// Everything the Enrage view shows. Focus slot 0 is the pipeline; slot `i`
-/// (1-based) is `role_panels[i - 1]`. Tab and BackTab move between slots.
+/// Everything the Enrage view shows. Tab cycles pipeline -> viewer ->
+/// orchestrator. Role panels are not drawn; they keep the per-role selection
+/// and events. `focus` 0 is the pipeline, `i` (1-based) is `role_panels[i - 1]`;
+/// `viewer_focus` overrides it while the bottom viewer has the focus.
 pub struct EnrageState {
     dir: PathBuf,
     pub view: PipelineView,
@@ -35,6 +39,10 @@ pub struct EnrageState {
     pub harness: HarnessState,
     /// Focus slot: 0 = pipeline, `i` = role panel `i - 1`.
     pub focus: usize,
+    /// Bottom viewer (tabs of agents and files).
+    pub viewer: EnrageViewer,
+    /// True while the viewer has the focus.
+    pub viewer_focus: bool,
 }
 
 impl EnrageState {
@@ -65,25 +73,90 @@ impl EnrageState {
             role_panels,
             harness,
             focus: 0,
+            viewer: EnrageViewer::new(),
+            viewer_focus: false,
         })
     }
 
-    /// Id of the instance selected in the focused role panel, if any.
+    /// Id of the instance selected: the active agent tab while the viewer has
+    /// the focus, else the one selected in the focused role panel.
     pub fn selected_instance_id(&self) -> Option<String> {
+        if self.viewer_focus {
+            return self.viewer.active_agent().map(String::from);
+        }
+        self.panel_selected_id()
+    }
+
+    fn panel_selected_id(&self) -> Option<String> {
         let panel = self.role_panels.get(self.focus.checked_sub(1)?)?;
         panel.selected_id().map(String::from)
     }
 
-    /// Indices of the role panels drawn in the bottom row. The orchestrator
-    /// keeps its panel for selection and events, but its chat lives in the
-    /// right column (feature 041), so it is not drawn here.
-    fn row_indices(&self) -> Vec<usize> {
+    /// Ids of every instance except the orchestrator (which has its own panel).
+    fn agent_ids(&self) -> Vec<String> {
         self.role_panels
             .iter()
-            .enumerate()
-            .filter(|(_, p)| p.role != Role::Orquestador)
-            .map(|(index, _)| index)
+            .filter(|p| p.role != Role::Orquestador)
+            .flat_map(|p| p.ids().into_iter().map(String::from))
             .collect()
+    }
+
+    /// Opens (or focuses) the viewer tab of instance `id`. False for the
+    /// orchestrator (never duplicated) and unknown ids.
+    pub fn open_instance(&mut self, id: &str) -> bool {
+        if !self.agent_ids().iter().any(|i| i == id) {
+            return false;
+        }
+        self.viewer.open_agent(id);
+        true
+    }
+
+    /// Opens a file of the project in the viewer and focuses it.
+    pub fn open_file(&mut self, raw: &str) -> Result<(), String> {
+        self.viewer.open_file(&self.dir, raw)?;
+        self.focus_viewer();
+        Ok(())
+    }
+
+    /// Opens a block's output as a viewer tab and focuses it.
+    pub fn open_text(&mut self, title: &str, text: &str) {
+        self.viewer.open_text(title, text);
+        self.focus_viewer();
+    }
+
+    /// Opens the feature file of the card under the pipeline cursor.
+    pub fn open_card_file(&mut self) -> Result<(), String> {
+        let id = self
+            .selected_card_id()
+            .ok_or("sin tarjeta seleccionada en el pipeline")?;
+        let slug = self
+            .harness
+            .features
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.slug.clone())
+            .ok_or("tarjeta desconocida")?;
+        self.open_file(&format!(".claude/features/{id}_{slug}.md"))
+    }
+
+    pub fn focus_viewer(&mut self) {
+        self.viewer_focus = true;
+        self.focus = 0;
+    }
+
+    fn focus_pipeline(&mut self) {
+        self.viewer_focus = false;
+        self.focus = 0;
+    }
+
+    /// Compact "Role (n)" summary of the live instances, orchestrator excluded.
+    pub fn role_summary(&self) -> String {
+        self.role_panels
+            .iter()
+            .filter(|p| p.role != Role::Orquestador)
+            .map(|p| format!("{} ({})", roles::label(p.role), p.ids().len()))
+            .collect::<Vec<_>>()
+            .join("  ")
     }
 
     /// Id of the pipeline card under the cursor, if any.
@@ -101,6 +174,7 @@ impl EnrageState {
     pub fn focus_role(&mut self, role: Role) -> bool {
         match self.role_panels.iter().position(|p| p.role == role) {
             Some(index) => {
+                self.viewer_focus = false;
                 self.focus = index + 1;
                 true
             }
@@ -108,15 +182,40 @@ impl EnrageState {
         }
     }
 
-    /// Cycles (wrapping) the instance of the focused role panel.
+    /// Cycles (wrapping) the viewer tabs while it has the focus, the instance
+    /// of the focused role panel otherwise; from the pipeline it walks every
+    /// agent and opens its tab.
     pub fn cycle_instance(&mut self, forward: bool) {
-        if let Some(panel) = self
+        if self.viewer_focus {
+            self.viewer.cycle(forward);
+        } else if self.focus == 0 {
+            self.cycle_agents(forward);
+        } else if let Some(panel) = self
             .focus
             .checked_sub(1)
             .and_then(|i| self.role_panels.get_mut(i))
         {
             panel.cycle(forward);
         }
+    }
+
+    fn cycle_agents(&mut self, forward: bool) {
+        let ids = self.agent_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let current = self
+            .viewer
+            .active_agent()
+            .and_then(|a| ids.iter().position(|i| i == a));
+        let len = ids.len();
+        let next = match (current, forward) {
+            (Some(i), true) => (i + 1) % len,
+            (Some(i), false) => (i + len - 1) % len,
+            (None, true) => 0,
+            (None, false) => len - 1,
+        };
+        self.viewer.open_agent(&ids[next]);
     }
 
     /// Routes one agent event to the panel holding `instance_id`.
@@ -129,7 +228,7 @@ impl EnrageState {
     /// Makes the panels match `pool`: new instances and roles appear, closed
     /// ones go away. Recorded events and the selection are kept.
     pub fn sync_pool(&mut self, pool: &RolePool) {
-        let selected = self.selected_instance_id();
+        let selected = self.panel_selected_id();
         for instance in pool.list() {
             if !self.role_panels.iter().any(|p| p.role == instance.role) {
                 self.role_panels.push(RolePanel::new(instance.role, &[]));
@@ -154,6 +253,10 @@ impl EnrageState {
             }
         }
         self.role_panels.retain(|p| !p.ids().is_empty());
+        self.viewer.retain_agents(|id| pool.get(id).is_some());
+        if self.viewer_focus {
+            return;
+        }
         self.focus = match &selected {
             Some(id) => self
                 .role_panels
@@ -165,55 +268,70 @@ impl EnrageState {
     }
 
     /// Left click at (`col`, `row`) inside the Enrage view drawn in `area`:
-    /// focuses the pipeline or the role panel under it and, on a tab, selects
-    /// that instance. Returns true when something was hit.
+    /// focuses the pipeline or the viewer and, on a viewer tab, selects it.
+    /// Returns true when something was hit.
     pub fn click(&mut self, area: Rect, col: u16, row: u16) -> bool {
-        let [_, pipeline_area, roles_area] = areas(area);
+        let [_, pipeline_area, viewer_area] = areas(area);
         let point = ratatui::layout::Position::new(col, row);
         if pipeline_area.contains(point) {
-            self.focus = 0;
+            self.focus_pipeline();
             return true;
         }
-        let shown = self.row_indices();
-        for (rect, index) in role_rects(roles_area, shown.len()).into_iter().zip(shown) {
-            if !rect.contains(point) {
-                continue;
-            }
-            self.focus = index + 1;
-            // Tabs row sits one cell inside the panel border.
-            if row == rect.y + 1 && col > rect.x {
-                self.role_panels[index].select_tab_at(col - rect.x - 1);
+        if viewer_area.contains(point) {
+            self.focus_viewer();
+            // Tabs row sits inside the border and the one-cell padding.
+            if row == viewer_area.y + 1 && col >= viewer_area.x + 2 {
+                self.viewer.select_tab_at(col - viewer_area.x - 2);
             }
             return true;
         }
         false
     }
 
-    /// Moves the focus to the next (or previous) slot, wrapping around.
-    /// Slots of the hidden orchestrator panel are skipped; `o` still reaches it.
+    /// Moves the focus pipeline -> viewer -> orchestrator -> pipeline (or the
+    /// reverse). Without an orchestrator panel the cycle has two slots.
     pub fn cycle_focus(&mut self, forward: bool) {
-        let slots = self.role_panels.len() + 1;
-        let mut next = self.focus;
-        for _ in 0..slots {
-            next = if forward {
-                (next + 1) % slots
-            } else {
-                (next + slots - 1) % slots
-            };
-            if next == 0 || self.role_panels[next - 1].role != Role::Orquestador {
-                break;
+        let orch = self
+            .role_panels
+            .iter()
+            .position(|p| p.role == Role::Orquestador);
+        let slots = if orch.is_some() { 3 } else { 2 };
+        let current = if self.viewer_focus {
+            1
+        } else if orch.is_some_and(|i| self.focus == i + 1) {
+            2
+        } else {
+            0
+        };
+        let next = if forward {
+            (current + 1) % slots
+        } else {
+            (current + slots - 1) % slots
+        };
+        match (next, orch) {
+            (1, _) => self.focus_viewer(),
+            (2, Some(i)) => {
+                self.viewer_focus = false;
+                self.focus = i + 1;
             }
+            _ => self.focus_pipeline(),
         }
-        self.focus = next;
     }
 
-    /// Routes a key to the focused slot: the pipeline or the role panel.
-    pub fn handle_key(&mut self, code: KeyCode) {
-        if self.focus == 0 {
+    /// Routes a key to the focused slot: the viewer, the pipeline or a role
+    /// panel. Returns a notice when the key failed (e.g. a file did not open).
+    pub fn handle_key(&mut self, code: KeyCode) -> Option<String> {
+        if self.viewer_focus {
+            self.viewer.handle_key(code);
+        } else if self.focus == 0 {
+            if code == KeyCode::Char('v') {
+                return self.open_card_file().err();
+            }
             self.view.on_key(code);
         } else if let Some(panel) = self.role_panels.get_mut(self.focus - 1) {
             panel.handle_key(code);
         }
+        None
     }
 
     /// Applies one watcher event and rebuilds the pipeline from the result.
@@ -252,14 +370,16 @@ impl EnrageState {
 
 /// Key hints shown in the status bar while Enrage is active.
 pub fn key_hints() -> String {
-    format!(" Tab foco   flechas mover   o orquestador   Esc o E salir de {MODE_NAME}   q salir")
+    format!(
+        " Tab foco   flechas mover   v ver tarjeta   Enter abrir agente   [ ] agentes   Ctrl+O abrir ruta   o orquestador   Esc o E salir de {MODE_NAME}   q salir"
+    )
 }
 
-/// Draws the Enrage view into `area`: header, pipeline on top, role panels below.
-pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState) {
-    let [header, pipeline_area, roles_area] = areas(area);
+/// Draws the Enrage view into `area`: header, pipeline on top, viewer below.
+pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState, interact: &Interact) {
+    let [header, pipeline_area, viewer_area] = areas(area);
 
-    let title = Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             format!(" {} ", icons::g(Icon::Enrage)),
             Style::new().fg(theme::ACCENT),
@@ -268,15 +388,29 @@ pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState) {
             MODE_NAME,
             Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  pipeline y paneles por rol", theme::dim()),
-    ]);
-    frame.render_widget(Paragraph::new(title), header);
+    ];
+    let summary = state.role_summary();
+    spans.push(Span::styled(
+        if summary.is_empty() {
+            "  sin roles activos".to_string()
+        } else {
+            format!("  {summary}")
+        },
+        theme::dim(),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), header);
 
     pipeline::render(frame, pipeline_area, &state.view);
-    render_role_row(frame, roles_area, state);
+    enrage_viewer::render(
+        frame,
+        viewer_area,
+        &state.viewer,
+        interact,
+        state.viewer_focus,
+    );
 }
 
-/// Header, pipeline and role-row rectangles of the Enrage view.
+/// Header, pipeline and viewer rectangles of the Enrage view.
 pub(crate) fn areas(area: Rect) -> [Rect; 3] {
     Layout::vertical([
         Constraint::Length(1),
@@ -284,35 +418,6 @@ pub(crate) fn areas(area: Rect) -> [Rect; 3] {
         Constraint::Min(0),
     ])
     .areas(area)
-}
-
-/// One rectangle per role panel inside the role row.
-pub(crate) fn role_rects(area: Rect, count: usize) -> Vec<Rect> {
-    if count == 0 {
-        return Vec::new();
-    }
-    let columns: Vec<Constraint> = (0..count)
-        .map(|_| Constraint::Ratio(1, count as u32))
-        .collect();
-    Layout::horizontal(columns).split(area).to_vec()
-}
-
-fn render_role_row(frame: &mut Frame, area: Rect, state: &EnrageState) {
-    let shown = state.row_indices();
-    if shown.is_empty() {
-        let muted = Line::styled(" sin roles activos", Style::new().fg(theme::TEXT_SECONDARY));
-        frame.render_widget(Paragraph::new(muted), area);
-        return;
-    }
-    let rects = role_rects(area, shown.len());
-    for (rect, index) in rects.into_iter().zip(shown) {
-        roles::render(
-            frame,
-            rect,
-            &state.role_panels[index],
-            state.focus == index + 1,
-        );
-    }
 }
 
 #[cfg(test)]
@@ -378,9 +483,23 @@ mod tests {
     }
 
     fn rendered(state: &EnrageState, width: u16, height: u16) -> String {
+        rendered_with(state, &quiet_interact(), width, height)
+    }
+
+    fn quiet_interact() -> Interact {
+        struct NoFactory;
+        impl crate::roles::pool::AdapterFactory for NoFactory {
+            fn make(&self, _: &str, _: &str) -> Box<dyn crate::agent::adapter::AgentAdapter> {
+                unreachable!("no instance is launched in these tests")
+            }
+        }
+        Interact::new(std::sync::Arc::new(NoFactory))
+    }
+
+    fn rendered_with(state: &EnrageState, it: &Interact, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), state))
+            .draw(|frame| render(frame, frame.area(), state, it))
             .unwrap();
         terminal
             .backend()
@@ -483,32 +602,105 @@ mod tests {
     }
 
     #[test]
-    fn focus_cycles_over_pipeline_and_role_panels() {
+    fn focus_cycles_pipeline_viewer_orchestrator() {
         let fx = FakeHarness::new("focus", HISTORY);
-        let mut state = EnrageState::build(fx.path(), &pool_with_roles()).expect("harness");
-        assert_eq!(state.focus, 0);
-        state.cycle_focus(true);
-        assert_eq!(state.focus, 1);
-        state.cycle_focus(true);
-        assert_eq!(state.focus, 2);
-        state.cycle_focus(true);
-        assert_eq!(state.focus, 0, "wraps to pipeline");
+        let mut state = EnrageState::build(fx.path(), &pool_with_orchestrator()).expect("harness");
+        let orch = state
+            .role_panels
+            .iter()
+            .position(|p| p.role == Role::Orquestador)
+            .unwrap()
+            + 1;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            state.cycle_focus(true);
+            seen.push((state.viewer_focus, state.focus));
+        }
+        assert_eq!(seen, [(true, 0), (false, orch), (false, 0), (true, 0)]);
         state.cycle_focus(false);
-        assert_eq!(state.focus, 2, "backward wraps to last panel");
+        assert_eq!((state.viewer_focus, state.focus), (false, 0), "backward");
+        state.cycle_focus(false);
+        assert_eq!((state.viewer_focus, state.focus), (false, orch));
     }
 
     #[test]
-    fn keys_route_to_focused_pipeline_or_role_panel() {
+    fn focus_without_orchestrator_toggles_pipeline_and_viewer() {
+        let fx = FakeHarness::new("focus2", HISTORY);
+        let mut state = EnrageState::build(fx.path(), &pool_with_roles()).expect("harness");
+        state.cycle_focus(true);
+        assert!(state.viewer_focus);
+        state.cycle_focus(true);
+        assert!(!state.viewer_focus && state.focus == 0);
+    }
+
+    #[test]
+    fn keys_route_to_pipeline_or_viewer() {
         let fx = FakeHarness::new("route", HISTORY);
         let mut state = EnrageState::build(fx.path(), &pool_with_roles()).expect("harness");
-
         state.handle_key(KeyCode::Right);
         assert_eq!(state.view.cursor.column, 1, "pipeline moves");
 
-        state.cycle_focus(true);
+        state.open_instance("programador-1");
+        state.open_instance("tester-1");
+        state.focus_viewer();
         state.handle_key(KeyCode::Right);
         assert_eq!(state.view.cursor.column, 1, "pipeline untouched");
-        assert_eq!(state.role_panels[0].selected_id(), Some("programador-2"));
+        state.cycle_instance(true);
+        assert_eq!(
+            state.selected_instance_id().as_deref(),
+            Some("programador-1")
+        );
+        state.handle_key(KeyCode::Char('w'));
+        assert_eq!(state.viewer.tabs.len(), 1);
+        assert_eq!(state.selected_instance_id().as_deref(), Some("tester-1"));
+    }
+
+    #[test]
+    fn cycling_from_pipeline_opens_agent_tabs_without_orchestrator() {
+        let fx = FakeHarness::new("cycle-agents", HISTORY);
+        let mut state = EnrageState::build(fx.path(), &pool_with_orchestrator()).expect("harness");
+        state.cycle_instance(true);
+        assert_eq!(state.viewer.active_agent(), Some("programador-1"));
+        state.cycle_instance(true);
+        state.cycle_instance(true);
+        assert_eq!(state.viewer.active_agent(), Some("tester-1"));
+        state.cycle_instance(true);
+        assert_eq!(state.viewer.active_agent(), Some("programador-1"), "wraps");
+        assert!(
+            !state.open_instance("orquestador-1"),
+            "orchestrator not duplicated"
+        );
+        assert!(!state.open_instance("nope-9"));
+        assert_eq!(state.viewer.tabs.len(), 3);
+    }
+
+    #[test]
+    fn v_on_card_opens_feature_file_and_reports_missing() {
+        let fx = FakeHarness::new("vkey", HISTORY);
+        let dir = fx.path().join(".claude").join("features");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("001_scaffold.md"), "# Scaffold\ntexto").unwrap();
+        let mut state = EnrageState::load(fx.path()).expect("harness");
+        // Cursor starts on the first non-empty column; move to the card of 001 (Desplegar).
+        state.view.select_column(3);
+        assert_eq!(state.selected_card_id().as_deref(), Some("001"));
+        assert!(state.handle_key(KeyCode::Char('v')).is_none());
+        assert!(state.viewer_focus);
+        assert_eq!(state.viewer.tabs[0].title, "001_scaffold.md");
+        // 002 has no feature file in the fake harness.
+        state.focus_pipeline();
+        state.view.select_column(1);
+        let notice = state.handle_key(KeyCode::Char('v'));
+        assert!(notice.unwrap().contains("no existe"));
+    }
+
+    #[test]
+    fn open_file_rejects_paths_outside_project() {
+        let fx = FakeHarness::new("outside", HISTORY);
+        let mut state = EnrageState::load(fx.path()).expect("harness");
+        assert!(state.open_file("../../etc/passwd").is_err());
+        assert!(state.open_file(".claude/history.md").is_ok());
+        assert!(state.viewer_focus);
     }
 
     fn pool_with_orchestrator() -> RolePool {
@@ -518,58 +710,81 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_panel_is_not_drawn_in_bottom_row() {
+    fn header_summarises_roles_without_orchestrator_and_roles_are_not_panels() {
         let fx = FakeHarness::new("orch-row", HISTORY);
         let state = EnrageState::build(fx.path(), &pool_with_orchestrator()).expect("harness");
-        assert!(
-            state
-                .role_panels
-                .iter()
-                .any(|p| p.role == Role::Orquestador)
-        );
         let text = rendered(&state, 120, 30);
         assert!(!text.contains("Orquestador (1)"), "{text}");
         assert!(text.contains("Programador (2)"), "{text}");
         assert!(text.contains("Tester (1)"), "{text}");
+        assert!(text.contains("Visor"), "{text}");
     }
 
     #[test]
-    fn orchestrator_only_pool_shows_empty_bottom_row() {
+    fn orchestrator_only_pool_has_no_roles_summary_and_empty_viewer() {
         let fx = FakeHarness::new("orch-only", HISTORY);
         let mut pool = RolePool::new();
         pool.spawn(Role::Orquestador, "claude", "sonnet").unwrap();
         let state = EnrageState::build(fx.path(), &pool).expect("harness");
-        assert!(rendered(&state, 120, 30).contains("sin roles activos"));
+        let text = rendered(&state, 120, 30);
+        assert!(text.contains("sin roles activos"));
+        assert!(text.contains("Sin elementos"));
     }
 
     #[test]
-    fn tab_cycle_skips_hidden_orchestrator_slot() {
-        let fx = FakeHarness::new("orch-tab", HISTORY);
-        let mut state = EnrageState::build(fx.path(), &pool_with_orchestrator()).expect("harness");
-        // Slots: 0 pipeline, 1 programador, 2 tester, 3 orquestador (hidden).
-        let mut seen = Vec::new();
-        for _ in 0..4 {
-            state.cycle_focus(true);
-            seen.push(state.focus);
-        }
-        assert_eq!(seen, [1, 2, 0, 1]);
-        state.cycle_focus(false);
-        assert_eq!(state.focus, 0, "backward also skips it");
+    fn viewer_renders_file_tab_with_line_numbers_and_agent_tab() {
+        let fx = FakeHarness::new("render-tabs", HISTORY);
+        let mut state = EnrageState::build(fx.path(), &pool_with_roles()).expect("harness");
+        state.open_file(".claude/history.md").unwrap();
+        let text = rendered(&state, 120, 40);
+        assert!(text.contains("history.md"), "{text}");
+        assert!(text.contains("scaffold|ENDED"), "{text}");
+
+        let mut it = quiet_interact();
+        it.chats.insert(
+            "tester-1".into(),
+            vec![crate::interact::ChatLine {
+                user: false,
+                system: false,
+                text: "hola desde tester".into(),
+            }],
+        );
+        state.open_instance("tester-1");
+        let text = rendered_with(&state, &it, 120, 40);
+        assert!(text.contains("tester-1"), "{text}");
+        assert!(text.contains("hola desde tester"), "{text}");
+        assert!(text.contains("history.md"), "file tab stays listed: {text}");
+    }
+
+    #[test]
+    fn sync_pool_drops_tabs_of_closed_instances() {
+        let fx = FakeHarness::new("sync-tabs", HISTORY);
+        let mut pool = pool_with_roles();
+        let mut state = EnrageState::build(fx.path(), &pool).expect("harness");
+        state.open_instance("tester-1");
+        state.open_instance("programador-1");
+        state.focus_viewer();
+        let mut smaller = RolePool::new();
+        smaller.spawn(Role::Programador, "claude", "haiku").unwrap();
+        pool = smaller;
+        state.sync_pool(&pool);
+        assert_eq!(state.viewer.tabs.len(), 1);
+        assert_eq!(state.viewer.active_agent(), Some("programador-1"));
+        assert!(state.viewer_focus, "viewer keeps the focus");
     }
 
     #[test]
     fn focus_role_still_selects_hidden_orchestrator() {
         let fx = FakeHarness::new("orch-focus", HISTORY);
         let mut state = EnrageState::build(fx.path(), &pool_with_orchestrator()).expect("harness");
+        state.focus_viewer();
         assert!(state.focus_role(Role::Orquestador));
+        assert!(!state.viewer_focus);
         assert_eq!(
             state.selected_instance_id().as_deref(),
             Some("orquestador-1")
         );
         state.cycle_focus(true);
-        assert_eq!(
-            state.focus, 0,
-            "Tab leaves the hidden panel for the pipeline"
-        );
+        assert_eq!(state.focus, 0, "Tab goes on to the pipeline");
     }
 }

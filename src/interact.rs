@@ -588,7 +588,10 @@ impl Interact {
                 let result = self.spawn(done.role(), kind, done.model.trim());
                 enrage.sync_pool(&self.pool);
                 return match result {
-                    Ok(_) => KeyOutcome::done(),
+                    Ok(id) => {
+                        enrage.open_instance(&id);
+                        KeyOutcome::done()
+                    }
                     Err(err) => KeyOutcome::notice(err),
                 };
             }
@@ -618,17 +621,6 @@ pub fn split_main(main: Rect) -> (Rect, Rect) {
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(main);
     (left, right)
-}
-
-/// Splits the right column: the orchestrator panel on top and, when another
-/// instance is selected, its session view below.
-pub fn split_right(right: Rect, session: bool) -> (Rect, Option<Rect>) {
-    if !session {
-        return (right, None);
-    }
-    let [top, bottom] =
-        Layout::vertical([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(right);
-    (top, Some(bottom))
 }
 
 /// Session view of instance `id`: agent detail on top, transcript and input below.
@@ -836,24 +828,26 @@ mod tests {
         assert_eq!(selected(&enrage), "programador-1");
         it.handle_key(ctrl(KeyCode::Left), &mut enrage);
         assert_eq!(selected(&enrage), "programador-2");
-        enrage.cycle_focus(true);
+        enrage.focus = 2;
         assert_eq!(selected(&enrage), "tester-1");
     }
 
     #[test]
-    fn select_by_click_on_tab() {
+    fn select_by_click_on_viewer_tab() {
         let (_fx, _it, mut enrage, _log) = setup("click");
         let area = Rect::new(0, 0, 120, 40);
-        let [_, _, roles_area] = crate::enrage::areas(area);
-        let rects = crate::enrage::role_rects(roles_area, enrage.role_panels.len());
+        let [_, _, viewer_area] = crate::enrage::areas(area);
         enrage.focus = 0;
-        // Tab 1 is " programador-1 " (15 cols) + 1 space; tab 2 starts at offset 16.
-        assert!(enrage.click(area, rects[0].x + 1 + 17, rects[0].y + 1));
-        assert_eq!(enrage.focus, 1);
-        assert_eq!(selected(&enrage), "programador-2");
-        assert!(enrage.click(area, rects[1].x + 2, rects[1].y + 3));
+        enrage.open_instance("programador-1");
+        enrage.open_instance("tester-1");
+        // Tabs start two cells inside the panel: " programador-1 " is 15 cols.
+        assert!(enrage.click(area, viewer_area.x + 2 + 3, viewer_area.y + 1));
+        assert!(enrage.viewer_focus);
+        assert_eq!(selected(&enrage), "programador-1");
+        assert!(enrage.click(area, viewer_area.x + 2 + 17, viewer_area.y + 1));
         assert_eq!(selected(&enrage), "tester-1");
         assert!(enrage.click(area, 1, 5));
+        assert!(!enrage.viewer_focus);
         assert_eq!(enrage.focus, 0);
     }
 

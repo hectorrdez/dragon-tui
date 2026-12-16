@@ -53,20 +53,19 @@ pub fn draw(frame: &mut Frame, app: &App) {
     } else if let Some(enrage) = app.enrage.as_ref().filter(|_| app.enrage_active) {
         let selected = enrage.selected_instance_id();
         let orch_id = app.interact.orchestrator_id();
-        let other = selected.as_ref().filter(|s| Some(*s) != orch_id.as_ref());
         let (view, right) = interact::split_main(main);
-        enrage::render(frame, view, enrage);
-        let (orch_area, session) = interact::split_right(right, other.is_some());
-        let orch_focused = selected.is_some() && selected == orch_id;
-        orchestrator::render_panel(frame, orch_area, &app.interact, orch_focused);
-        if let (Some(id), Some(area)) = (other, session) {
-            interact::render_session(frame, area, &app.interact, id);
-        }
+        enrage::render(frame, view, enrage, &app.interact);
+        let orch_focused = !enrage.viewer_focus && selected.is_some() && selected == orch_id;
+        orchestrator::render_panel(frame, right, &app.interact, orch_focused);
         if let Some(prompt) = &app.interact.prompt {
             interact::render_prompt(frame, area, prompt);
         }
         if selected.is_some() || app.interact.captures_input() {
             interact::key_hints(&app.interact, selected.is_some())
+        } else if enrage.viewer.prompting() {
+            " Enter abrir   Esc cancelar".to_string()
+        } else if enrage.viewer_focus {
+            crate::enrage_viewer::KEY_HINTS.to_string()
         } else {
             enrage::key_hints()
         }
