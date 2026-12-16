@@ -1,0 +1,429 @@
+//! Harness pipeline view: features as cards in four stage columns
+//! (Refinar, Implementar, Testear, Desplegar).
+//!
+//! Read-only: `PipelineView` is built from a `HarnessState` and never writes to
+//! the project. Not wired into `App` yet (feature 022 does that).
+
+use crossterm::event::KeyCode;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Paragraph};
+
+use crate::harness::{FeatureInfo, FeatureState, HarnessState, KanbanConfig};
+use crate::theme::{self, Status};
+
+const STAGE_COUNT: usize = 4;
+/// Rows per card: 2 text lines plus the top and bottom border.
+const CARD_HEIGHT: u16 = 4;
+/// Commit hashes are shown shortened to this many characters.
+const SHORT_COMMIT: usize = 7;
+
+/// Pipeline stage a feature sits in. Columns are shown in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Refinar,
+    Implementar,
+    Testear,
+    Desplegar,
+}
+
+impl Stage {
+    pub const ALL: [Stage; STAGE_COUNT] = [
+        Stage::Refinar,
+        Stage::Implementar,
+        Stage::Testear,
+        Stage::Desplegar,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Stage::Refinar => "Refinar",
+            Stage::Implementar => "Implementar",
+            Stage::Testear => "Testear",
+            Stage::Desplegar => "Desplegar",
+        }
+    }
+
+    /// Column position, 0..4.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Maps a feature to its pipeline stage.
+///
+/// From `history.md` state: PENDING -> Refinar, IN_PROCESS -> Implementar,
+/// TESTING -> Testear, ENDED -> Desplegar. States the harness does not define
+/// (`Other`) return `None` and are left off the board.
+///
+/// `kanban` is where a refinement by the card's board stage (e.g. `pre`, `pro`)
+/// would go. The read-only model does not carry a per-card stage yet, so today
+/// the history state alone decides and `kanban` is ignored.
+pub fn stage_of(feature: &FeatureInfo, _kanban: Option<&KanbanConfig>) -> Option<Stage> {
+    match feature.state {
+        FeatureState::Pending => Some(Stage::Refinar),
+        FeatureState::InProcess => Some(Stage::Implementar),
+        FeatureState::Testing => Some(Stage::Testear),
+        FeatureState::Ended => Some(Stage::Desplegar),
+        FeatureState::Other => None,
+    }
+}
+
+/// One feature shown as a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub id: String,
+    pub slug: String,
+    pub role: String,
+    pub state: FeatureState,
+    pub commit: Option<String>,
+}
+
+/// Selected column and, per column, the selected card row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cursor {
+    pub column: usize,
+    pub rows: [usize; STAGE_COUNT],
+}
+
+/// The four columns of cards plus the current selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineView {
+    pub columns: [Vec<Card>; STAGE_COUNT],
+    pub cursor: Cursor,
+}
+
+impl PipelineView {
+    /// Groups the harness features into stage columns, keeping `history.md` order.
+    pub fn from_state(state: &HarnessState) -> Self {
+        let mut columns: [Vec<Card>; STAGE_COUNT] = Default::default();
+        for feature in &state.features {
+            if let Some(stage) = stage_of(feature, state.kanban.as_ref()) {
+                columns[stage.index()].push(Card {
+                    id: feature.id.clone(),
+                    slug: feature.slug.clone(),
+                    role: feature.role.clone(),
+                    state: feature.state,
+                    commit: feature.commit.clone(),
+                });
+            }
+        }
+        Self {
+            columns,
+            cursor: Cursor::default(),
+        }
+    }
+
+    /// Moves the column selection, keeping the row valid for the new column.
+    pub fn select_column(&mut self, column: usize) {
+        self.cursor.column = column.min(STAGE_COUNT - 1);
+        let len = self.columns[self.cursor.column].len();
+        let row = &mut self.cursor.rows[self.cursor.column];
+        *row = (*row).min(len.saturating_sub(1));
+    }
+
+    /// Arrow-key navigation. Every move clamps at the edges.
+    pub fn on_key(&mut self, code: KeyCode) {
+        let column = self.cursor.column;
+        match code {
+            KeyCode::Left => self.select_column(column.saturating_sub(1)),
+            KeyCode::Right => self.select_column(column + 1),
+            KeyCode::Up => {
+                let row = &mut self.cursor.rows[column];
+                *row = row.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let last = self.columns[column].len().saturating_sub(1);
+                let row = &mut self.cursor.rows[column];
+                *row = (*row + 1).min(last);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Color of a card's border, by the feature's history state.
+fn state_color(state: FeatureState) -> Color {
+    match state {
+        FeatureState::InProcess => theme::ACCENT,
+        FeatureState::Testing => Status::Idle.color(),
+        FeatureState::Ended => Status::Running.color(),
+        FeatureState::Pending | FeatureState::Other => theme::TEXT_SECONDARY,
+    }
+}
+
+/// Draws the four columns into `area`.
+pub fn render(frame: &mut Frame, area: Rect, view: &PipelineView) {
+    let areas: [Rect; STAGE_COUNT] =
+        Layout::horizontal([Constraint::Ratio(1, STAGE_COUNT as u32); STAGE_COUNT]).areas(area);
+    for stage in Stage::ALL {
+        let index = stage.index();
+        render_column(
+            frame,
+            areas[index],
+            stage,
+            &view.columns[index],
+            view.cursor.column == index,
+            view.cursor.rows[index],
+        );
+    }
+}
+
+fn render_column(
+    frame: &mut Frame,
+    area: Rect,
+    stage: Stage,
+    cards: &[Card],
+    focused: bool,
+    selected: usize,
+) {
+    let block = theme::panel_block(stage.title(), focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let count = cards.len();
+    let noun = if count == 1 { "feature" } else { "features" };
+    frame.render_widget(
+        Paragraph::new(format!("{count} {noun}")).style(Style::new().fg(theme::TEXT_SECONDARY)),
+        header,
+    );
+
+    let visible = (body.height / CARD_HEIGHT) as usize;
+    if visible == 0 {
+        return;
+    }
+    // Scroll just enough to keep the selected card on screen.
+    let offset = (selected + 1).saturating_sub(visible);
+    for (slot, (index, card)) in cards
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(visible)
+        .enumerate()
+    {
+        let rect = Rect::new(
+            body.x,
+            body.y + slot as u16 * CARD_HEIGHT,
+            body.width,
+            CARD_HEIGHT,
+        );
+        render_card(frame, rect, card, focused && index == selected);
+    }
+}
+
+fn render_card(frame: &mut Frame, area: Rect, card: &Card, selected: bool) {
+    let block = Block::bordered()
+        .border_style(Style::new().fg(state_color(card.state)))
+        .style(Style::new().bg(theme::PANEL_BG));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let commit = card
+        .commit
+        .as_deref()
+        .map(|hash| hash.chars().take(SHORT_COMMIT).collect::<String>())
+        .unwrap_or_else(|| "-".to_string());
+    let (head_style, meta_style) = if selected {
+        (theme::selected_row_style(), theme::selected_row_style())
+    } else {
+        (
+            Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+            Style::new().fg(theme::TEXT_SECONDARY),
+        )
+    };
+    let lines = vec![
+        Line::styled(format!("{} {}", card.id, card.slug), head_style),
+        Line::styled(format!("{} {}", card.role, commit), meta_style),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    const WIDTH: u16 = 100;
+    const HEIGHT: u16 = 20;
+
+    fn feature(id: &str, slug: &str, state: FeatureState) -> FeatureInfo {
+        FeatureInfo {
+            id: id.into(),
+            slug: slug.into(),
+            state,
+            role: "backend".into(),
+            commit: None,
+            title: None,
+        }
+    }
+
+    fn state_with(features: Vec<FeatureInfo>) -> HarnessState {
+        HarnessState {
+            features,
+            kanban: None,
+            handoff: None,
+        }
+    }
+
+    fn ids(view: &PipelineView, column: usize) -> Vec<&str> {
+        view.columns[column].iter().map(|c| c.id.as_str()).collect()
+    }
+
+    fn render_text(view: &PipelineView) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), view))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn stage_of_maps_each_history_state() {
+        let kanban = KanbanConfig::default();
+        let cases = [
+            (FeatureState::Pending, Some(Stage::Refinar)),
+            (FeatureState::InProcess, Some(Stage::Implementar)),
+            (FeatureState::Testing, Some(Stage::Testear)),
+            (FeatureState::Ended, Some(Stage::Desplegar)),
+            (FeatureState::Other, None),
+        ];
+        for (state, expected) in cases {
+            let f = feature("001", "a", state);
+            assert_eq!(stage_of(&f, None), expected, "state {state:?}");
+            assert_eq!(stage_of(&f, Some(&kanban)), expected, "state {state:?}");
+        }
+    }
+
+    #[test]
+    fn view_groups_features_into_their_columns() {
+        let state = state_with(vec![
+            feature("001", "scaffold", FeatureState::Ended),
+            feature("002", "event-model", FeatureState::InProcess),
+            feature("003", "session-store", FeatureState::Testing),
+            feature("004", "layout", FeatureState::Pending),
+            feature("005", "odd", FeatureState::Other),
+            feature("006", "more", FeatureState::Pending),
+        ]);
+        let view = PipelineView::from_state(&state);
+
+        assert_eq!(ids(&view, Stage::Refinar.index()), ["004", "006"]);
+        assert_eq!(ids(&view, Stage::Implementar.index()), ["002"]);
+        assert_eq!(ids(&view, Stage::Testear.index()), ["003"]);
+        assert_eq!(ids(&view, Stage::Desplegar.index()), ["001"]);
+        assert_eq!(view.columns.iter().map(Vec::len).sum::<usize>(), 5);
+        assert_eq!(view.columns[0][0].slug, "layout");
+        assert_eq!(view.columns[3][0].role, "backend");
+    }
+
+    #[test]
+    fn feature_moves_column_when_its_state_changes() {
+        let mut state = state_with(vec![feature("002", "event-model", FeatureState::InProcess)]);
+        assert_eq!(
+            ids(&PipelineView::from_state(&state), 1),
+            ["002"],
+            "starts in Implementar"
+        );
+
+        state.features[0].state = FeatureState::Testing;
+        let view = PipelineView::from_state(&state);
+        assert!(ids(&view, 1).is_empty());
+        assert_eq!(ids(&view, 2), ["002"]);
+    }
+
+    #[test]
+    fn render_shows_four_column_titles_and_card_id() {
+        let view = PipelineView::from_state(&state_with(vec![feature(
+            "002",
+            "event-model",
+            FeatureState::InProcess,
+        )]));
+        let text = render_text(&view);
+        for title in ["Refinar", "Implementar", "Testear", "Desplegar"] {
+            assert!(text.contains(title), "missing column {title}");
+        }
+        assert!(text.contains("002 event-model"));
+    }
+
+    #[test]
+    fn column_selection_clamps_at_edges() {
+        let mut view = PipelineView::from_state(&state_with(vec![]));
+        view.on_key(KeyCode::Left);
+        assert_eq!(view.cursor.column, 0);
+        for _ in 0..10 {
+            view.on_key(KeyCode::Right);
+        }
+        assert_eq!(view.cursor.column, STAGE_COUNT - 1);
+        view.on_key(KeyCode::Left);
+        assert_eq!(view.cursor.column, STAGE_COUNT - 2);
+    }
+
+    #[test]
+    fn row_selection_clamps_within_column() {
+        let state = state_with(vec![
+            feature("001", "a", FeatureState::Pending),
+            feature("002", "b", FeatureState::Pending),
+        ]);
+        let mut view = PipelineView::from_state(&state);
+        view.on_key(KeyCode::Up);
+        assert_eq!(view.cursor.rows[0], 0);
+        for _ in 0..5 {
+            view.on_key(KeyCode::Down);
+        }
+        assert_eq!(view.cursor.rows[0], 1);
+        view.on_key(KeyCode::Up);
+        assert_eq!(view.cursor.rows[0], 0);
+    }
+
+    #[test]
+    fn down_in_empty_column_stays_at_zero() {
+        let mut view = PipelineView::from_state(&state_with(vec![]));
+        view.on_key(KeyCode::Down);
+        assert_eq!(view.cursor.rows[0], 0);
+    }
+
+    #[test]
+    fn moving_to_shorter_column_clamps_row() {
+        let state = state_with(vec![
+            feature("001", "a", FeatureState::Pending),
+            feature("002", "b", FeatureState::Pending),
+            feature("003", "c", FeatureState::Pending),
+            feature("004", "d", FeatureState::InProcess),
+        ]);
+        let mut view = PipelineView::from_state(&state);
+        view.on_key(KeyCode::Down);
+        view.on_key(KeyCode::Down);
+        assert_eq!(view.cursor.rows[0], 2);
+        view.on_key(KeyCode::Right);
+        assert_eq!(view.cursor.column, 1);
+        assert_eq!(view.cursor.rows[1], 0);
+    }
+
+    #[test]
+    fn long_column_scrolls_to_selected_card() {
+        let features = (0..10)
+            .map(|i| feature(&format!("{i:03}"), "slug", FeatureState::Pending))
+            .collect();
+        let mut view = PipelineView::from_state(&state_with(features));
+        assert!(render_text(&view).contains("000 slug"));
+
+        for _ in 0..9 {
+            view.on_key(KeyCode::Down);
+        }
+        let text = render_text(&view);
+        assert!(text.contains("009 slug"), "selected card must be visible");
+        assert!(
+            !text.contains("000 slug"),
+            "top cards should have scrolled away"
+        );
+    }
+}
