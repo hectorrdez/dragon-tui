@@ -18,6 +18,7 @@ use crate::dialog::{DialogResult, NewConversationDialog};
 use crate::session::store::{SessionMeta, SessionStore};
 
 use crate::settings::SettingsScreen;
+use crate::transition::{Direction, Transition};
 
 /// Lines moved by one PageUp / PageDown press.
 pub const PAGE_LINES: u16 = 5;
@@ -46,6 +47,11 @@ impl Focus {
             Focus::Agents => Focus::Chat,
         }
     }
+}
+
+/// `DRAGON_REDUCED_MOTION=1` turns transitions off; any other value keeps them.
+fn reduced_motion_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +88,10 @@ pub struct App {
     pub open_detail: Option<String>,
     /// Ajustes screen, open while `Some`. It takes over keys and the main area.
     pub settings: Option<SettingsScreen>,
+    /// Enrage transition sweep, while it runs. Any key skips it.
+    pub transition: Option<Transition>,
+    /// Reduced motion (env `DRAGON_REDUCED_MOTION=1`): no transition is started.
+    pub reduced_motion: bool,
     /// Enrage mode state; `Some` only when a harness was found at startup.
     pub enrage: Option<EnrageState>,
     /// Whether the Enrage view replaces the main area.
@@ -101,7 +111,10 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        Self::with_store_root(SessionStore::default_root())
+        let mut app = Self::with_store_root(SessionStore::default_root());
+        app.reduced_motion =
+            reduced_motion_from_env(std::env::var("DRAGON_REDUCED_MOTION").ok().as_deref());
+        app
     }
 
     /// App that persists sessions under `store_root`, using the real adapters.
@@ -125,6 +138,8 @@ impl App {
             details: HashMap::new(),
             open_detail: None,
             settings: None,
+            transition: None,
+            reduced_motion: false,
             enrage: None,
             enrage_active: false,
             harness_watcher: None,
@@ -305,6 +320,12 @@ impl App {
             return;
         }
         self.enrage_active = !self.enrage_active;
+        let direction = if self.enrage_active {
+            Direction::Enter
+        } else {
+            Direction::Exit
+        };
+        self.start_transition(direction);
     }
 
     /// Keys while Enrage is active: Esc leaves, Tab/BackTab move the focus,
@@ -362,6 +383,31 @@ impl App {
         self.activate(&id);
     }
 
+    /// Starts the Enrage sweep. Called by `toggle_enrage`. With reduced motion
+    /// no sweep is started at all.
+    pub fn start_transition(&mut self, direction: Direction) {
+        if self.reduced_motion {
+            self.transition = None;
+            return;
+        }
+        self.transition = Some(Transition::new(direction, self.reduced_motion));
+    }
+
+    /// Advances the sweep by one tick; clears it once done. Called by the main
+    /// loop each time a tick passes without input.
+    pub fn tick_transition(&mut self) {
+        let done = match self.transition.as_mut() {
+            Some(transition) => {
+                transition.advance();
+                transition.is_done()
+            }
+            None => return,
+        };
+        if done {
+            self.transition = None;
+        }
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -372,6 +418,13 @@ impl App {
         }
         // A notice lasts until the next key.
         self.notice = None;
+
+        // Any other key skips the sweep and is consumed.
+        if let Some(transition) = self.transition.as_mut() {
+            transition.skip();
+            self.transition = None;
+            return;
+        }
 
         if let Some(dialog) = self.dialog.as_mut() {
             match dialog.handle_key(key) {
@@ -1109,10 +1162,47 @@ mod tests {
         assert!(app.should_quit);
     }
 
+    #[test]
+    fn transition_ends_after_total_ticks() {
+        let mut app = App::new();
+        app.start_transition(Direction::Enter);
+        for _ in 0..crate::transition::TOTAL_TICKS - 1 {
+            app.tick_transition();
+        }
+        assert!(app.transition.is_some());
+        app.tick_transition();
+        assert!(app.transition.is_none());
+    }
+
+    #[test]
+    fn key_skips_transition_and_is_consumed() {
+        let mut app = App::new();
+        app.start_transition(Direction::Exit);
+        type_str(&mut app, "a");
+        assert!(app.transition.is_none());
+        assert_eq!(app.input, "", "the skipping key must not reach the chat");
+    }
+
+    #[test]
+    fn ctrl_c_still_quits_during_transition() {
+        let mut app = App::new();
+        app.start_transition(Direction::Enter);
+        app.on_key(with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
+    }
+
     fn enrage_app(tag: &str, harness: &FakeHarness) -> App {
         let mut app = App::with_store_root(temp_store_root(tag));
         app.attach_harness(harness.path());
         app
+    }
+
+    /// Runs the sweep to its end by ticks, so the next key reaches the app.
+    fn finish_transition(app: &mut App) {
+        for _ in 0..crate::transition::TOTAL_TICKS {
+            app.tick_transition();
+        }
+        assert!(app.transition.is_none());
     }
 
     #[test]
@@ -1150,6 +1240,7 @@ mod tests {
         app.on_key(key(KeyCode::Tab)); // Chat -> Agents
         app.on_key(key(KeyCode::Char('e')));
         assert!(app.enrage_active);
+        finish_transition(&mut app);
         app.on_key(key(KeyCode::Char('E')));
         assert!(!app.enrage_active);
     }
@@ -1167,6 +1258,7 @@ mod tests {
         let fx = FakeHarness::new("esc", HISTORY);
         let mut app = enrage_app("esc", &fx);
         app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
         app.on_key(key(KeyCode::Esc));
         assert!(!app.enrage_active);
         assert!(app.enrage.is_some(), "harness state is kept");
@@ -1184,6 +1276,7 @@ mod tests {
         app.enrage = EnrageState::build(fx.path(), &pool);
         app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
         assert!(app.enrage_active);
+        finish_transition(&mut app);
 
         type_str(&mut app, "abc");
         assert!(app.input.is_empty(), "chat must not receive keys");
@@ -1206,5 +1299,57 @@ mod tests {
         let mut app = App::with_store_root(temp_store_root("poll"));
         app.poll_harness();
         assert!(app.enrage.is_none());
+    }
+
+    #[test]
+    fn toggling_enrage_on_starts_enter_transition() {
+        let fx = FakeHarness::new("tr-enter", HISTORY);
+        let mut app = enrage_app("tr-enter", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.enrage_active);
+        let transition = app.transition.expect("entering starts a sweep");
+        assert_eq!(transition.direction, Direction::Enter);
+    }
+
+    #[test]
+    fn toggling_enrage_off_starts_exit_transition() {
+        let fx = FakeHarness::new("tr-exit", HISTORY);
+        let mut app = enrage_app("tr-exit", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        app.on_key(key(KeyCode::Esc)); // skips the enter sweep; consumed, stays on
+        assert!(app.transition.is_none(), "a key skips the sweep");
+        assert!(app.enrage_active);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(!app.enrage_active);
+        let transition = app.transition.expect("leaving starts a sweep");
+        assert_eq!(transition.direction, Direction::Exit);
+    }
+
+    #[test]
+    fn key_press_skips_enrage_transition_without_toggling() {
+        let fx = FakeHarness::new("tr-skip", HISTORY);
+        let mut app = enrage_app("tr-skip", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.transition.is_some());
+        app.on_key(key(KeyCode::Tab));
+        assert!(app.transition.is_none(), "the key skips the sweep");
+        assert!(app.enrage_active, "the skipping key does not reach Enrage");
+    }
+
+    #[test]
+    fn reduced_motion_yields_no_transition() {
+        let fx = FakeHarness::new("tr-reduced", HISTORY);
+        let mut app = enrage_app("tr-reduced", &fx);
+        app.reduced_motion = true;
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.enrage_active, "Enrage still toggles");
+        assert!(app.transition.is_none());
+    }
+
+    #[test]
+    fn reduced_motion_env_value_must_be_one() {
+        assert!(reduced_motion_from_env(Some("1")));
+        assert!(!reduced_motion_from_env(Some("0")));
+        assert!(!reduced_motion_from_env(None));
     }
 }

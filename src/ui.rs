@@ -58,6 +58,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if let Some(dialog) = &app.dialog {
         crate::dialog::render(frame, area, dialog);
     }
+    if let Some(transition) = &app.transition {
+        crate::transition::render_overlay(frame, area, transition);
+    }
 }
 
 /// Splits the screen into the three panel columns and the bottom status bar.

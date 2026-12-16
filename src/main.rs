@@ -19,6 +19,8 @@ mod settings;
 mod stitch;
 #[allow(dead_code)]
 mod theme;
+#[allow(dead_code)]
+mod transition;
 mod ui;
 
 use std::io::{self, Stdout};
@@ -64,7 +66,13 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
         app.poll_harness();
         terminal.draw(|frame| ui::draw(frame, &app))?;
 
-        if event::poll(Duration::from_millis(50))? {
+        // While a transition runs, wake every tick to advance it.
+        let timeout = if app.transition.is_some() {
+            transition::TICK
+        } else {
+            Duration::from_millis(50)
+        };
+        if event::poll(timeout)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.on_key(key),
                 Event::Mouse(mouse) => {
@@ -74,6 +82,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
                 _ => {}
             }
         }
+        app.tick_transition();
 
         if app.should_quit {
             break;
