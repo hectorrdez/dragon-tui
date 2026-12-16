@@ -1,4 +1,7 @@
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// Lines moved by one PageUp / PageDown press.
+pub const PAGE_LINES: u16 = 5;
 
 /// Panel that currently receives focus. Tab cycles it forward, BackTab backward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,9 +29,26 @@ impl Focus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub text: String,
+}
+
 pub struct App {
     pub should_quit: bool,
     pub focus: Focus,
+    pub messages: Vec<ChatMessage>,
+    /// Text being composed in the chat input box. May contain '\n'.
+    pub input: String,
+    /// Lines scrolled up from the newest message (0 = bottom).
+    pub scroll: u16,
 }
 
 impl App {
@@ -36,16 +56,85 @@ impl App {
         Self {
             should_quit: false,
             focus: Focus::Chat,
+            // Fake history until the session layer exists.
+            messages: vec![
+                ChatMessage {
+                    role: Role::User,
+                    text: "revisa el adaptador de Codex".into(),
+                },
+                ChatMessage {
+                    role: Role::Agent,
+                    text: "El evento ToolCall llega sin id, lo arreglo.\nListo: 2 tests nuevos en verde."
+                        .into(),
+                },
+            ],
+            input: String::new(),
+            scroll: 0,
         }
     }
 
-    pub fn on_key(&mut self, key: KeyCode) {
-        match key {
-            KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Tab => self.focus = self.focus.cycle_forward(),
-            KeyCode::BackTab => self.focus = self.focus.cycle_backward(),
+    pub fn on_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+
+        match key.code {
+            KeyCode::Tab => {
+                self.focus = self.focus.cycle_forward();
+                return;
+            }
+            KeyCode::BackTab => {
+                self.focus = self.focus.cycle_backward();
+                return;
+            }
             _ => {}
         }
+
+        if self.focus == Focus::Chat {
+            self.on_chat_key(key);
+        } else if key.code == KeyCode::Char('q') && !ctrl && !alt {
+            self.should_quit = true;
+        }
+    }
+
+    fn on_chat_key(&mut self, key: KeyEvent) {
+        let newline = key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Enter if newline => self.input.push('\n'),
+            KeyCode::Enter => self.send(),
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.input.push(c)
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(PAGE_LINES),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE_LINES),
+            _ => {}
+        }
+    }
+
+    /// Moves the input into the message list. Blank input is ignored.
+    fn send(&mut self) {
+        if self.input.trim().is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.input);
+        self.messages.push(ChatMessage {
+            role: Role::User,
+            text,
+        });
+        self.scroll = 0;
     }
 }
 
@@ -59,17 +148,57 @@ impl Default for App {
 mod tests {
     use super::*;
 
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::from(code)
+    }
+
+    fn with_mods(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn type_str(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+    }
+
     #[test]
-    fn q_sets_should_quit() {
+    fn q_quits_outside_chat() {
         let mut app = App::new();
-        app.on_key(KeyCode::Char('q'));
+        app.on_key(key(KeyCode::Tab)); // Chat -> Agents
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn q_types_into_chat_input() {
+        let mut app = App::new();
+        assert_eq!(app.focus, Focus::Chat);
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert_eq!(app.input, "q");
+    }
+
+    #[test]
+    fn ctrl_c_quits_in_chat() {
+        let mut app = App::new();
+        app.on_key(with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_c_quits_outside_chat() {
+        let mut app = App::new();
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
     }
 
     #[test]
     fn other_keys_do_not_quit() {
         let mut app = App::new();
-        app.on_key(KeyCode::Char('j'));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Char('j')));
         assert!(!app.should_quit);
     }
 
@@ -80,31 +209,116 @@ mod tests {
     }
 
     #[test]
+    fn seeds_two_fake_messages() {
+        let app = App::new();
+        assert_eq!(app.messages.len(), 2);
+        assert_eq!(app.messages[0].role, Role::User);
+        assert_eq!(app.messages[1].role, Role::Agent);
+    }
+
+    #[test]
     fn tab_cycles_focus_forward() {
         let mut app = App::new();
-        app.on_key(KeyCode::Tab);
+        app.on_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Focus::Agents);
-        app.on_key(KeyCode::Tab);
+        app.on_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Focus::Conversations);
-        app.on_key(KeyCode::Tab);
+        app.on_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Focus::Chat);
     }
 
     #[test]
     fn backtab_cycles_focus_backward() {
         let mut app = App::new();
-        app.on_key(KeyCode::BackTab);
+        app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Focus::Conversations);
-        app.on_key(KeyCode::BackTab);
+        app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Focus::Agents);
-        app.on_key(KeyCode::BackTab);
+        app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Focus::Chat);
     }
 
     #[test]
     fn tab_does_not_quit() {
         let mut app = App::new();
-        app.on_key(KeyCode::Tab);
+        app.on_key(key(KeyCode::Tab));
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn typing_appends_to_input() {
+        let mut app = App::new();
+        type_str(&mut app, "hola");
+        assert_eq!(app.input, "hola");
+    }
+
+    #[test]
+    fn backspace_deletes_last_char() {
+        let mut app = App::new();
+        type_str(&mut app, "hola");
+        app.on_key(key(KeyCode::Backspace));
+        assert_eq!(app.input, "hol");
+        app.on_key(key(KeyCode::Backspace));
+        app.on_key(key(KeyCode::Backspace));
+        app.on_key(key(KeyCode::Backspace));
+        app.on_key(key(KeyCode::Backspace)); // extra presses on empty input are harmless
+        assert_eq!(app.input, "");
+    }
+
+    #[test]
+    fn shift_enter_and_alt_enter_insert_newline() {
+        let mut app = App::new();
+        type_str(&mut app, "a");
+        app.on_key(with_mods(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_str(&mut app, "b");
+        app.on_key(with_mods(KeyCode::Enter, KeyModifiers::ALT));
+        type_str(&mut app, "c");
+        assert_eq!(app.input, "a\nb\nc");
+        assert_eq!(app.messages.len(), 2, "newline must not send");
+    }
+
+    #[test]
+    fn enter_sends_and_clears_input() {
+        let mut app = App::new();
+        type_str(&mut app, "hola");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.input, "");
+        assert_eq!(app.messages.len(), 3);
+        let last = app.messages.last().unwrap();
+        assert_eq!(last.role, Role::User);
+        assert_eq!(last.text, "hola");
+    }
+
+    #[test]
+    fn empty_enter_is_ignored() {
+        let mut app = App::new();
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.messages.len(), 2);
+        type_str(&mut app, "   ");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.messages.len(), 2);
+    }
+
+    #[test]
+    fn page_keys_scroll_messages() {
+        let mut app = App::new();
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(app.scroll, PAGE_LINES);
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(app.scroll, PAGE_LINES * 2);
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.scroll, PAGE_LINES);
+        app.on_key(key(KeyCode::PageDown));
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.scroll, 0, "scroll never goes below the bottom");
+    }
+
+    #[test]
+    fn sending_returns_scroll_to_bottom() {
+        let mut app = App::new();
+        app.on_key(key(KeyCode::PageUp));
+        type_str(&mut app, "x");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.scroll, 0);
     }
 }
