@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+mod agent;
 mod app;
 
 use std::io::{self, Stdout};
