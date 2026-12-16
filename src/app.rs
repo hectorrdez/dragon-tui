@@ -2041,8 +2041,8 @@ mod tests {
         let panel = &app.enrage.as_ref().unwrap().role_panels[0];
         assert_eq!(panel.selected_id(), Some("programador-2"));
 
-        app.on_key(key(KeyCode::Tab)); // orchestrator panel
-        app.on_key(key(KeyCode::Tab)); // wraps back to the pipeline
+        // The orchestrator has no bottom-row panel: Tab skips it and wraps to the pipeline.
+        app.on_key(key(KeyCode::Tab));
         assert_eq!(app.enrage.as_ref().unwrap().focus, 0);
         assert!(!app.should_quit);
     }

@@ -74,6 +74,18 @@ impl EnrageState {
         panel.selected_id().map(String::from)
     }
 
+    /// Indices of the role panels drawn in the bottom row. The orchestrator
+    /// keeps its panel for selection and events, but its chat lives in the
+    /// right column (feature 041), so it is not drawn here.
+    fn row_indices(&self) -> Vec<usize> {
+        self.role_panels
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.role != Role::Orquestador)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     /// Id of the pipeline card under the cursor, if any.
     pub fn selected_card_id(&self) -> Option<String> {
         let column = self.view.cursor.column;
@@ -162,10 +174,8 @@ impl EnrageState {
             self.focus = 0;
             return true;
         }
-        for (index, rect) in role_rects(roles_area, self.role_panels.len())
-            .into_iter()
-            .enumerate()
-        {
+        let shown = self.row_indices();
+        for (rect, index) in role_rects(roles_area, shown.len()).into_iter().zip(shown) {
             if !rect.contains(point) {
                 continue;
             }
@@ -180,13 +190,21 @@ impl EnrageState {
     }
 
     /// Moves the focus to the next (or previous) slot, wrapping around.
+    /// Slots of the hidden orchestrator panel are skipped; `o` still reaches it.
     pub fn cycle_focus(&mut self, forward: bool) {
         let slots = self.role_panels.len() + 1;
-        self.focus = if forward {
-            (self.focus + 1) % slots
-        } else {
-            (self.focus + slots - 1) % slots
-        };
+        let mut next = self.focus;
+        for _ in 0..slots {
+            next = if forward {
+                (next + 1) % slots
+            } else {
+                (next + slots - 1) % slots
+            };
+            if next == 0 || self.role_panels[next - 1].role != Role::Orquestador {
+                break;
+            }
+        }
+        self.focus = next;
     }
 
     /// Routes a key to the focused slot: the pipeline or the role panel.
@@ -280,14 +298,20 @@ pub(crate) fn role_rects(area: Rect, count: usize) -> Vec<Rect> {
 }
 
 fn render_role_row(frame: &mut Frame, area: Rect, state: &EnrageState) {
-    if state.role_panels.is_empty() {
+    let shown = state.row_indices();
+    if shown.is_empty() {
         let muted = Line::styled(" sin roles activos", Style::new().fg(theme::TEXT_SECONDARY));
         frame.render_widget(Paragraph::new(muted), area);
         return;
     }
-    let rects = role_rects(area, state.role_panels.len());
-    for (index, (panel, rect)) in state.role_panels.iter().zip(rects.iter()).enumerate() {
-        roles::render(frame, *rect, panel, state.focus == index + 1);
+    let rects = role_rects(area, shown.len());
+    for (rect, index) in rects.into_iter().zip(shown) {
+        roles::render(
+            frame,
+            rect,
+            &state.role_panels[index],
+            state.focus == index + 1,
+        );
     }
 }
 
@@ -485,5 +509,67 @@ mod tests {
         state.handle_key(KeyCode::Right);
         assert_eq!(state.view.cursor.column, 1, "pipeline untouched");
         assert_eq!(state.role_panels[0].selected_id(), Some("programador-2"));
+    }
+
+    fn pool_with_orchestrator() -> RolePool {
+        let mut pool = pool_with_roles();
+        pool.spawn(Role::Orquestador, "claude", "sonnet").unwrap();
+        pool
+    }
+
+    #[test]
+    fn orchestrator_panel_is_not_drawn_in_bottom_row() {
+        let fx = FakeHarness::new("orch-row", HISTORY);
+        let state = EnrageState::build(fx.path(), &pool_with_orchestrator()).expect("harness");
+        assert!(
+            state
+                .role_panels
+                .iter()
+                .any(|p| p.role == Role::Orquestador)
+        );
+        let text = rendered(&state, 120, 30);
+        assert!(!text.contains("Orquestador (1)"), "{text}");
+        assert!(text.contains("Programador (2)"), "{text}");
+        assert!(text.contains("Tester (1)"), "{text}");
+    }
+
+    #[test]
+    fn orchestrator_only_pool_shows_empty_bottom_row() {
+        let fx = FakeHarness::new("orch-only", HISTORY);
+        let mut pool = RolePool::new();
+        pool.spawn(Role::Orquestador, "claude", "sonnet").unwrap();
+        let state = EnrageState::build(fx.path(), &pool).expect("harness");
+        assert!(rendered(&state, 120, 30).contains("sin roles activos"));
+    }
+
+    #[test]
+    fn tab_cycle_skips_hidden_orchestrator_slot() {
+        let fx = FakeHarness::new("orch-tab", HISTORY);
+        let mut state = EnrageState::build(fx.path(), &pool_with_orchestrator()).expect("harness");
+        // Slots: 0 pipeline, 1 programador, 2 tester, 3 orquestador (hidden).
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            state.cycle_focus(true);
+            seen.push(state.focus);
+        }
+        assert_eq!(seen, [1, 2, 0, 1]);
+        state.cycle_focus(false);
+        assert_eq!(state.focus, 0, "backward also skips it");
+    }
+
+    #[test]
+    fn focus_role_still_selects_hidden_orchestrator() {
+        let fx = FakeHarness::new("orch-focus", HISTORY);
+        let mut state = EnrageState::build(fx.path(), &pool_with_orchestrator()).expect("harness");
+        assert!(state.focus_role(Role::Orquestador));
+        assert_eq!(
+            state.selected_instance_id().as_deref(),
+            Some("orquestador-1")
+        );
+        state.cycle_focus(true);
+        assert_eq!(
+            state.focus, 0,
+            "Tab leaves the hidden panel for the pipeline"
+        );
     }
 }
