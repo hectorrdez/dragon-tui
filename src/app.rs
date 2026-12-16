@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
-use crate::panels::agents::AgentsPanel;
+use crate::agent::event::AgentEvent;
+use crate::panels::agents::{AgentInfo, AgentsPanel};
+use crate::panels::detail::{self, AgentDetail};
 use crate::ui;
 
 use crate::dialog::{DialogResult, NewConversationDialog};
@@ -66,6 +69,10 @@ pub struct App {
     pub notice: Option<String>,
     store_root: PathBuf,
     pub agents: AgentsPanel,
+    /// Per-agent detail buffers, keyed by agent id.
+    pub details: HashMap<String, AgentDetail>,
+    /// Id of the agent whose detail view is open, if any.
+    pub open_detail: Option<String>,
 }
 
 impl App {
@@ -73,9 +80,10 @@ impl App {
         Self::with_store_root(SessionStore::default_root())
     }
 
-    /// App that persists sessions under `store_root`.
+    /// App that persists sessions under `store_root`. Seeds the mock agents'
+    /// detail buffers through the same path real events use.
     pub fn with_store_root(store_root: PathBuf) -> Self {
-        Self {
+        let mut app = Self {
             should_quit: false,
             focus: Focus::Chat,
             dialog: None,
@@ -97,7 +105,33 @@ impl App {
             input: String::new(),
             scroll: 0,
             agents: AgentsPanel::seeded(),
+            details: HashMap::new(),
+            open_detail: None,
+        };
+        // Seed each mock agent's detail buffer through the same path real events use.
+        let seeded: Vec<AgentInfo> = app.agents.agents.clone();
+        for info in seeded {
+            app.details.insert(info.id.clone(), AgentDetail::new(&info));
+            for event in detail::fake_events() {
+                app.on_agent_event(&info.id, &event);
+            }
         }
+        app
+    }
+
+    /// Routes one event of agent `agent_id` to the panel counters and its detail buffer.
+    pub fn on_agent_event(&mut self, agent_id: &str, event: &AgentEvent) {
+        self.agents.apply_event(agent_id, event);
+        if let Some(buffer) = self.details.get_mut(agent_id) {
+            buffer.apply(event);
+        }
+    }
+
+    /// Detail view of the open agent, when one is open.
+    pub fn open_detail_view(&self) -> Option<&AgentDetail> {
+        self.open_detail
+            .as_ref()
+            .and_then(|id| self.details.get(id))
     }
 
     /// Fills `conversations` with the sessions stored under the store root.
@@ -136,6 +170,11 @@ impl App {
             return;
         }
 
+        if self.open_detail.is_some() {
+            self.on_detail_key(key.code);
+            return;
+        }
+
         if ctrl && key.code == KeyCode::Char('n') {
             self.dialog = Some(NewConversationDialog::new());
             return;
@@ -150,6 +189,10 @@ impl App {
                 self.focus = self.focus.cycle_backward();
                 return;
             }
+            KeyCode::Enter if self.focus == Focus::Agents => {
+                self.open_selected_detail();
+                return;
+            }
             _ => {}
         }
 
@@ -159,6 +202,31 @@ impl App {
             // Selection moved; handled by the panel.
         } else if key.code == KeyCode::Char('q') && !ctrl && !alt {
             self.should_quit = true;
+        }
+    }
+
+    /// Opens the detail view of the highlighted agent.
+    fn open_selected_detail(&mut self) {
+        let Some(agent) = self.agents.selected_agent() else {
+            return;
+        };
+        let id = agent.id.clone();
+        if self.details.contains_key(&id) {
+            self.open_detail = Some(id);
+        }
+    }
+
+    /// Keys while the detail view is open: Esc closes it, the rest go to the view.
+    fn on_detail_key(&mut self, code: KeyCode) {
+        if code == KeyCode::Esc {
+            self.open_detail = None;
+            return;
+        }
+        let Some(id) = self.open_detail.as_ref() else {
+            return;
+        };
+        if let Some(buffer) = self.details.get_mut(id) {
+            buffer.handle_key(code);
         }
     }
 

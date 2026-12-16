@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::{App, Focus, Role};
-use crate::panels::agents;
+use crate::panels::{agents, detail};
 use crate::theme;
 
 const TITLE_CONVERSATIONS: &str = " Conversaciones ";
@@ -13,6 +13,8 @@ const TITLE_CHAT: &str = " Chat ";
 
 /// Key hints shown on the bottom bar.
 const KEY_HINTS: &str = " Tab foco   Enter enviar   q salir";
+/// Key hints shown while the agent detail view is open.
+const DETAIL_KEY_HINTS: &str = " Esc volver  Enter expandir";
 
 /// The input box grows with its content up to this many text lines.
 const INPUT_MAX_LINES: usize = 5;
@@ -23,10 +25,17 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     let ([left, center, right], status_bar) = layout(area);
 
-    render_conversations(frame, left, app, app.focus == Focus::Conversations);
-    render_chat(frame, center, app, app.focus == Focus::Chat);
-    agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
-    render_status_bar(frame, status_bar);
+    if let Some(agent) = app.open_detail_view() {
+        // The detail view takes the whole main area (all three columns).
+        let main = Rect::new(left.x, left.y, right.right() - left.x, left.height);
+        detail::render(frame, main, agent);
+        render_status_bar(frame, status_bar, DETAIL_KEY_HINTS);
+    } else {
+        render_conversations(frame, left, app, app.focus == Focus::Conversations);
+        render_chat(frame, center, app, app.focus == Focus::Chat);
+        agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
+        render_status_bar(frame, status_bar, KEY_HINTS);
+    }
 
     if let Some(dialog) = &app.dialog {
         crate::dialog::render(frame, area, dialog);
@@ -48,11 +57,8 @@ pub fn layout(screen: Rect) -> ([Rect; 3], Rect) {
     (columns, status_bar)
 }
 
-fn render_status_bar(frame: &mut Frame, area: Rect) {
-    frame.render_widget(
-        Paragraph::new(KEY_HINTS).style(theme::status_bar_style()),
-        area,
-    );
+fn render_status_bar(frame: &mut Frame, area: Rect, hints: &str) {
+    frame.render_widget(Paragraph::new(hints).style(theme::status_bar_style()), area);
 }
 
 fn render_conversations(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
@@ -157,7 +163,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool, rows: u
 
 /// Estimated number of rows `text` occupies when word-wrapped to `width` columns.
 /// Mirrors ratatui's greedy word wrap, counting chars rather than display width.
-fn wrapped_rows(text: &str, width: usize) -> usize {
+pub fn wrapped_rows(text: &str, width: usize) -> usize {
     if width == 0 {
         return 1;
     }

@@ -1,0 +1,721 @@
+//! Agent detail view: live reasoning, tool calls and the subagent tree of one agent.
+//! Opened from the Agents panel; it replaces the main area while open.
+
+use crossterm::event::KeyCode;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+
+use crate::agent::event::AgentEvent;
+use crate::app::PAGE_LINES;
+use crate::panels::agents::AgentInfo;
+use crate::theme::{self, Status};
+use crate::ui::wrapped_rows;
+
+pub const TITLE_HEADER: &str = " Agente ";
+pub const TITLE_REASONING: &str = " Razonamiento ";
+pub const TITLE_TOOLS: &str = " Herramientas ";
+pub const TITLE_SUBAGENTS: &str = " Subagentes ";
+
+/// Marker of a collapsed tool call.
+pub const COLLAPSED: &str = "▸";
+/// Marker of an expanded tool call.
+pub const EXPANDED: &str = "▾";
+
+/// One tool call, paired with its result once the matching `ToolResult` arrives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolEntry {
+    pub id: String,
+    pub name: String,
+    pub args: serde_json::Value,
+    pub result: Option<ToolOutput>,
+    pub expanded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub output: String,
+    pub is_error: bool,
+}
+
+/// A spawned subagent. `parent_id` may name another subagent (nesting) or
+/// anything else (e.g. the tool call that spawned it), which makes it a root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentNode {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub status: Status,
+}
+
+/// View state for one agent, built by applying its `AgentEvent` stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentDetail {
+    pub name: String,
+    pub model: String,
+    pub status: Status,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub reasoning: String,
+    /// Lines scrolled up from the newest reasoning line. 0 = tail-follow.
+    pub reasoning_scroll: usize,
+    pub tools: Vec<ToolEntry>,
+    /// Index of the highlighted tool call. Always 0 when there are none.
+    pub selected_tool: usize,
+    pub subagents: Vec<SubagentNode>,
+}
+
+impl AgentDetail {
+    /// Empty view for `info`, carrying over its header data.
+    pub fn new(info: &AgentInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            model: info.model.clone(),
+            status: info.status,
+            input_tokens: info.input_tokens,
+            output_tokens: info.output_tokens,
+            cost_usd: info.cost_usd,
+            reasoning: String::new(),
+            reasoning_scroll: 0,
+            tools: Vec::new(),
+            selected_tool: 0,
+            subagents: Vec::new(),
+        }
+    }
+
+    /// Folds one event into the view. `Text` is the final answer, not part of
+    /// this view, so it is ignored. A `ToolResult` whose id matches no call is dropped.
+    pub fn apply(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::Thinking(text) => self.reasoning.push_str(text),
+            AgentEvent::Text(_) => {}
+            AgentEvent::ToolCall { id, name, args } => self.tools.push(ToolEntry {
+                id: id.clone(),
+                name: name.clone(),
+                args: args.clone(),
+                result: None,
+                expanded: false,
+            }),
+            AgentEvent::ToolResult {
+                id,
+                output,
+                is_error,
+            } => {
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|tool| tool.id == *id && tool.result.is_none())
+                {
+                    tool.result = Some(ToolOutput {
+                        output: output.clone(),
+                        is_error: *is_error,
+                    });
+                }
+            }
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
+                self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
+            }
+            AgentEvent::SubagentSpawn {
+                id,
+                parent_id,
+                name,
+            } => {
+                if !self.subagents.iter().any(|node| node.id == *id) {
+                    self.subagents.push(SubagentNode {
+                        id: id.clone(),
+                        name: name.clone(),
+                        parent_id: parent_id.clone(),
+                        status: Status::Running,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Handles keys that belong to this view. Returns true when consumed.
+    /// Esc is not handled here: the owner closes the view.
+    pub fn handle_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Up => self.select_prev_tool(),
+            KeyCode::Down => self.select_next_tool(),
+            KeyCode::Enter => self.toggle_selected_tool(),
+            KeyCode::PageUp => self.scroll_reasoning_up(usize::from(PAGE_LINES)),
+            KeyCode::PageDown => self.scroll_reasoning_down(usize::from(PAGE_LINES)),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn select_next_tool(&mut self) {
+        if !self.tools.is_empty() {
+            self.selected_tool = (self.selected_tool + 1).min(self.tools.len() - 1);
+        }
+    }
+
+    pub fn select_prev_tool(&mut self) {
+        self.selected_tool = self.selected_tool.saturating_sub(1);
+    }
+
+    /// Expands or collapses the highlighted tool call. No-op without tools.
+    pub fn toggle_selected_tool(&mut self) {
+        if let Some(tool) = self.tools.get_mut(self.selected_tool) {
+            tool.expanded = !tool.expanded;
+        }
+    }
+
+    pub fn scroll_reasoning_up(&mut self, lines: usize) {
+        self.reasoning_scroll = self.reasoning_scroll.saturating_add(lines);
+    }
+
+    pub fn scroll_reasoning_down(&mut self, lines: usize) {
+        self.reasoning_scroll = self.reasoning_scroll.saturating_sub(lines);
+    }
+}
+
+/// Subagents in tree order, each with its box-drawing prefix (`├─ `, `└─ `, with
+/// `│  ` guides for deeper levels). Returns `(prefix, index into nodes)` pairs.
+pub fn subagent_tree(nodes: &[SubagentNode]) -> Vec<(String, usize)> {
+    let parents: Vec<Option<usize>> = (0..nodes.len())
+        .map(|index| parent_index(nodes, index))
+        .collect();
+    let mut rows = Vec::new();
+    let mut seen = vec![false; nodes.len()];
+    for root in (0..nodes.len()).filter(|&i| parents[i].is_none()) {
+        push_subagent(nodes, &parents, root, "", "", &mut seen, &mut rows);
+    }
+    // Nodes in a parent cycle have no root; list them flat so none disappear.
+    for index in 0..nodes.len() {
+        push_subagent(nodes, &parents, index, "", "", &mut seen, &mut rows);
+    }
+    rows
+}
+
+/// Index of the subagent named by `nodes[index].parent_id`, if there is one.
+fn parent_index(nodes: &[SubagentNode], index: usize) -> Option<usize> {
+    let parent = nodes[index].parent_id.as_ref()?;
+    nodes
+        .iter()
+        .enumerate()
+        .find(|(other, node)| *other != index && node.id == *parent)
+        .map(|(other, _)| other)
+}
+
+fn push_subagent(
+    nodes: &[SubagentNode],
+    parents: &[Option<usize>],
+    index: usize,
+    own_prefix: &str,
+    indent: &str,
+    seen: &mut [bool],
+    rows: &mut Vec<(String, usize)>,
+) {
+    if seen[index] {
+        return;
+    }
+    seen[index] = true;
+    rows.push((own_prefix.to_string(), index));
+    let children: Vec<usize> = (0..nodes.len())
+        .filter(|&child| parents[child] == Some(index))
+        .collect();
+    for (position, &child) in children.iter().enumerate() {
+        let last = position + 1 == children.len();
+        let connector = if last { "└─ " } else { "├─ " };
+        let guide = if last { "   " } else { "│  " };
+        let child_prefix = format!("{indent}{connector}");
+        let child_indent = format!("{indent}{guide}");
+        push_subagent(
+            nodes,
+            parents,
+            child,
+            &child_prefix,
+            &child_indent,
+            seen,
+            rows,
+        );
+    }
+}
+
+/// Fake event sequence seeding the detail view of each mock agent until the
+/// session layer feeds real events.
+pub fn fake_events() -> Vec<AgentEvent> {
+    vec![
+        AgentEvent::Thinking("Revisar el adaptador de Codex: el ToolCall llega sin id.\n".into()),
+        AgentEvent::Thinking("Buscar donde se parsea el evento y añadir el id.".into()),
+        AgentEvent::ToolCall {
+            id: "t1".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({"path": "src/agent/codex.rs"}),
+        },
+        AgentEvent::ToolResult {
+            id: "t1".into(),
+            output: "fn parse_tool_call(line: &str) -> Option<AgentEvent>\n".into(),
+            is_error: false,
+        },
+        AgentEvent::ToolCall {
+            id: "t2".into(),
+            name: "bash".into(),
+            args: serde_json::json!({"cmd": "cargo test codex"}),
+        },
+        AgentEvent::ToolResult {
+            id: "t2".into(),
+            output: "error[E0425]: cannot find value `id`".into(),
+            is_error: true,
+        },
+        AgentEvent::SubagentSpawn {
+            id: "s1".into(),
+            parent_id: Some("t2".into()),
+            name: "tester".into(),
+        },
+        AgentEvent::SubagentSpawn {
+            id: "s2".into(),
+            parent_id: Some("s1".into()),
+            name: "fixer".into(),
+        },
+        AgentEvent::Usage {
+            input_tokens: 1200,
+            output_tokens: 340,
+        },
+    ]
+}
+
+/// Draws the detail view into `area` (the whole main area).
+pub fn render(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+    let subagent_rows = subagent_tree(&detail.subagents);
+    let subagent_height = u16::try_from(subagent_rows.len().max(1))
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let [header, reasoning, tools, subagents] = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Fill(1),
+        Constraint::Fill(2),
+        Constraint::Length(subagent_height),
+    ])
+    .areas(area);
+
+    render_header(frame, header, detail);
+    render_reasoning(frame, reasoning, detail);
+    render_tools(frame, tools, detail);
+    render_subagents(frame, subagents, &subagent_rows, detail);
+}
+
+fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+    let block = theme::panel_block(TITLE_HEADER, false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                detail.name.as_str(),
+                Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            theme::status_badge(detail.status),
+        ]),
+        Line::styled(
+            detail.model.as_str(),
+            Style::new().fg(theme::TEXT_SECONDARY),
+        ),
+        Line::styled(
+            format!(
+                "in {} out {}  ${:.4}",
+                detail.input_tokens, detail.output_tokens, detail.cost_usd
+            ),
+            Style::new().fg(theme::TEXT),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_reasoning(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+    let block = theme::panel_block(TITLE_REASONING, false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines: Vec<Line> = if detail.reasoning.is_empty() {
+        vec![Line::styled(
+            "sin razonamiento",
+            Style::new().fg(theme::TEXT_SECONDARY),
+        )]
+    } else {
+        detail
+            .reasoning
+            .split('\n')
+            .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
+            .collect()
+    };
+
+    // Tail-follow: with no scroll offset the newest lines stay visible.
+    let rows = wrapped_rows(&detail.reasoning, inner.width as usize);
+    let max_scroll = rows.saturating_sub(inner.height as usize);
+    let from_bottom = detail.reasoning_scroll.min(max_scroll);
+    let top = u16::try_from(max_scroll - from_bottom).unwrap_or(u16::MAX);
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((top, 0)),
+        inner,
+    );
+}
+
+fn render_tools(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+    let block = theme::panel_block(TITLE_TOOLS, true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if detail.tools.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "sin herramientas",
+                Style::new().fg(theme::TEXT_SECONDARY),
+            )),
+            inner,
+        );
+        return;
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut selected_line = 0usize;
+    for (index, tool) in detail.tools.iter().enumerate() {
+        let selected = index == detail.selected_tool;
+        if selected {
+            selected_line = lines.len();
+        }
+        let (bar, name_style) = if selected {
+            (
+                Span::styled(theme::SELECTED_BAR, theme::selected_bar_style()),
+                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (Span::raw(" "), Style::new().fg(theme::TEXT))
+        };
+        let marker = if tool.expanded { EXPANDED } else { COLLAPSED };
+        let (state, state_color) = match &tool.result {
+            None => ("pendiente", theme::TEXT_SECONDARY),
+            Some(result) if result.is_error => ("error", theme::STATUS_ERROR),
+            Some(_) => ("ok", theme::STATUS_RUNNING),
+        };
+        lines.push(Line::from(vec![
+            bar,
+            Span::raw(format!(" {marker} ")),
+            Span::styled(tool.name.clone(), name_style),
+            Span::styled(format!("  {state}"), Style::new().fg(state_color)),
+        ]));
+
+        if tool.expanded {
+            let args =
+                serde_json::to_string_pretty(&tool.args).unwrap_or_else(|_| tool.args.to_string());
+            lines.push(Line::styled(
+                "    args",
+                Style::new().fg(theme::TEXT_SECONDARY),
+            ));
+            for arg_line in args.lines() {
+                lines.push(Line::styled(
+                    format!("    {arg_line}"),
+                    Style::new().fg(theme::TEXT),
+                ));
+            }
+            lines.push(Line::styled(
+                "    salida",
+                Style::new().fg(theme::TEXT_SECONDARY),
+            ));
+            match &tool.result {
+                None => lines.push(Line::styled(
+                    "    (sin resultado todavia)",
+                    Style::new().fg(theme::TEXT_SECONDARY),
+                )),
+                Some(result) => {
+                    let color = if result.is_error {
+                        theme::STATUS_ERROR
+                    } else {
+                        theme::TEXT
+                    };
+                    for output_line in result.output.lines() {
+                        lines.push(Line::styled(
+                            format!("    {output_line}"),
+                            Style::new().fg(color),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep the highlighted tool call on screen. Lines are not wrapped so that
+    // line indexes match rows.
+    let visible = inner.height as usize;
+    let top = if selected_line >= visible {
+        selected_line + 1 - visible
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(lines).scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
+        inner,
+    );
+}
+
+fn render_subagents(frame: &mut Frame, area: Rect, rows: &[(String, usize)], detail: &AgentDetail) {
+    let block = theme::panel_block(TITLE_SUBAGENTS, false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines: Vec<Line> = if rows.is_empty() {
+        vec![Line::styled(
+            " sin subagentes",
+            Style::new().fg(theme::TEXT_SECONDARY),
+        )]
+    } else {
+        rows.iter()
+            .map(|(prefix, index)| {
+                let node = &detail.subagents[*index];
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {prefix}{}  ", node.name),
+                        Style::new().fg(theme::TEXT),
+                    ),
+                    theme::status_badge(node.status),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crossterm::event::KeyEvent;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    const WIDTH: u16 = 80;
+    const HEIGHT: u16 = 30;
+
+    fn info() -> AgentInfo {
+        AgentInfo::new("claude-1", "claude-1", "claude-sonnet", Status::Running)
+    }
+
+    fn call(id: &str) -> AgentEvent {
+        AgentEvent::ToolCall {
+            id: id.into(),
+            name: format!("tool-{id}"),
+            args: serde_json::json!({"n": id}),
+        }
+    }
+
+    fn result(id: &str, output: &str, is_error: bool) -> AgentEvent {
+        AgentEvent::ToolResult {
+            id: id.into(),
+            output: output.into(),
+            is_error,
+        }
+    }
+
+    fn spawn(id: &str, parent: Option<&str>) -> AgentEvent {
+        AgentEvent::SubagentSpawn {
+            id: id.into(),
+            parent_id: parent.map(Into::into),
+            name: format!("sub-{id}"),
+        }
+    }
+
+    fn render_detail(detail: &AgentDetail) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), detail))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_text(buffer: &Buffer) -> String {
+        buffer.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn apply_matches_results_to_calls_by_id() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&call("t1"));
+        detail.apply(&call("t2"));
+        detail.apply(&result("t2", "dos", true));
+        detail.apply(&result("t1", "uno", false));
+        detail.apply(&result("ghost", "nadie", false));
+
+        assert_eq!(detail.tools.len(), 2);
+        assert_eq!(detail.tools[0].id, "t1");
+        assert_eq!(
+            detail.tools[0].result,
+            Some(ToolOutput {
+                output: "uno".into(),
+                is_error: false
+            })
+        );
+        assert_eq!(
+            detail.tools[1].result,
+            Some(ToolOutput {
+                output: "dos".into(),
+                is_error: true
+            })
+        );
+    }
+
+    #[test]
+    fn apply_accumulates_reasoning_and_usage() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&AgentEvent::Thinking("hola ".into()));
+        detail.apply(&AgentEvent::Thinking("mundo".into()));
+        detail.apply(&AgentEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 4,
+        });
+        detail.apply(&AgentEvent::Text("ignorado".into()));
+        assert_eq!(detail.reasoning, "hola mundo");
+        assert_eq!((detail.input_tokens, detail.output_tokens), (10, 4));
+    }
+
+    #[test]
+    fn enter_toggles_selected_tool() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&call("t1"));
+        detail.apply(&call("t2"));
+        assert!(detail.handle_key(KeyCode::Enter));
+        assert!(detail.tools[0].expanded);
+        assert!(detail.handle_key(KeyCode::Down));
+        assert!(detail.handle_key(KeyCode::Down));
+        assert_eq!(detail.selected_tool, 1, "clamped at last tool");
+        assert!(detail.handle_key(KeyCode::Enter));
+        assert!(detail.tools[1].expanded);
+        assert!(detail.handle_key(KeyCode::Up));
+        assert!(detail.handle_key(KeyCode::Enter));
+        assert!(!detail.tools[0].expanded, "collapsed again");
+    }
+
+    #[test]
+    fn reasoning_follows_tail_until_scrolled() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&AgentEvent::Thinking("a".into()));
+        assert_eq!(detail.reasoning_scroll, 0);
+        detail.handle_key(KeyCode::PageUp);
+        assert_eq!(detail.reasoning_scroll, usize::from(PAGE_LINES));
+        detail.handle_key(KeyCode::PageDown);
+        detail.handle_key(KeyCode::PageDown);
+        assert_eq!(detail.reasoning_scroll, 0, "never below the tail");
+    }
+
+    #[test]
+    fn subagent_tree_nests_by_parent_id() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&spawn("s1", Some("t1")));
+        detail.apply(&spawn("s2", Some("s1")));
+        detail.apply(&spawn("s3", Some("s1")));
+        detail.apply(&spawn("s4", Some("s2")));
+        let rows: Vec<(String, String)> = subagent_tree(&detail.subagents)
+            .into_iter()
+            .map(|(prefix, index)| (prefix, detail.subagents[index].id.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("".to_string(), "s1".to_string()),
+                ("├─ ".to_string(), "s2".to_string()),
+                ("│  └─ ".to_string(), "s4".to_string()),
+                ("└─ ".to_string(), "s3".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn subagent_with_unknown_parent_is_a_root() {
+        let nodes = vec![SubagentNode {
+            id: "s9".into(),
+            name: "orphan".into(),
+            parent_id: Some("nope".into()),
+            status: Status::Running,
+        }];
+        let rows = subagent_tree(&nodes);
+        assert_eq!(rows, vec![("".to_string(), 0)]);
+    }
+
+    #[test]
+    fn render_shows_three_sections_and_markers() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&AgentEvent::Thinking("pensando".into()));
+        detail.apply(&call("t1"));
+        detail.apply(&result("t1", "salida", false));
+        let text = buffer_text(&render_detail(&detail));
+        assert!(text.contains("Razonamiento"));
+        assert!(text.contains("Herramientas"));
+        assert!(text.contains("Subagentes"));
+        assert!(text.contains(COLLAPSED));
+        assert!(!text.contains(EXPANDED));
+
+        detail.toggle_selected_tool();
+        let text = buffer_text(&render_detail(&detail));
+        assert!(text.contains(EXPANDED));
+        assert!(text.contains("salida"));
+    }
+
+    #[test]
+    fn expanded_error_output_uses_error_color() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&call("t1"));
+        detail.apply(&result("t1", "boom here", true));
+        detail.toggle_selected_tool();
+        let buffer = render_detail(&detail);
+        let row = (0..HEIGHT)
+            .map(|y| (0..WIDTH).map(|x| (x, y)).collect::<Vec<_>>())
+            .find(|cells| {
+                cells
+                    .iter()
+                    .map(|&(x, y)| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("boom")
+            })
+            .expect("error output is rendered");
+        let start = row
+            .iter()
+            .position(|&(x, y)| buffer[(x, y)].symbol() == "b")
+            .unwrap();
+        let (x, y) = row[start];
+        assert_eq!(buffer[(x, y)].fg, theme::STATUS_ERROR);
+    }
+
+    #[test]
+    fn render_tail_shows_newest_reasoning() {
+        let mut detail = AgentDetail::new(&info());
+        let long: String = (0..40).map(|i| format!("linea {i:02}\n")).collect();
+        detail.apply(&AgentEvent::Thinking(long));
+        let text = buffer_text(&render_detail(&detail));
+        assert!(text.contains("linea 39"));
+        assert!(!text.contains("linea 00"));
+    }
+
+    #[test]
+    fn app_enter_opens_detail_and_esc_closes_it() {
+        let mut app = App::new();
+        app.on_key(KeyEvent::from(KeyCode::Tab)); // Chat -> Agents
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.open_detail.as_deref(), Some("codex-1"));
+
+        let text = buffer_text(&{
+            let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+            terminal.backend().buffer().clone()
+        });
+        assert!(text.contains("Razonamiento"));
+        assert!(text.contains("Esc volver"));
+
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.open_detail, None);
+    }
+}
