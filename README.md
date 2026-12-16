@@ -117,6 +117,43 @@ Enrage solo está disponible si el directorio desde el que se lanza dragon-tui c
 
 La pantalla de Ajustes (F2) indica qué adaptadores están disponibles.
 
+## Instalación rápida
+
+Para Windows 11, sin permisos de administrador:
+
+1. Descarga el zip de la última versión desde la sección **Releases** del repositorio.
+2. Descomprímelo en una carpeta.
+3. Desde esa carpeta, ejecuta el instalador:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File install.ps1
+   ```
+
+4. Abre una terminal nueva y arranca la app desde cualquier directorio con:
+
+   ```powershell
+   dt
+   ```
+
+   `dragon-tui` también funciona. El instalador copia el ejecutable a `%LOCALAPPDATA%\dragon-tui\bin` (como `dragon-tui.exe` y `dt.exe`) y añade esa carpeta al PATH de tu usuario. Si ya existe otro comando `dt` en el PATH, el instalador no lo sobrescribe salvo que pases `-Force`.
+
+Para desinstalar, ejecuta el mismo script con `-Uninstall`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
+```
+
+Esto borra los dos ejecutables, quita la entrada del PATH y elimina la carpeta si queda vacía.
+
+**Alternativas**
+
+- Con Rust instalado, `cargo install --path .` deja `dragon-tui.exe` en `~/.cargo/bin`, que suele estar ya en el PATH.
+- Si prefieres un nombre corto sin copiar el ejecutable, añade un alias en tu perfil de PowerShell (`$PROFILE`):
+
+  ```powershell
+  Set-Alias dt dragon-tui
+  ```
+
 ## Compilar y ejecutar
 
 ```bash
