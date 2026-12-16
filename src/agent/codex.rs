@@ -17,8 +17,19 @@ use super::event::AgentEvent;
 pub struct CodexAdapter {
     program: String,
     cwd: Option<PathBuf>,
+    model: Option<String>,
     prompt: Option<String>,
     child: Option<Child>,
+}
+
+/// Arguments of one `codex exec` run. Empty `model` keeps the CLI default.
+pub fn exec_args(prompt: &str, model: Option<&str>) -> Vec<String> {
+    let mut args = vec!["exec".to_string(), "--json".to_string()];
+    if let Some(model) = model {
+        args.extend(["-m".to_string(), model.to_string()]);
+    }
+    args.push(prompt.to_string());
+    args
 }
 
 impl CodexAdapter {
@@ -28,10 +39,18 @@ impl CodexAdapter {
         self
     }
 
+    /// Model passed as `-m`. Blank keeps the CLI default.
+    pub fn with_model(mut self, model: impl AsRef<str>) -> Self {
+        let model = model.as_ref().trim();
+        self.model = (!model.is_empty()).then(|| model.to_string());
+        self
+    }
+
     pub fn new(cwd: Option<PathBuf>) -> Self {
         Self {
             program: "codex".to_string(),
             cwd,
+            model: None,
             prompt: None,
             child: None,
         }
@@ -46,11 +65,10 @@ impl AgentAdapter for CodexAdapter {
             .take()
             .ok_or("codex: no prompt queued, call send() before start()")?;
 
+        let args = exec_args(&prompt, self.model.as_deref());
         let mut command = Command::new(&self.program);
         command
-            .arg("exec")
-            .arg("--json")
-            .arg(&prompt)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -196,6 +214,26 @@ fn value_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_args_without_model_keep_cli_default() {
+        assert_eq!(exec_args("hola", None), ["exec", "--json", "hola"]);
+    }
+
+    #[test]
+    fn exec_args_pass_model_as_short_flag_before_prompt() {
+        assert_eq!(
+            exec_args("hola", Some("gpt-5.5")),
+            ["exec", "--json", "-m", "gpt-5.5", "hola"]
+        );
+    }
+
+    #[test]
+    fn blank_model_builder_means_cli_default() {
+        assert_eq!(CodexAdapter::new(None).with_model("  ").model, None);
+        let adapter = CodexAdapter::new(None).with_model(" gpt-5.4 ");
+        assert_eq!(adapter.model.as_deref(), Some("gpt-5.4"));
+    }
 
     // Trimmed copies of lines recorded from `codex exec --json "say hi"`
     // (codex-cli 0.177.4), plus hand-written shapes marked below.

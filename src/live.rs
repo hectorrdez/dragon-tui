@@ -57,11 +57,17 @@ impl AdapterFactory for RealFactory {
                 }
                 Box::new(adapter)
             }
-            "claude-code" => {
-                Box::new(ClaudeCodeAdapter::new(cwd, None).with_program(resolved("claude")?))
-            }
-            "codex" => Box::new(CodexAdapter::new(cwd).with_program(resolved("codex")?)),
-            "pi" => Box::new(PiAdapter::with_program(resolved("pi")?)),
+            "claude-code" => Box::new(
+                ClaudeCodeAdapter::new(cwd, None)
+                    .with_program(resolved("claude")?)
+                    .with_model(model),
+            ),
+            "codex" => Box::new(
+                CodexAdapter::new(cwd)
+                    .with_program(resolved("codex")?)
+                    .with_model(model),
+            ),
+            "pi" => Box::new(PiAdapter::with_program(resolved("pi")?).with_model(model)),
             "opencode" => {
                 let mut adapter = OpencodeAdapter::new(opencode::DEFAULT_BASE_URL);
                 if let Some((provider, name)) = model.split_once('/') {

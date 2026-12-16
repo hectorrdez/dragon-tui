@@ -23,9 +23,24 @@ const CLAUDE_BIN: &str = "claude";
 pub struct ClaudeCodeAdapter {
     program: String,
     cwd: Option<PathBuf>,
+    model: Option<String>,
     session_id: Arc<Mutex<Option<String>>>,
     tx: Option<mpsc::UnboundedSender<AgentEvent>>,
     child: Option<Child>,
+}
+
+/// Arguments of one headless turn. Empty `model` keeps the CLI default.
+pub fn turn_args(message: &str, resume: Option<&str>, model: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["-p", message, "--output-format", "stream-json", "--verbose"]
+        .map(str::to_string)
+        .to_vec();
+    if let Some(model) = model {
+        args.extend(["--model".to_string(), model.to_string()]);
+    }
+    if let Some(id) = resume {
+        args.extend(["--resume".to_string(), id.to_string()]);
+    }
+    args
 }
 
 impl ClaudeCodeAdapter {
@@ -33,6 +48,7 @@ impl ClaudeCodeAdapter {
         Self {
             program: CLAUDE_BIN.to_string(),
             cwd,
+            model: None,
             session_id: Arc::new(Mutex::new(session_id)),
             tx: None,
             child: None,
@@ -42,6 +58,13 @@ impl ClaudeCodeAdapter {
     /// Uses a specific executable (e.g. a resolved `claude.cmd` shim).
     pub fn with_program(mut self, program: impl Into<String>) -> Self {
         self.program = program.into();
+        self
+    }
+
+    /// Model alias or id passed as `--model`. Blank keeps the CLI default.
+    pub fn with_model(mut self, model: impl AsRef<str>) -> Self {
+        let model = model.as_ref().trim();
+        self.model = (!model.is_empty()).then(|| model.to_string());
         self
     }
 
@@ -78,13 +101,10 @@ impl AgentAdapter for ClaudeCodeAdapter {
             }
         }
 
+        let session = self.session_id();
+        let args = turn_args(&message, session.as_deref(), self.model.as_deref());
         let mut cmd = Command::new(&self.program);
-        cmd.arg("-p")
-            .arg(&message)
-            .args(["--output-format", "stream-json", "--verbose"]);
-        if let Some(id) = self.session_id() {
-            cmd.arg("--resume").arg(id);
-        }
+        cmd.args(args);
         if let Some(cwd) = &self.cwd {
             cmd.current_dir(cwd);
         }
@@ -340,6 +360,40 @@ fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_args_without_model_or_session_keep_cli_default() {
+        assert_eq!(
+            turn_args("hola", None, None),
+            ["-p", "hola", "--output-format", "stream-json", "--verbose"]
+        );
+    }
+
+    #[test]
+    fn turn_args_pass_model_before_resume() {
+        assert_eq!(
+            turn_args("hola", Some("sess-1"), Some("opus")),
+            [
+                "-p",
+                "hola",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "opus",
+                "--resume",
+                "sess-1",
+            ]
+        );
+    }
+
+    #[test]
+    fn blank_model_builder_means_cli_default() {
+        let adapter = ClaudeCodeAdapter::new(None, None).with_model("   ");
+        assert_eq!(adapter.model, None);
+        let adapter = ClaudeCodeAdapter::new(None, None).with_model(" sonnet ");
+        assert_eq!(adapter.model.as_deref(), Some("sonnet"));
+    }
 
     /// Single-line mapping with a fresh mapper.
     fn map_line(line: &str) -> Vec<AgentEvent> {

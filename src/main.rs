@@ -7,6 +7,7 @@ mod enrage;
 mod harness;
 mod interact;
 mod live;
+mod models;
 #[allow(dead_code)]
 mod panels;
 #[allow(dead_code)]

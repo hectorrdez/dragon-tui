@@ -15,8 +15,20 @@ use super::event::AgentEvent;
 /// corrupt the protocol or the TUI.
 pub struct PiAdapter {
     program: String,
+    model: Option<String>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+}
+
+/// Arguments of the RPC process. Empty `model` keeps the CLI default.
+pub fn rpc_args(model: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["--mode", "rpc", "--no-session"]
+        .map(str::to_string)
+        .to_vec();
+    if let Some(model) = model {
+        args.extend(["--model".to_string(), model.to_string()]);
+    }
+    args
 }
 
 impl PiAdapter {
@@ -30,9 +42,18 @@ impl PiAdapter {
     pub fn with_program(program: impl Into<String>) -> Self {
         Self {
             program: program.into(),
+            model: None,
             child: None,
             stdin: None,
         }
+    }
+
+    /// Model pattern or id passed as `--model` (`provider/id` accepted). Blank
+    /// keeps the CLI default.
+    pub fn with_model(mut self, model: impl AsRef<str>) -> Self {
+        let model = model.as_ref().trim();
+        self.model = (!model.is_empty()).then(|| model.to_string());
+        self
     }
 }
 
@@ -50,7 +71,7 @@ impl AgentAdapter for PiAdapter {
         }
 
         let mut child = Command::new(&self.program)
-            .args(["--mode", "rpc", "--no-session"])
+            .args(rpc_args(self.model.as_deref()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -217,6 +238,26 @@ fn map_tool_end(record: &Value) -> Vec<AgentEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_args_without_model_keep_cli_default() {
+        assert_eq!(rpc_args(None), ["--mode", "rpc", "--no-session"]);
+    }
+
+    #[test]
+    fn rpc_args_pass_provider_model_pattern() {
+        assert_eq!(
+            rpc_args(Some("openai/gpt-5.5")),
+            ["--mode", "rpc", "--no-session", "--model", "openai/gpt-5.5"]
+        );
+    }
+
+    #[test]
+    fn blank_model_builder_means_cli_default() {
+        assert_eq!(PiAdapter::new().with_model("").model, None);
+        let adapter = PiAdapter::new().with_model("strata/qwen4");
+        assert_eq!(adapter.model.as_deref(), Some("strata/qwen4"));
+    }
 
     #[test]
     fn text_delta_maps_to_text() {

@@ -1,6 +1,7 @@
 //! "Nueva conversacion" modal: picks agent, model, working directory and
 //! title, then produces the `SessionMeta` for the new session.
 
+use std::cell::{Cell, RefCell};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -10,6 +11,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
+use crate::models::{self, ModelCache, ModelList};
 use crate::session::store::SessionMeta;
 use crate::theme::{self, SELECTED_BAR};
 
@@ -18,7 +20,11 @@ pub const DEFAULT_TITLE: &str = "Nueva conversacion";
 
 const DIALOG_TITLE: &str = " Nueva conversacion ";
 const DIALOG_WIDTH: u16 = 64;
-const DIALOG_HEIGHT: u16 = 16;
+/// Fits the bordered panel: the model list always takes `MODEL_WINDOW` rows.
+const DIALOG_HEIGHT: u16 = 19;
+/// Rows of the model list visible at once.
+const MODEL_WINDOW: usize = 5;
+const OTRO_LABEL: &str = "Otro…";
 
 /// Agents that can host a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +128,14 @@ pub enum DialogResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewConversationDialog {
     pub agent: AgentKind,
+    /// Text typed on the "Otro…" row. Unused while a listed model is selected.
     pub model: String,
+    /// Model list of `agent`. Behind a cell so render can apply discovery
+    /// results that arrive while the dialog is open.
+    models: RefCell<ModelList>,
+    /// True until the discovered list of `agent` has been applied.
+    models_pending: Cell<bool>,
+    cache: ModelCache,
     pub cwd: String,
     pub title: String,
     pub field: Field,
@@ -130,24 +143,79 @@ pub struct NewConversationDialog {
 
 impl NewConversationDialog {
     /// Dialog with the first agent, an empty model and title, and the
-    /// current directory as working directory.
+    /// current directory as working directory. Models come from the session cache.
     pub fn new() -> Self {
+        Self::with_cache(models::shared())
+    }
+
+    fn with_cache(cache: ModelCache) -> Self {
         let cwd = std::env::current_dir()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| ".".into());
-        Self {
+        let mut dialog = Self {
             agent: AgentKind::Strata,
             model: String::new(),
+            models: RefCell::new(ModelList::new(Vec::new())),
+            models_pending: Cell::new(false),
+            cache,
             cwd,
             title: String::new(),
             field: Field::Agent,
+        };
+        dialog.reset_models();
+        dialog
+    }
+
+    /// Rebuilds the list for the current agent: the discovered list when it
+    /// is already cached, the static defaults otherwise. Starts discovery.
+    fn reset_models(&mut self) {
+        self.cache.request(self.agent);
+        let found = self.cache.ready(self.agent);
+        self.models_pending.set(found.is_none());
+        let items = found.unwrap_or_else(|| models::default_models(self.agent));
+        *self.models.borrow_mut() = ModelList::new(items);
+        self.model.clear();
+    }
+
+    /// Applies the discovered list of the current agent once it has arrived.
+    /// Called from render and from key handling; never blocks.
+    fn sync_models(&self) {
+        if !self.models_pending.get() {
+            return;
+        }
+        let Some(found) = self.cache.ready(self.agent) else {
+            return;
+        };
+        self.models_pending.set(false);
+        let typing = {
+            let list = self.models.borrow();
+            list.custom && !self.model.is_empty()
+        };
+        self.models.borrow_mut().replace_items(found, typing);
+    }
+
+    /// Model that "Crear" uses: the listed model under the cursor, or the
+    /// typed text on the "Otro…" row. Empty means the adapter's own default.
+    pub fn selected_model(&self) -> String {
+        let list = self.models.borrow();
+        if list.custom {
+            self.model.trim().to_string()
+        } else {
+            list.chosen().unwrap_or_default().to_string()
         }
     }
 
-    /// Text buffer of the focused field, if that field is a text field.
+    /// Text buffer of the focused field, if that field is a text field. The
+    /// model field is text only on the "Otro…" row.
     fn text_mut(&mut self) -> Option<&mut String> {
         match self.field {
-            Field::Model => Some(&mut self.model),
+            Field::Model => {
+                if self.models.borrow().custom {
+                    Some(&mut self.model)
+                } else {
+                    None
+                }
+            }
             Field::Cwd => Some(&mut self.cwd),
             Field::Title => Some(&mut self.title),
             Field::Agent | Field::Create | Field::Cancel => None,
@@ -155,6 +223,7 @@ impl NewConversationDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
+        self.sync_models();
         let ctrl_or_alt = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -162,8 +231,16 @@ impl NewConversationDialog {
             KeyCode::Esc => return DialogResult::Cancel,
             KeyCode::Tab => self.field = self.field.next(),
             KeyCode::BackTab => self.field = self.field.prev(),
-            KeyCode::Up => self.agent = self.agent.prev(),
-            KeyCode::Down => self.agent = self.agent.next(),
+            KeyCode::Up if self.field == Field::Model => self.models.borrow_mut().up(),
+            KeyCode::Down if self.field == Field::Model => self.models.borrow_mut().down(),
+            KeyCode::Up => {
+                self.agent = self.agent.prev();
+                self.reset_models();
+            }
+            KeyCode::Down => {
+                self.agent = self.agent.next();
+                self.reset_models();
+            }
             KeyCode::Enter => match self.field {
                 Field::Create => return DialogResult::Create(self.build_meta()),
                 Field::Cancel => return DialogResult::Cancel,
@@ -185,7 +262,7 @@ impl NewConversationDialog {
     }
 
     /// Session metadata from the current values. Blank title becomes
-    /// `DEFAULT_TITLE`; model and cwd are trimmed.
+    /// `DEFAULT_TITLE`; cwd is trimmed.
     pub fn build_meta(&self) -> SessionMeta {
         let title = self.title.trim();
         SessionMeta {
@@ -196,7 +273,7 @@ impl NewConversationDialog {
                 title.into()
             },
             agent: self.agent.id().into(),
-            model: self.model.trim().into(),
+            model: self.selected_model(),
             cwd: self.cwd.trim().into(),
             created_at: unix_secs(),
         }
@@ -252,8 +329,44 @@ fn text_line(label: &'static str, value: &str, focused: bool) -> Line<'static> {
     ])
 }
 
+/// Rows of the model list around the cursor: `MODEL_WINDOW` lines, padded
+/// with blank lines so the dialog height does not change. The selected row
+/// gets the `▸` marker; on the "Otro…" row the typed text is shown inline.
+fn model_rows(list: &ModelList, typed: &str, focused: bool) -> Vec<Line<'static>> {
+    let offset = if list.selected >= MODEL_WINDOW {
+        list.selected + 1 - MODEL_WINDOW
+    } else {
+        0
+    };
+    let end = (offset + MODEL_WINDOW).min(list.rows());
+    let cursor = if focused { "_" } else { "" };
+    let mut lines: Vec<Line<'static>> = (offset..end)
+        .map(|row| {
+            let selected = row == list.selected;
+            let text = match list.items.get(row) {
+                Some(name) => name.clone(),
+                None if selected => format!("{OTRO_LABEL} {typed}{cursor}"),
+                None => OTRO_LABEL.to_string(),
+            };
+            if selected {
+                let style = if focused {
+                    theme::selected_row_style()
+                } else {
+                    Style::new().fg(theme::TEXT)
+                };
+                Line::styled(format!("▸ {text}"), style)
+            } else {
+                Line::styled(format!("  {text}"), Style::new().fg(theme::TEXT_SECONDARY))
+            }
+        })
+        .collect();
+    lines.resize_with(MODEL_WINDOW, Line::default);
+    lines
+}
+
 /// Draws the modal centered over `area`. Call after the main layout.
 pub fn render(frame: &mut Frame, area: Rect, dialog: &NewConversationDialog) {
+    dialog.sync_models();
     let popup = popup_area(area);
     frame.render_widget(Clear, popup);
 
@@ -276,7 +389,12 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &NewConversationDialog) {
     }
     lines.push(Line::default());
     let focus = dialog.field;
-    lines.push(text_line("Modelo", &dialog.model, focus == Field::Model));
+    lines.push(Line::styled("Modelo", label_style(focus == Field::Model)));
+    lines.extend(model_rows(
+        &dialog.models.borrow(),
+        &dialog.model,
+        focus == Field::Model,
+    ));
     lines.push(text_line(
         "Directorio de trabajo",
         &dialog.cwd,
@@ -321,11 +439,33 @@ mod tests {
         }
     }
 
+    /// Cache whose Strata list is already known, so no discovery runs.
+    fn cache_with_strata(list: &[&str]) -> ModelCache {
+        let cache = ModelCache::with_discover(no_discovery);
+        cache.store(
+            AgentKind::Strata,
+            list.iter().map(|name| name.to_string()).collect(),
+        );
+        cache
+    }
+
+    fn no_discovery(_: AgentKind) -> Vec<String> {
+        panic!("discovery must not run in this test");
+    }
+
     fn dialog_with_cwd() -> NewConversationDialog {
         NewConversationDialog {
             cwd: "C:/base".into(),
-            ..NewConversationDialog::new()
+            ..NewConversationDialog::with_cache(cache_with_strata(&[]))
         }
+    }
+
+    /// Dialog on the ClaudeCode agent with its static list, Model field focused.
+    fn claude_on_model_field() -> NewConversationDialog {
+        let mut dialog = dialog_with_cwd();
+        dialog.handle_key(key(KeyCode::Down)); // ClaudeCode
+        dialog.handle_key(key(KeyCode::Tab)); // Model
+        dialog
     }
 
     fn render_buffer(dialog: &NewConversationDialog) -> Buffer {
@@ -345,11 +485,117 @@ mod tests {
 
     #[test]
     fn starts_on_agent_field_with_first_agent() {
-        let dialog = NewConversationDialog::new();
+        let dialog = dialog_with_cwd();
         assert_eq!(dialog.field, Field::Agent);
         assert_eq!(dialog.agent, AgentKind::Strata);
         assert!(dialog.model.is_empty());
         assert!(dialog.title.is_empty());
+        assert!(
+            dialog.models.borrow().custom,
+            "no Strata models: Otro selected"
+        );
+    }
+
+    #[test]
+    fn claude_list_starts_on_first_model_as_default() {
+        let dialog = claude_on_model_field();
+        assert_eq!(dialog.selected_model(), "sonnet");
+        assert_eq!(
+            dialog.models.borrow().items,
+            models::default_models(AgentKind::ClaudeCode)
+        );
+    }
+
+    #[test]
+    fn up_and_down_move_model_selection_with_wrap() {
+        let mut dialog = claude_on_model_field();
+        dialog.handle_key(key(KeyCode::Down));
+        assert_eq!(dialog.selected_model(), "opus");
+        dialog.handle_key(key(KeyCode::Up));
+        dialog.handle_key(key(KeyCode::Up));
+        assert!(dialog.models.borrow().custom, "Up from first wraps to Otro");
+        dialog.handle_key(key(KeyCode::Down));
+        assert_eq!(dialog.selected_model(), "sonnet", "Down from Otro wraps");
+        assert_eq!(dialog.agent, AgentKind::ClaudeCode, "agent untouched");
+    }
+
+    #[test]
+    fn otro_row_turns_model_field_into_text_input() {
+        let mut dialog = claude_on_model_field();
+        dialog.handle_key(key(KeyCode::Up)); // Otro…
+        type_str(&mut dialog, "gyro-x");
+        dialog.handle_key(key(KeyCode::Backspace));
+        assert_eq!(dialog.model, "gyro-");
+        assert_eq!(dialog.selected_model(), "gyro-");
+
+        dialog.handle_key(key(KeyCode::Down)); // back to a listed model
+        type_str(&mut dialog, "ignored");
+        assert_eq!(dialog.model, "gyro-", "typing is off on listed models");
+        assert_eq!(dialog.selected_model(), "sonnet");
+    }
+
+    #[test]
+    fn switching_agent_resets_model_list_to_its_defaults() {
+        let mut dialog = claude_on_model_field();
+        dialog.handle_key(key(KeyCode::Down));
+        dialog.handle_key(key(KeyCode::Down)); // haiku-ish, third row
+        dialog.handle_key(key(KeyCode::Up));
+        dialog.handle_key(key(KeyCode::Up));
+        dialog.handle_key(key(KeyCode::Up)); // Otro…
+        type_str(&mut dialog, "custom");
+        dialog.handle_key(key(KeyCode::BackTab)); // Agent field
+        dialog.handle_key(key(KeyCode::Down)); // Codex
+
+        assert_eq!(dialog.agent, AgentKind::Codex);
+        assert_eq!(
+            dialog.models.borrow().items,
+            models::default_models(AgentKind::Codex)
+        );
+        assert_eq!(
+            dialog.selected_model(),
+            "gpt-5.5",
+            "first model preselected"
+        );
+        assert!(dialog.model.is_empty(), "typed text is dropped");
+    }
+
+    #[test]
+    fn discovered_models_replace_static_list_once_ready() {
+        fn fake(_: AgentKind) -> Vec<String> {
+            vec!["qwen-a".into(), "qwen-b".into()]
+        }
+        let cache = ModelCache::with_discover(fake);
+        let mut dialog = NewConversationDialog::with_cache(cache.clone());
+        let start = std::time::Instant::now();
+        while cache.ready(AgentKind::Strata).is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        dialog.handle_key(key(KeyCode::Tab)); // applies the result
+        assert_eq!(dialog.selected_model(), "qwen-a");
+        assert_eq!(dialog.models.borrow().items, vec!["qwen-a", "qwen-b"]);
+    }
+
+    #[test]
+    fn render_shows_model_list_with_marker() {
+        let dialog = claude_on_model_field();
+        let text = buffer_text(&render_buffer(&dialog));
+        assert!(text.contains("▸ sonnet"), "selected row marked");
+        assert!(text.contains("  opus"), "other rows listed");
+        assert!(
+            !text.contains("claude-haiku-5-5"),
+            "list scrolls: rows past the window hidden"
+        );
+    }
+
+    #[test]
+    fn model_window_scrolls_to_keep_selection_visible() {
+        let mut list = ModelList::new((0..9).map(|i| format!("m{i}")).collect());
+        list.select(8);
+        let rows = model_rows(&list, "", true);
+        assert_eq!(rows.len(), MODEL_WINDOW);
+        assert_eq!(rows[MODEL_WINDOW - 1].to_string(), "▸ m8");
+        assert_eq!(rows[0].to_string(), "  m4");
     }
 
     #[test]
@@ -446,7 +692,8 @@ mod tests {
         let mut dialog = dialog_with_cwd();
         dialog.handle_key(key(KeyCode::Down)); // ClaudeCode
         dialog.handle_key(key(KeyCode::Tab)); // Model
-        type_str(&mut dialog, " sonnet ");
+        dialog.handle_key(key(KeyCode::Up)); // Otro…
+        type_str(&mut dialog, " my-model ");
         dialog.handle_key(key(KeyCode::Tab)); // Cwd
         for _ in 0.."C:/base".len() {
             dialog.handle_key(key(KeyCode::Backspace));
@@ -459,7 +706,7 @@ mod tests {
         match dialog.handle_key(key(KeyCode::Enter)) {
             DialogResult::Create(meta) => {
                 assert_eq!(meta.agent, "claude-code");
-                assert_eq!(meta.model, "sonnet");
+                assert_eq!(meta.model, "my-model");
                 assert_eq!(meta.cwd, "D:/work");
                 assert_eq!(meta.title, "Refactor");
                 assert!(!meta.id.is_empty());
@@ -497,8 +744,21 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_create_uses_selected_listed_model() {
+        let mut dialog = claude_on_model_field();
+        dialog.handle_key(key(KeyCode::Down)); // opus
+        dialog.handle_key(key(KeyCode::Tab)); // Cwd
+        dialog.handle_key(key(KeyCode::Tab)); // Title
+        dialog.handle_key(key(KeyCode::Tab)); // Create
+        match dialog.handle_key(key(KeyCode::Enter)) {
+            DialogResult::Create(meta) => assert_eq!(meta.model, "opus"),
+            other => panic!("expected Create, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn modal_renders_all_labels() {
-        let text = buffer_text(&render_buffer(&NewConversationDialog::new()));
+        let text = buffer_text(&render_buffer(&dialog_with_cwd()));
         for label in [
             "Nueva conversacion",
             "Agente",
