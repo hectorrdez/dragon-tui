@@ -2,6 +2,8 @@
 mod agent;
 mod app;
 #[allow(dead_code)]
+mod harness;
+#[allow(dead_code)]
 mod session;
 #[allow(dead_code)]
 mod theme;
