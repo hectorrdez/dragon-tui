@@ -1,0 +1,332 @@
+use std::process::Stdio;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+
+use super::adapter::{AgentAdapter, EventStream};
+use super::event::AgentEvent;
+
+/// Adapter for the Pi coding agent running in RPC mode (`pi --mode rpc`).
+///
+/// Protocol: strict JSONL on stdin/stdout. Commands go to stdin, session
+/// events come out of stdout. Stderr is discarded so diagnostics never
+/// corrupt the protocol or the TUI.
+pub struct PiAdapter {
+    program: String,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+}
+
+impl PiAdapter {
+    /// Uses the `pi` executable found on PATH.
+    pub fn new() -> Self {
+        Self::with_program("pi")
+    }
+
+    /// Uses a specific executable (useful when `pi` is only available as a
+    /// shim, e.g. `pi.cmd` on Windows).
+    pub fn with_program(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            child: None,
+            stdin: None,
+        }
+    }
+}
+
+impl Default for PiAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AgentAdapter for PiAdapter {
+    async fn start(&mut self) -> Result<EventStream, String> {
+        if self.child.is_some() {
+            return Err("pi adapter already started".into());
+        }
+
+        let mut child = Command::new(&self.program)
+            .args(["--mode", "rpc", "--no-session"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("failed to spawn `{}`: {e}", self.program))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "pi stdin not available".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "pi stdout not available".to_string())?;
+
+        self.stdin = Some(stdin);
+        self.child = Some(child);
+
+        let mut lines = BufReader::new(stdout).lines();
+        let stream = async_stream::stream! {
+            // next_line splits on LF only (strips a trailing CR), as the
+            // RPC framing requires; it never splits on Unicode separators.
+            while let Ok(Some(line)) = lines.next_line().await {
+                for event in map_line(&line) {
+                    yield event;
+                }
+            }
+        };
+        Ok(Box::pin(stream))
+    }
+
+    async fn send(&mut self, message: String) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "pi adapter not started".to_string())?;
+
+        let command = serde_json::json!({ "type": "prompt", "message": message });
+        let mut line = command.to_string();
+        line.push('\n');
+
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("failed to write to pi stdin: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("failed to flush pi stdin: {e}"))
+    }
+
+    async fn stop(&mut self) -> Result<(), String> {
+        self.stdin = None;
+        match self.child.take() {
+            Some(mut child) => child
+                .kill()
+                .await
+                .map_err(|e| format!("failed to kill pi: {e}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Maps one stdout record from `pi --mode rpc` to zero or more events.
+///
+/// Pure function: no I/O. Malformed JSON and unrecognised records yield an
+/// empty vector. Only final/authoritative data is emitted:
+/// - `thinking_delta` / `text_delta` stream as `Thinking` / `Text`.
+/// - `text_end` / `thinking_end` are skipped (they repeat the deltas).
+/// - Usage comes from the completed assistant `message_end`, because the
+///   streaming `usage` field is cumulative and would double count.
+pub fn map_line(line: &str) -> Vec<AgentEvent> {
+    let Ok(record) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+
+    match record.get("type").and_then(Value::as_str) {
+        Some("message_update") => map_message_update(&record),
+        Some("message_end") => map_message_end(&record),
+        Some("tool_execution_start") => map_tool_start(&record),
+        Some("tool_execution_end") => map_tool_end(&record),
+        _ => Vec::new(),
+    }
+}
+
+fn map_message_update(record: &Value) -> Vec<AgentEvent> {
+    let Some(update) = record.get("assistantMessageEvent") else {
+        return Vec::new();
+    };
+    let delta = update.get("delta").and_then(Value::as_str);
+
+    match (update.get("type").and_then(Value::as_str), delta) {
+        (Some("thinking_delta"), Some(text)) => vec![AgentEvent::Thinking(text.to_string())],
+        (Some("text_delta"), Some(text)) => vec![AgentEvent::Text(text.to_string())],
+        _ => Vec::new(),
+    }
+}
+
+fn map_message_end(record: &Value) -> Vec<AgentEvent> {
+    let Some(message) = record.get("message") else {
+        return Vec::new();
+    };
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    let Some(usage) = message.get("usage") else {
+        return Vec::new();
+    };
+
+    let input = usage.get("input").and_then(Value::as_u64);
+    let output = usage.get("output").and_then(Value::as_u64);
+    match (input, output) {
+        (None, None) => Vec::new(),
+        (input, output) => vec![AgentEvent::Usage {
+            input_tokens: input.unwrap_or(0),
+            output_tokens: output.unwrap_or(0),
+        }],
+    }
+}
+
+fn map_tool_start(record: &Value) -> Vec<AgentEvent> {
+    let (Some(id), Some(name)) = (
+        record.get("toolCallId").and_then(Value::as_str),
+        record.get("toolName").and_then(Value::as_str),
+    ) else {
+        return Vec::new();
+    };
+
+    vec![AgentEvent::ToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        args: record.get("args").cloned().unwrap_or(Value::Null),
+    }]
+}
+
+fn map_tool_end(record: &Value) -> Vec<AgentEvent> {
+    let Some(id) = record.get("toolCallId").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+
+    let output = record
+        .get("result")
+        .and_then(|result| result.get("content"))
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+
+    vec![AgentEvent::ToolResult {
+        id: id.to_string(),
+        output,
+        is_error: record
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_delta_maps_to_text() {
+        let line = r#"{"type":"message_update","usage":{"input":1,"output":1},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hello "}}"#;
+        assert_eq!(map_line(line), vec![AgentEvent::Text("Hello ".into())]);
+    }
+
+    #[test]
+    fn thinking_delta_maps_to_thinking() {
+        let line = r#"{"type":"message_update","usage":{"input":1,"output":1},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"plan"}}"#;
+        assert_eq!(map_line(line), vec![AgentEvent::Thinking("plan".into())]);
+    }
+
+    #[test]
+    fn text_end_and_toolcall_deltas_are_skipped() {
+        let end = r#"{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Hello"}}"#;
+        let args = r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","contentIndex":1,"delta":"{\"cmd\""}}"#;
+        assert!(map_line(end).is_empty());
+        assert!(map_line(args).is_empty());
+    }
+
+    #[test]
+    fn tool_execution_start_maps_to_tool_call() {
+        let line = r#"{"type":"tool_execution_start","toolCallId":"call_abc","toolName":"bash","args":{"command":"ls -la"}}"#;
+        assert_eq!(
+            map_line(line),
+            vec![AgentEvent::ToolCall {
+                id: "call_abc".into(),
+                name: "bash".into(),
+                args: serde_json::json!({"command": "ls -la"}),
+            }]
+        );
+    }
+
+    #[test]
+    fn tool_execution_end_maps_to_tool_result() {
+        let line = r#"{"type":"tool_execution_end","toolCallId":"call_abc","toolName":"bash","result":{"content":[{"type":"text","text":"complete "},{"type":"text","text":"output"}],"details":{}},"isError":false,"durationMs":12}"#;
+        assert_eq!(
+            map_line(line),
+            vec![AgentEvent::ToolResult {
+                id: "call_abc".into(),
+                output: "complete output".into(),
+                is_error: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn failed_tool_execution_sets_is_error() {
+        let line = r#"{"type":"tool_execution_end","toolCallId":"c9","toolName":"bash","result":{"content":[{"type":"text","text":"boom"}],"details":{}},"isError":true}"#;
+        assert_eq!(
+            map_line(line),
+            vec![AgentEvent::ToolResult {
+                id: "c9".into(),
+                output: "boom".into(),
+                is_error: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn assistant_message_end_maps_to_usage() {
+        let line = r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop","usage":{"input":100,"output":25,"cacheRead":0,"cacheWrite":0,"totalTokens":125}}}"#;
+        assert_eq!(
+            map_line(line),
+            vec![AgentEvent::Usage {
+                input_tokens: 100,
+                output_tokens: 25,
+            }]
+        );
+    }
+
+    #[test]
+    fn user_message_end_is_ignored() {
+        let line =
+            r#"{"type":"message_end","message":{"role":"user","content":"hi","timestamp":1}}"#;
+        assert!(map_line(line).is_empty());
+    }
+
+    #[test]
+    fn lifecycle_records_are_ignored() {
+        for line in [
+            r#"{"type":"agent_start"}"#,
+            r#"{"type":"turn_start"}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+            r#"{"id":"req-1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}"#,
+        ] {
+            assert!(map_line(line).is_empty(), "should ignore {line}");
+        }
+    }
+
+    #[test]
+    fn malformed_lines_are_skipped() {
+        assert!(map_line("").is_empty());
+        assert!(map_line("not json").is_empty());
+        assert!(map_line(r#"{"type":"text_delta""#).is_empty());
+        assert!(map_line(r#"{"type":"tool_execution_start"}"#).is_empty());
+        assert!(map_line(r#"{"type":"tool_execution_end"}"#).is_empty());
+    }
+
+    #[test]
+    fn crlf_terminated_line_still_parses() {
+        // Callers strip LF; a stray trailing CR must not break parsing.
+        let line = "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"ok\"}}\r";
+        assert_eq!(map_line(line), vec![AgentEvent::Text("ok".into())]);
+    }
+
+    #[test]
+    fn unicode_separators_inside_json_strings_are_kept() {
+        let line = "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"a\u{2028}b\"}}";
+        assert_eq!(map_line(line), vec![AgentEvent::Text("a\u{2028}b".into())]);
+    }
+}
