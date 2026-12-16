@@ -2,6 +2,7 @@
 mod agent;
 mod app;
 mod dialog;
+mod enrage;
 #[allow(dead_code)]
 mod harness;
 mod live;
@@ -55,8 +56,12 @@ fn main() -> io::Result<()> {
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
     let mut app = App::new();
     app.load_conversations();
+    if let Ok(cwd) = std::env::current_dir() {
+        app.attach_harness(&cwd);
+    }
     loop {
         app.tick();
+        app.poll_harness();
         terminal.draw(|frame| ui::draw(frame, &app))?;
 
         if event::poll(Duration::from_millis(50))? {

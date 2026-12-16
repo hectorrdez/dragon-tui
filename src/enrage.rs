@@ -1,0 +1,363 @@
+//! Modo Enrage: when the working directory holds a dev harness, the main area
+//! becomes the harness pipeline (top) and one panel per role (bottom).
+//!
+//! Read-only: the harness is read through `harness::detect` and kept in sync
+//! with `HarnessEvent`s from the watcher. Nothing here writes to the project.
+
+use std::path::{Path, PathBuf};
+
+use crossterm::event::KeyCode;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::harness::watcher::HarnessEvent;
+use crate::harness::{self, HarnessState};
+use crate::panels::roles::{self, RolePanel};
+use crate::pipeline::{self, PipelineView};
+use crate::roles::Role;
+use crate::roles::pool::RolePool;
+use crate::theme;
+
+/// Visible name of the harness mode. The only place it is defined.
+pub const MODE_NAME: &str = "Enrage";
+
+/// Everything the Enrage view shows. Focus slot 0 is the pipeline; slot `i`
+/// (1-based) is `role_panels[i - 1]`. Tab and BackTab move between slots.
+pub struct EnrageState {
+    dir: PathBuf,
+    pub view: PipelineView,
+    pub role_panels: Vec<RolePanel>,
+    pub harness: HarnessState,
+    /// Focus slot: 0 = pipeline, `i` = role panel `i - 1`.
+    pub focus: usize,
+}
+
+impl EnrageState {
+    /// Enrage state for the harness in `dir`, with no role instances.
+    /// None when `dir/.claude/history.md` is missing.
+    pub fn load(dir: &Path) -> Option<Self> {
+        Self::build(dir, &RolePool::new())
+    }
+
+    /// Enrage state for the harness in `dir`, with one role panel per role
+    /// present in `pool` (in order of first appearance). None without a harness.
+    pub fn build(dir: &Path, pool: &RolePool) -> Option<Self> {
+        let harness = harness::detect(dir)?;
+        let mut roles: Vec<Role> = Vec::new();
+        for instance in pool.list() {
+            if !roles.contains(&instance.role) {
+                roles.push(instance.role);
+            }
+        }
+        let role_panels = roles
+            .into_iter()
+            .map(|role| RolePanel::new(role, pool.list()))
+            .collect();
+        Some(Self {
+            dir: dir.to_path_buf(),
+            view: PipelineView::from_state(&harness),
+            role_panels,
+            harness,
+            focus: 0,
+        })
+    }
+
+    /// Moves the focus to the next (or previous) slot, wrapping around.
+    pub fn cycle_focus(&mut self, forward: bool) {
+        let slots = self.role_panels.len() + 1;
+        self.focus = if forward {
+            (self.focus + 1) % slots
+        } else {
+            (self.focus + slots - 1) % slots
+        };
+    }
+
+    /// Routes a key to the focused slot: the pipeline or the role panel.
+    pub fn handle_key(&mut self, code: KeyCode) {
+        if self.focus == 0 {
+            self.view.on_key(code);
+        } else if let Some(panel) = self.role_panels.get_mut(self.focus - 1) {
+            panel.handle_key(code);
+        }
+    }
+
+    /// Applies one watcher event and rebuilds the pipeline from the result.
+    /// State changes are applied in memory; additions and handoff changes
+    /// re-read the harness from disk.
+    pub fn apply_harness_event(&mut self, event: &HarnessEvent) {
+        match event {
+            HarnessEvent::FeatureStateChanged { id, to, .. } => {
+                if let Some(feature) = self.harness.features.iter_mut().find(|f| &f.id == id) {
+                    feature.state = *to;
+                }
+            }
+            HarnessEvent::FeatureAdded { .. } | HarnessEvent::HandoffChanged { .. } => {
+                if let Some(fresh) = harness::detect(&self.dir) {
+                    self.harness = fresh;
+                }
+            }
+        }
+        self.rebuild_view();
+    }
+
+    /// Rebuilds the pipeline from `harness`, keeping the cursor where it was
+    /// (rows are clamped to the new column lengths).
+    fn rebuild_view(&mut self) {
+        let column = self.view.cursor.column;
+        let rows = self.view.cursor.rows;
+        let mut view = PipelineView::from_state(&self.harness);
+        view.cursor.rows = rows;
+        for (cards, row) in view.columns.iter().zip(view.cursor.rows.iter_mut()) {
+            *row = (*row).min(cards.len().saturating_sub(1));
+        }
+        view.select_column(column);
+        self.view = view;
+    }
+}
+
+/// Key hints shown in the status bar while Enrage is active.
+pub fn key_hints() -> String {
+    format!(" Tab foco   flechas mover   Esc o E salir de {MODE_NAME}   q salir")
+}
+
+/// Draws the Enrage view into `area`: header, pipeline on top, role panels below.
+pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState) {
+    let [header, pipeline_area, roles_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Percentage(50),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+
+    let title = Line::from(vec![
+        Span::styled(
+            MODE_NAME,
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "  pipeline y paneles por rol",
+            Style::new().fg(theme::TEXT_SECONDARY),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(title), header);
+
+    pipeline::render(frame, pipeline_area, &state.view);
+    render_role_row(frame, roles_area, state);
+}
+
+fn render_role_row(frame: &mut Frame, area: Rect, state: &EnrageState) {
+    if state.role_panels.is_empty() {
+        let muted = Line::styled(" sin roles activos", Style::new().fg(theme::TEXT_SECONDARY));
+        frame.render_widget(Paragraph::new(muted), area);
+        return;
+    }
+    let columns: Vec<Constraint> = state
+        .role_panels
+        .iter()
+        .map(|_| Constraint::Ratio(1, state.role_panels.len() as u32))
+        .collect();
+    let areas = Layout::horizontal(columns).split(area);
+    for (index, (panel, rect)) in state.role_panels.iter().zip(areas.iter()).enumerate() {
+        roles::render(frame, *rect, panel, state.focus == index + 1);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// Temp project dir holding `.claude/history.md`, removed on drop.
+    pub(crate) struct FakeHarness(PathBuf);
+
+    impl FakeHarness {
+        pub(crate) fn new(tag: &str, history: &str) -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "dragon-tui-enrage-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join(".claude")).unwrap();
+            fs::write(dir.join(".claude").join("history.md"), history).unwrap();
+            Self(dir)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+
+        pub(crate) fn write_history(&self, history: &str) {
+            fs::write(self.0.join(".claude").join("history.md"), history).unwrap();
+        }
+    }
+
+    impl Drop for FakeHarness {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) const HISTORY: &str = "id|slug|state|role|commit|commit_url\n\
+        001|scaffold|ENDED|backend|abc123|\n\
+        002|event-model|IN_PROCESS|backend||\n\
+        003|layout|PENDING|frontend||\n";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{FakeHarness, HISTORY};
+    use super::*;
+    use crate::harness::FeatureState;
+    use crate::roles::pool::RolePool;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn pool_with_roles() -> RolePool {
+        let mut pool = RolePool::new();
+        pool.spawn(Role::Programador, "claude", "haiku").unwrap();
+        pool.spawn(Role::Programador, "claude", "haiku").unwrap();
+        pool.spawn(Role::Tester, "claude", "haiku").unwrap();
+        pool
+    }
+
+    fn rendered(state: &EnrageState, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), state))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn load_is_none_without_history() {
+        let dir =
+            std::env::temp_dir().join(format!("dragon-tui-enrage-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(EnrageState::load(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_builds_pipeline_from_harness() {
+        let fx = FakeHarness::new("load", HISTORY);
+        let state = EnrageState::load(fx.path()).expect("harness present");
+        assert_eq!(state.harness.features.len(), 3);
+        assert!(state.role_panels.is_empty());
+        assert_eq!(state.view.columns[3].len(), 1, "ENDED in Desplegar");
+        assert_eq!(state.view.columns[1].len(), 1, "IN_PROCESS in Implementar");
+        assert_eq!(state.view.columns[0].len(), 1, "PENDING in Refinar");
+    }
+
+    #[test]
+    fn role_panels_one_per_role_in_pool() {
+        let fx = FakeHarness::new("roles", HISTORY);
+        let state = EnrageState::build(fx.path(), &pool_with_roles()).expect("harness");
+        let roles: Vec<Role> = state.role_panels.iter().map(|p| p.role).collect();
+        assert_eq!(roles, [Role::Programador, Role::Tester]);
+        assert_eq!(
+            state.role_panels[0].ids(),
+            ["programador-1", "programador-2"]
+        );
+        assert_eq!(state.role_panels[1].ids(), ["tester-1"]);
+    }
+
+    #[test]
+    fn state_change_event_moves_card_between_columns() {
+        let fx = FakeHarness::new("change", HISTORY);
+        let mut state = EnrageState::load(fx.path()).expect("harness");
+        state.apply_harness_event(&HarnessEvent::FeatureStateChanged {
+            id: "002".into(),
+            from: FeatureState::InProcess,
+            to: FeatureState::Testing,
+        });
+        assert!(state.view.columns[1].is_empty());
+        assert_eq!(state.view.columns[2][0].id, "002");
+        assert_eq!(state.harness.features[1].state, FeatureState::Testing);
+    }
+
+    #[test]
+    fn added_feature_event_rereads_harness() {
+        let fx = FakeHarness::new("added", HISTORY);
+        let mut state = EnrageState::load(fx.path()).expect("harness");
+        fx.write_history(&format!("{HISTORY}004|new-thing|PENDING|backend||\n"));
+        state.apply_harness_event(&HarnessEvent::FeatureAdded { id: "004".into() });
+        assert_eq!(state.view.columns[0].len(), 2);
+        assert_eq!(state.view.columns[0][1].id, "004");
+    }
+
+    #[test]
+    fn rebuild_keeps_cursor_column() {
+        let fx = FakeHarness::new("cursor", HISTORY);
+        let mut state = EnrageState::load(fx.path()).expect("harness");
+        state.handle_key(KeyCode::Right);
+        assert_eq!(state.view.cursor.column, 1);
+        state.apply_harness_event(&HarnessEvent::FeatureStateChanged {
+            id: "001".into(),
+            from: FeatureState::Ended,
+            to: FeatureState::Ended,
+        });
+        assert_eq!(state.view.cursor.column, 1);
+    }
+
+    #[test]
+    fn render_shows_mode_name_columns_and_role_panels() {
+        let fx = FakeHarness::new("render", HISTORY);
+        let state = EnrageState::build(fx.path(), &pool_with_roles()).expect("harness");
+        let text = rendered(&state, 120, 30);
+        assert!(text.contains(MODE_NAME), "mode name missing");
+        for title in ["Refinar", "Implementar", "Testear", "Desplegar"] {
+            assert!(text.contains(title), "missing column {title}");
+        }
+        assert!(text.contains("Programador (2)"), "{text}");
+        assert!(text.contains("Tester (1)"), "{text}");
+    }
+
+    #[test]
+    fn render_without_roles_says_so() {
+        let fx = FakeHarness::new("no-roles", HISTORY);
+        let state = EnrageState::load(fx.path()).expect("harness");
+        assert!(rendered(&state, 120, 30).contains("sin roles activos"));
+    }
+
+    #[test]
+    fn focus_cycles_over_pipeline_and_role_panels() {
+        let fx = FakeHarness::new("focus", HISTORY);
+        let mut state = EnrageState::build(fx.path(), &pool_with_roles()).expect("harness");
+        assert_eq!(state.focus, 0);
+        state.cycle_focus(true);
+        assert_eq!(state.focus, 1);
+        state.cycle_focus(true);
+        assert_eq!(state.focus, 2);
+        state.cycle_focus(true);
+        assert_eq!(state.focus, 0, "wraps to pipeline");
+        state.cycle_focus(false);
+        assert_eq!(state.focus, 2, "backward wraps to last panel");
+    }
+
+    #[test]
+    fn keys_route_to_focused_pipeline_or_role_panel() {
+        let fx = FakeHarness::new("route", HISTORY);
+        let mut state = EnrageState::build(fx.path(), &pool_with_roles()).expect("harness");
+
+        state.handle_key(KeyCode::Right);
+        assert_eq!(state.view.cursor.column, 1, "pipeline moves");
+
+        state.cycle_focus(true);
+        state.handle_key(KeyCode::Right);
+        assert_eq!(state.view.cursor.column, 1, "pipeline untouched");
+        assert_eq!(state.role_panels[0].selected_id(), Some("programador-2"));
+    }
+}

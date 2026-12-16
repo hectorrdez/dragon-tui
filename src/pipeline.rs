@@ -2,7 +2,7 @@
 //! (Refinar, Implementar, Testear, Desplegar).
 //!
 //! Read-only: `PipelineView` is built from a `HarnessState` and never writes to
-//! the project. Not wired into `App` yet (feature 022 does that).
+//! the project. Shown by the Enrage mode (`enrage.rs`).
 
 use crossterm::event::KeyCode;
 use ratatui::Frame;

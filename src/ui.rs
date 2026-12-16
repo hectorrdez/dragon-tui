@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::{App, Focus, Role};
+use crate::enrage::{self, MODE_NAME};
 use crate::panels::{agents, detail};
 use crate::settings;
 use crate::theme;
@@ -28,21 +29,29 @@ pub fn draw(frame: &mut Frame, app: &App) {
     // Settings and the agent detail view take the whole main area (all three columns).
     let main = Rect::new(left.x, left.y, right.right() - left.x, left.height);
 
-    let hints = if let Some(settings) = &app.settings {
+    let hints: String = if let Some(settings) = &app.settings {
         settings::render(frame, main, settings);
-        settings::KEY_HINTS
+        settings::KEY_HINTS.to_string()
     } else if let Some(agent) = app.open_detail_view() {
         detail::render(frame, main, agent);
-        DETAIL_KEY_HINTS
+        DETAIL_KEY_HINTS.to_string()
+    } else if let Some(enrage) = app.enrage.as_ref().filter(|_| app.enrage_active) {
+        enrage::render(frame, main, enrage);
+        enrage::key_hints()
     } else {
         render_conversations(frame, left, app, app.focus == Focus::Conversations);
         render_chat(frame, center, app, app.focus == Focus::Chat);
         agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
-        KEY_HINTS
+        if app.enrage.is_some() {
+            format!("{KEY_HINTS}   E {MODE_NAME}")
+        } else {
+            KEY_HINTS.to_string()
+        }
     };
+    // A notice (e.g. "no harness en este directorio") is shown ahead of the hints until the next key.
     let status_text = match &app.notice {
         Some(notice) => format!("{notice}  |  {hints}"),
-        None => hints.to_string(),
+        None => hints,
     };
     render_status_bar(frame, status_bar, &status_text);
 
@@ -355,6 +364,44 @@ mod tests {
         assert_eq!(wrapped_rows("abcdefghij", 4), 3);
         assert_eq!(wrapped_rows("", 10), 1);
         assert_eq!(wrapped_rows("a\nb", 10), 2);
+    }
+
+    #[test]
+    fn enrage_replaces_columns_and_shows_mode_name() {
+        let fx = crate::enrage::test_support::FakeHarness::new(
+            "ui-render",
+            crate::enrage::test_support::HISTORY,
+        );
+        let mut app = App::new();
+        app.enrage = crate::enrage::EnrageState::load(fx.path());
+        app.enrage_active = true;
+        let text = buffer_text(&render(&app));
+        assert!(text.contains(MODE_NAME));
+        assert!(text.contains("Desplegar"));
+        assert!(!text.contains("Conversaciones"), "main columns replaced");
+    }
+
+    #[test]
+    fn status_bar_offers_enrage_only_with_harness() {
+        let fx = crate::enrage::test_support::FakeHarness::new(
+            "ui-hint",
+            crate::enrage::test_support::HISTORY,
+        );
+        let last_row = |buffer: &Buffer| -> String {
+            (0..WIDTH)
+                .map(|x| buffer[(x, HEIGHT - 1)].symbol())
+                .collect()
+        };
+        let plain = last_row(&render(&App::new()));
+        assert!(!plain.contains(MODE_NAME), "row was {plain:?}");
+
+        let mut app = App::new();
+        app.enrage = crate::enrage::EnrageState::load(fx.path());
+        let hinted = last_row(&render(&app));
+        assert!(
+            hinted.contains(&format!("E {MODE_NAME}")),
+            "row was {hinted:?}"
+        );
     }
 
     #[test]

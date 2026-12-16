@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::agent::event::AgentEvent;
+use crate::enrage::EnrageState;
+use crate::harness::watcher::{HarnessEvent, HarnessWatcher};
 use crate::live::{Hub, LiveMsg};
 use crate::panels::agents::{AgentInfo, AgentsPanel};
 use crate::panels::detail::AgentDetail;
@@ -79,6 +82,12 @@ pub struct App {
     pub open_detail: Option<String>,
     /// Ajustes screen, open while `Some`. It takes over keys and the main area.
     pub settings: Option<SettingsScreen>,
+    /// Enrage mode state; `Some` only when a harness was found at startup.
+    pub enrage: Option<EnrageState>,
+    /// Whether the Enrage view replaces the main area.
+    pub enrage_active: bool,
+    harness_watcher: Option<HarnessWatcher>,
+    harness_events: Option<UnboundedReceiver<HarnessEvent>>,
     /// Id of the conversation whose chat is shown in `messages`.
     pub active: Option<String>,
     /// Highlighted row of the Conversaciones panel.
@@ -116,6 +125,10 @@ impl App {
             details: HashMap::new(),
             open_detail: None,
             settings: None,
+            enrage: None,
+            enrage_active: false,
+            harness_watcher: None,
+            harness_events: None,
             active: None,
             conv_selected: 0,
             chats: HashMap::new(),
@@ -261,6 +274,61 @@ impl App {
         true
     }
 
+    /// Enables Enrage when `dir` holds a harness, and starts watching it.
+    /// Without a harness nothing changes.
+    pub fn attach_harness(&mut self, dir: &Path) {
+        let Some(state) = EnrageState::load(dir) else {
+            return;
+        };
+        let (watcher, events) = HarnessWatcher::spawn(dir.to_path_buf());
+        self.enrage = Some(state);
+        self.harness_watcher = Some(watcher);
+        self.harness_events = Some(events);
+    }
+
+    /// Drains pending harness events without blocking. Called once per frame.
+    pub fn poll_harness(&mut self) {
+        let Some(events) = self.harness_events.as_mut() else {
+            return;
+        };
+        while let Ok(event) = events.try_recv() {
+            if let Some(enrage) = self.enrage.as_mut() {
+                enrage.apply_harness_event(&event);
+            }
+        }
+    }
+
+    /// Flips Enrage on or off. Turning it on needs a harness; otherwise a notice says so.
+    fn toggle_enrage(&mut self) {
+        if self.enrage.is_none() {
+            self.notice = Some("no harness en este directorio".into());
+            return;
+        }
+        self.enrage_active = !self.enrage_active;
+    }
+
+    /// Keys while Enrage is active: Esc leaves, Tab/BackTab move the focus,
+    /// the rest goes to the focused pipeline column or role panel.
+    fn on_enrage_key(&mut self, key: KeyEvent) {
+        let Some(state) = self.enrage.as_mut() else {
+            self.enrage_active = false;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.enrage_active = false,
+            KeyCode::Tab => state.cycle_focus(true),
+            KeyCode::BackTab => state.cycle_focus(false),
+            KeyCode::Char('q')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.should_quit = true
+            }
+            code => state.handle_key(code),
+        }
+    }
+
     /// Routes one event of agent `agent_id` to the panel counters and its detail buffer.
     pub fn on_agent_event(&mut self, agent_id: &str, event: &AgentEvent) {
         self.agents.apply_event(agent_id, event);
@@ -302,6 +370,8 @@ impl App {
             self.should_quit = true;
             return;
         }
+        // A notice lasts until the next key.
+        self.notice = None;
 
         if let Some(dialog) = self.dialog.as_mut() {
             match dialog.handle_key(key) {
@@ -332,6 +402,17 @@ impl App {
 
         if ctrl && key.code == KeyCode::Char('n') {
             self.dialog = Some(NewConversationDialog::new());
+            return;
+        }
+
+        // E toggles Enrage outside the chat input (or with Ctrl). Inside Enrage every key is routed there.
+        let is_e = matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'e'));
+        if is_e && (ctrl || (!alt && (self.focus != Focus::Chat || self.enrage_active))) {
+            self.toggle_enrage();
+            return;
+        }
+        if self.enrage_active {
+            self.on_enrage_key(key);
             return;
         }
 
@@ -411,7 +492,7 @@ impl App {
     /// Left click inside the Agents panel selects the row under the cursor and
     /// focuses the panel. `screen` is the full terminal area.
     pub fn on_mouse(&mut self, mouse: MouseEvent, screen: Rect) {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) || self.enrage_active {
             return;
         }
         let (columns, _) = ui::layout(screen);
@@ -515,6 +596,8 @@ impl Default for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::enrage::test_support::{FakeHarness, HISTORY};
+    use crate::roles::pool::RolePool;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::from(code)
@@ -653,6 +736,28 @@ mod tests {
         assert_eq!(app.input, "hola");
         assert!(app.messages.is_empty());
         assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn seeds_two_fake_messages() {
+        let app = App::seeded();
+        assert_eq!(app.messages.len(), 2);
+        assert_eq!(app.messages[0].role, Role::User);
+        assert_eq!(app.messages[1].role, Role::Agent);
+    }
+
+    #[test]
+    fn enter_sends_and_clears_input() {
+        let root = temp_store_root("enter-send");
+        let mut app = live_app(&root, Vec::new(), None);
+        type_str(&mut app, "hola");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.input, "");
+        assert_eq!(app.messages.len(), 1);
+        let last = app.messages.last().unwrap();
+        assert_eq!(last.role, Role::User);
+        assert_eq!(last.text, "hola");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1002,5 +1107,104 @@ mod tests {
         app.on_key(key(KeyCode::F(2)));
         app.on_key(key(KeyCode::Char('q')));
         assert!(app.should_quit);
+    }
+
+    fn enrage_app(tag: &str, harness: &FakeHarness) -> App {
+        let mut app = App::with_store_root(temp_store_root(tag));
+        app.attach_harness(harness.path());
+        app
+    }
+
+    #[test]
+    fn e_without_harness_sets_notice_and_stays_off() {
+        let mut app = App::with_store_root(temp_store_root("e-none"));
+        app.attach_harness(&temp_store_root("e-none-dir"));
+        assert!(app.enrage.is_none());
+        app.on_key(key(KeyCode::Tab)); // Chat -> Agents
+        app.on_key(key(KeyCode::Char('e')));
+        assert!(!app.enrage_active);
+        assert_eq!(app.notice.as_deref(), Some("no harness en este directorio"));
+    }
+
+    #[test]
+    fn ctrl_e_without_harness_sets_notice() {
+        let mut app = App::with_store_root(temp_store_root("ctrl-e-none"));
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(!app.enrage_active);
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn plain_e_in_chat_types_and_does_not_toggle() {
+        let fx = FakeHarness::new("chat-e", HISTORY);
+        let mut app = enrage_app("chat-e", &fx);
+        type_str(&mut app, "e");
+        assert_eq!(app.input, "e");
+        assert!(!app.enrage_active);
+    }
+
+    #[test]
+    fn e_toggles_enrage_with_harness_outside_chat() {
+        let fx = FakeHarness::new("toggle", HISTORY);
+        let mut app = enrage_app("toggle", &fx);
+        app.on_key(key(KeyCode::Tab)); // Chat -> Agents
+        app.on_key(key(KeyCode::Char('e')));
+        assert!(app.enrage_active);
+        app.on_key(key(KeyCode::Char('E')));
+        assert!(!app.enrage_active);
+    }
+
+    #[test]
+    fn ctrl_e_toggles_enrage_from_chat() {
+        let fx = FakeHarness::new("ctrl-e", HISTORY);
+        let mut app = enrage_app("ctrl-e", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.enrage_active);
+    }
+
+    #[test]
+    fn esc_leaves_enrage() {
+        let fx = FakeHarness::new("esc", HISTORY);
+        let mut app = enrage_app("esc", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        app.on_key(key(KeyCode::Esc));
+        assert!(!app.enrage_active);
+        assert!(app.enrage.is_some(), "harness state is kept");
+    }
+
+    #[test]
+    fn enrage_routes_keys_and_swallows_typing() {
+        let fx = FakeHarness::new("route", HISTORY);
+        let mut pool = RolePool::new();
+        pool.spawn(crate::roles::Role::Programador, "claude", "haiku")
+            .unwrap();
+        pool.spawn(crate::roles::Role::Programador, "claude", "haiku")
+            .unwrap();
+        let mut app = App::with_store_root(temp_store_root("route"));
+        app.enrage = EnrageState::build(fx.path(), &pool);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.enrage_active);
+
+        type_str(&mut app, "abc");
+        assert!(app.input.is_empty(), "chat must not receive keys");
+
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(app.enrage.as_ref().unwrap().view.cursor.column, 1);
+
+        app.on_key(key(KeyCode::Tab)); // pipeline -> programador panel
+        app.on_key(key(KeyCode::Right));
+        let panel = &app.enrage.as_ref().unwrap().role_panels[0];
+        assert_eq!(panel.selected_id(), Some("programador-2"));
+
+        app.on_key(key(KeyCode::Tab)); // wraps back to the pipeline
+        assert_eq!(app.enrage.as_ref().unwrap().focus, 0);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn poll_harness_without_watch_is_noop() {
+        let mut app = App::with_store_root(temp_store_root("poll"));
+        app.poll_harness();
+        assert!(app.enrage.is_none());
     }
 }
