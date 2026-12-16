@@ -3,6 +3,7 @@ mod agent;
 mod app;
 #[allow(dead_code)]
 mod session;
+mod ui;
 
 use std::io::{self, Stdout};
 use std::time::Duration;
@@ -15,7 +16,6 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::widgets::{Block, Borders};
 
 fn main() -> io::Result<()> {
     enable_raw_mode()?;
@@ -35,10 +35,7 @@ fn main() -> io::Result<()> {
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
     let mut app = App::new();
     loop {
-        terminal.draw(|frame| {
-            let area = frame.area();
-            frame.render_widget(Block::new().borders(Borders::ALL).title("dragon-tui"), area);
-        })?;
+        terminal.draw(|frame| ui::draw(frame, &app))?;
 
         if event::poll(Duration::from_millis(250))?
             && let Event::Key(key) = event::read()?
