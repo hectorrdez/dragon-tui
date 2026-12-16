@@ -13,3 +13,4 @@
 # private dev harness (never published)
 .claude/
 CLAUDE.md
+AGENTS.md
