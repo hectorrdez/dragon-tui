@@ -1,0 +1,10 @@
+/target
+.claude/handoff.md
+.claude/relay.pid
+.claude/relay.state
+.claude/relay.log
+.claude/relay.prompt.txt
+.claude/relay.launch.*
+.claude/tmp/
+.claude/local.log
+.claude/local.lock
