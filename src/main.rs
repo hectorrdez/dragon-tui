@@ -3,6 +3,8 @@ mod agent;
 mod app;
 #[allow(dead_code)]
 mod session;
+#[allow(dead_code)]
+mod theme;
 mod ui;
 
 use std::io::{self, Stdout};

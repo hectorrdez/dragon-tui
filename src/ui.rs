@@ -5,21 +5,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::{App, Focus, Role};
-
-// Dragon palette. Every color used by the UI lives here.
-const CANVAS_BG: Color = Color::Rgb(0x0d, 0x0b, 0x0b);
-const PANEL_BG: Color = Color::Rgb(0x14, 0x11, 0x11);
-const BORDER_FOCUSED: Color = Color::Rgb(0xff, 0x5a, 0x1f);
-const BORDER_UNFOCUSED: Color = Color::Rgb(0x2a, 0x24, 0x23);
-const TEXT: Color = Color::Rgb(0xeb, 0xe6, 0xe4);
-const TEXT_SECONDARY: Color = Color::Rgb(0x6e, 0x67, 0x65);
-const STATUS_RUNNING: Color = Color::Rgb(0x10, 0xb9, 0x81);
-const STATUS_IDLE: Color = Color::Rgb(0xf5, 0x9e, 0x0b);
-const STATUS_ERROR: Color = Color::Rgb(0xef, 0x44, 0x44);
+use crate::theme::{self, Status};
 
 const TITLE_CONVERSATIONS: &str = " Conversaciones ";
 const TITLE_CHAT: &str = " Chat ";
 const TITLE_AGENTS: &str = " Agentes ";
+
+/// Key hints shown on the bottom bar.
+const KEY_HINTS: &str = " Tab foco   Enter enviar   q salir";
 
 /// The input box grows with its content up to this many text lines.
 const INPUT_MAX_LINES: usize = 5;
@@ -31,31 +24,6 @@ const FAKE_CONVERSATIONS: [&str; 3] = [
     "Plan de adaptadores",
 ];
 
-#[derive(Clone, Copy)]
-enum Status {
-    Running,
-    Idle,
-    Error,
-}
-
-impl Status {
-    fn label(self) -> &'static str {
-        match self {
-            Status::Running => "RUNNING",
-            Status::Idle => "IDLE",
-            Status::Error => "ERROR",
-        }
-    }
-
-    fn color(self) -> Color {
-        match self {
-            Status::Running => STATUS_RUNNING,
-            Status::Idle => STATUS_IDLE,
-            Status::Error => STATUS_ERROR,
-        }
-    }
-}
-
 const FAKE_AGENTS: [(&str, Status); 3] = [
     ("claude-1", Status::Running),
     ("codex-1", Status::Idle),
@@ -64,46 +32,45 @@ const FAKE_AGENTS: [(&str, Status); 3] = [
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    frame.render_widget(Block::new().style(Style::new().bg(CANVAS_BG)), area);
+    frame.render_widget(Block::new().style(Style::new().bg(theme::CANVAS_BG)), area);
 
+    let [main, status_bar] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+
+    // Column widths from DESIGN.md: conversations ~22%, chat ~53%, agents ~25%.
     let [left, center, right] = Layout::horizontal([
-        Constraint::Percentage(25),
-        Constraint::Percentage(50),
+        Constraint::Percentage(22),
+        Constraint::Percentage(53),
         Constraint::Percentage(25),
     ])
-    .areas(area);
+    .areas(main);
 
     render_conversations(frame, left, app.focus == Focus::Conversations);
     render_chat(frame, center, app, app.focus == Focus::Chat);
     render_agents(frame, right, app.focus == Focus::Agents);
+    render_status_bar(frame, status_bar);
 }
 
-fn panel_block(title: &'static str, focused: bool) -> Block<'static> {
-    let border = if focused {
-        BORDER_FOCUSED
-    } else {
-        BORDER_UNFOCUSED
-    };
-    Block::bordered()
-        .title(title)
-        .title_style(Style::new().fg(TEXT))
-        .border_style(Style::new().fg(border))
-        .style(Style::new().bg(PANEL_BG).fg(TEXT))
+fn render_status_bar(frame: &mut Frame, area: Rect) {
+    frame.render_widget(
+        Paragraph::new(KEY_HINTS).style(theme::status_bar_style()),
+        area,
+    );
 }
 
 fn render_conversations(frame: &mut Frame, area: Rect, focused: bool) {
     let lines: Vec<Line> = FAKE_CONVERSATIONS
         .iter()
-        .map(|title| Line::styled(*title, Style::new().fg(TEXT)))
+        .map(|title| Line::styled(*title, Style::new().fg(theme::TEXT)))
         .collect();
     frame.render_widget(
-        Paragraph::new(lines).block(panel_block(TITLE_CONVERSATIONS, focused)),
+        Paragraph::new(lines).block(theme::panel_block(TITLE_CONVERSATIONS, focused)),
         area,
     );
 }
 
 fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
-    let block = panel_block(TITLE_CHAT, focused);
+    let block = theme::panel_block(TITLE_CHAT, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -120,8 +87,8 @@ fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
 /// Label and color that distinguish who wrote a message.
 fn role_style(role: Role) -> (&'static str, Color) {
     match role {
-        Role::User => ("tu> ", BORDER_FOCUSED),
-        Role::Agent => ("agente> ", STATUS_RUNNING),
+        Role::User => ("tu> ", theme::ACCENT),
+        Role::Agent => ("agente> ", theme::STATUS_RUNNING),
     }
 }
 
@@ -146,7 +113,7 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
             rows += wrapped_rows(&format!("{lead}{segment}"), width);
             lines.push(Line::from(vec![
                 Span::styled(lead, Style::new().fg(color)),
-                Span::styled(segment, Style::new().fg(TEXT)),
+                Span::styled(segment, Style::new().fg(theme::TEXT)),
             ]));
         }
     }
@@ -167,19 +134,14 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool, rows: usize) {
-    let border = if focused {
-        BORDER_FOCUSED
-    } else {
-        BORDER_UNFOCUSED
-    };
     let block = Block::bordered()
-        .border_style(Style::new().fg(border))
-        .style(Style::new().bg(PANEL_BG).fg(TEXT));
+        .border_style(Style::new().fg(theme::border_color(focused)))
+        .style(Style::new().bg(theme::PANEL_BG).fg(theme::TEXT));
 
     let lines: Vec<Line> = app
         .input
         .split('\n')
-        .map(|segment| Line::styled(segment, Style::new().fg(TEXT)))
+        .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
         .collect();
 
     // When the text is taller than the box, keep the last rows (where typing happens) visible.
@@ -234,19 +196,19 @@ fn render_agents(frame: &mut Frame, area: Rect, focused: bool) {
         .iter()
         .map(|(name, status)| {
             Line::from(vec![
-                Span::styled(*name, Style::new().fg(TEXT)),
+                Span::styled(*name, Style::new().fg(theme::TEXT)),
                 Span::raw(" "),
-                Span::styled(status.label(), Style::new().fg(status.color())),
+                theme::status_badge(*status),
             ])
         })
         .collect();
     lines.push(Line::default());
     lines.push(Line::styled(
         "Tab: cambiar foco",
-        Style::new().fg(TEXT_SECONDARY),
+        Style::new().fg(theme::TEXT_SECONDARY),
     ));
     frame.render_widget(
-        Paragraph::new(lines).block(panel_block(TITLE_AGENTS, focused)),
+        Paragraph::new(lines).block(theme::panel_block(TITLE_AGENTS, focused)),
         area,
     );
 }
@@ -279,7 +241,7 @@ mod tests {
     fn chat_rows(buffer: &Buffer) -> Vec<String> {
         (0..HEIGHT)
             .map(|y| {
-                (WIDTH / 4..WIDTH * 3 / 4)
+                (CENTER_START..RIGHT_START)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect()
             })
@@ -290,10 +252,14 @@ mod tests {
         app.on_key(KeyEvent::from(code));
     }
 
-    // Top-left corner of each panel: 0, 25% and 75% of the width.
+    // Column starts from DESIGN.md: 22% and 75% (22 + 53) of the width.
+    const CENTER_START: u16 = WIDTH * 22 / 100;
+    const RIGHT_START: u16 = WIDTH * 75 / 100;
+
+    // Top-left corner of each panel.
     const LEFT_CORNER: (u16, u16) = (0, 0);
-    const CENTER_CORNER: (u16, u16) = (WIDTH / 4, 0);
-    const RIGHT_CORNER: (u16, u16) = (WIDTH * 3 / 4, 0);
+    const CENTER_CORNER: (u16, u16) = (CENTER_START, 0);
+    const RIGHT_CORNER: (u16, u16) = (RIGHT_START, 0);
 
     fn border_fg(buffer: &Buffer, (x, y): (u16, u16)) -> Color {
         buffer[(x, y)].fg
@@ -317,9 +283,9 @@ mod tests {
     #[test]
     fn focused_panel_has_accent_border_by_default() {
         let buffer = render(&App::new());
-        assert_eq!(border_fg(&buffer, CENTER_CORNER), BORDER_FOCUSED);
-        assert_eq!(border_fg(&buffer, LEFT_CORNER), BORDER_UNFOCUSED);
-        assert_eq!(border_fg(&buffer, RIGHT_CORNER), BORDER_UNFOCUSED);
+        assert_eq!(border_fg(&buffer, CENTER_CORNER), theme::ACCENT);
+        assert_eq!(border_fg(&buffer, LEFT_CORNER), theme::BORDER_UNFOCUSED);
+        assert_eq!(border_fg(&buffer, RIGHT_CORNER), theme::BORDER_UNFOCUSED);
     }
 
     #[test]
@@ -327,9 +293,9 @@ mod tests {
         let mut app = App::new();
         press(&mut app, KeyCode::Tab);
         let buffer = render(&app);
-        assert_eq!(border_fg(&buffer, RIGHT_CORNER), BORDER_FOCUSED);
-        assert_eq!(border_fg(&buffer, CENTER_CORNER), BORDER_UNFOCUSED);
-        assert_eq!(border_fg(&buffer, LEFT_CORNER), BORDER_UNFOCUSED);
+        assert_eq!(border_fg(&buffer, RIGHT_CORNER), theme::ACCENT);
+        assert_eq!(border_fg(&buffer, CENTER_CORNER), theme::BORDER_UNFOCUSED);
+        assert_eq!(border_fg(&buffer, LEFT_CORNER), theme::BORDER_UNFOCUSED);
     }
 
     #[test]
@@ -337,8 +303,19 @@ mod tests {
         let mut app = App::new();
         press(&mut app, KeyCode::BackTab);
         let buffer = render(&app);
-        assert_eq!(border_fg(&buffer, LEFT_CORNER), BORDER_FOCUSED);
-        assert_eq!(border_fg(&buffer, CENTER_CORNER), BORDER_UNFOCUSED);
+        assert_eq!(border_fg(&buffer, LEFT_CORNER), theme::ACCENT);
+        assert_eq!(border_fg(&buffer, CENTER_CORNER), theme::BORDER_UNFOCUSED);
+    }
+
+    #[test]
+    fn status_bar_renders_key_hints_on_last_row() {
+        let buffer = render(&App::new());
+        let last_row: String = (0..WIDTH)
+            .map(|x| buffer[(x, HEIGHT - 1)].symbol())
+            .collect();
+        assert!(last_row.contains("Tab foco"), "row was {last_row:?}");
+        assert!(last_row.contains("Enter enviar"), "row was {last_row:?}");
+        assert!(last_row.contains("q salir"), "row was {last_row:?}");
     }
 
     #[test]
