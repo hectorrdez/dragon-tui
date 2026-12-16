@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::adapter::{AgentAdapter, EventStream};
 use crate::agent::event::AgentEvent;
+use crate::chat_filter;
 use crate::config::{AppConfig, LaunchOverride};
 use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
@@ -421,8 +422,11 @@ impl Interact {
             .map(|i| i.agent_kind.clone())
             .unwrap_or_default();
         let (agent, model) = orchestrator::relaunch_choice(&cfg, &current);
-        let launch = cfg.enrage.orchestrator.as_ref().map(|o| o.launch());
-        self.pool.set_launch(id, &agent, &model, launch)
+        let launch = orchestrator::launch_for(
+            cfg.enrage.orchestrator.as_ref().map(|o| o.launch()),
+            self.orch.root.as_deref(),
+        );
+        self.pool.set_launch(id, &agent, &model, Some(launch))
     }
 
     /// Closes `id`: stops it and removes it from the pool.
@@ -695,29 +699,8 @@ pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &s
     let block = theme::panel_block(theme::panel_title(Icon::Chat, &title, None, false), false);
     let inner = block.inner(chat_area);
     frame.render_widget(block, chat_area);
-    let lines: Vec<Line> = interact
-        .chats
-        .get(id)
-        .map(|chat| {
-            chat.iter()
-                .map(|l| {
-                    if l.user {
-                        Line::styled(
-                            format!("> {}", l.text),
-                            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
-                        )
-                    } else {
-                        Line::styled(l.text.clone(), Style::new().fg(theme::TEXT))
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // Scroll by the rows ratatui really renders (same Paragraph, same wrap).
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let rows = paragraph.line_count(inner.width);
-    let overflow = u16::try_from(rows.saturating_sub(inner.height as usize)).unwrap_or(u16::MAX);
-    frame.render_widget(paragraph.scroll((overflow, 0)), inner);
+    let lines = chat_lines(interact.chats.get(id).map_or(&[], Vec::as_slice), false);
+    render_chat(frame, inner, lines);
 
     let block = theme::panel_block(
         theme::panel_title(Icon::Prompt, "Mensaje", None, interact.typing),
@@ -730,10 +713,56 @@ pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &s
     } else {
         "Enter para escribir".to_string()
     };
-    frame.render_widget(
-        Paragraph::new(Line::styled(text, Style::new().fg(theme::TEXT))),
-        inner,
-    );
+    render_input(frame, inner, text);
+}
+
+/// Rows of a transcript, shared by every chat view (viewer sessions and the
+/// orchestrator panel). With `hide_noise` the agent text goes through
+/// `chat_filter::clean` and lines left empty are dropped.
+pub fn chat_lines(chat: &[ChatLine], hide_noise: bool) -> Vec<Line<'static>> {
+    chat.iter()
+        .filter_map(|l| {
+            if l.system {
+                let style = if l.text.starts_with("ERR") {
+                    theme::status_style(Status::Error)
+                } else {
+                    Style::new().fg(theme::TEXT_SECONDARY)
+                };
+                Some(Line::styled(format!("# {}", l.text), style))
+            } else if l.user {
+                Some(Line::styled(
+                    format!("> {}", l.text),
+                    Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                let text = if hide_noise {
+                    chat_filter::clean(&l.text)
+                } else {
+                    l.text.clone()
+                };
+                (!text.is_empty()).then(|| Line::styled(text, Style::new().fg(theme::TEXT)))
+            }
+        })
+        .collect()
+}
+
+/// Paints `lines` wrapped, scrolled to the last row ratatui really renders
+/// (feature 044: same `Paragraph`, same wrap, same row count).
+pub fn render_chat(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(area.width);
+    let overflow = u16::try_from(rows.saturating_sub(area.height as usize)).unwrap_or(u16::MAX);
+    frame.render_widget(paragraph.scroll((overflow, 0)), area);
+}
+
+/// Input line: wraps, and keeps the tail (the cursor) visible when it is longer
+/// than `area`.
+pub fn render_input(frame: &mut Frame, area: Rect, text: String) {
+    let paragraph =
+        Paragraph::new(Line::styled(text, Style::new().fg(theme::TEXT))).wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(area.width);
+    let overflow = u16::try_from(rows.saturating_sub(area.height as usize)).unwrap_or(u16::MAX);
+    frame.render_widget(paragraph.scroll((overflow, 0)), area);
 }
 
 /// Overlay of the spawn prompt.
@@ -1217,6 +1246,8 @@ mod tests {
                 Some(LaunchOverride {
                     permission_mode: Some(crate::config::PermissionMode::Plan),
                     extra_args: vec!["-x".to_string()],
+                    isolate: true,
+                    cwd: None,
                 }),
             )
         );

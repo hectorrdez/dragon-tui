@@ -89,6 +89,12 @@ Enrage (`src/enrage.rs`) reemplaza el área principal por tres zonas (más el ch
 
 Enrage solo está disponible si el directorio desde el que se lanza dragon-tui contiene un flujo de features reconocible. La app lo vigila y actualiza el pipeline cuando cambia el estado. Desde Enrage se pueden crear instancias de cualquiera de los cinco agentes, escribirles, interrumpirlas, reanudarlas, cerrarlas y asignarles la tarjeta seleccionada del pipeline. La lectura del flujo es de solo lectura: la app no escribe en el proyecto.
 
+El chat del orquestador es una conversación normal (mismo componente de chat e input que cualquier sesión) y solo muestra conversación:
+
+- **Aislamiento (Claude Code)**: el orquestador se lanza con `--setting-sources=` (sin hooks ni ajustes del usuario), `--strict-mcp-config` (sin MCP) y `--disable-slash-commands` (sin skills), añadidos antes de los `extra_args` del usuario, que nunca se pisan. No se usa `--bare` porque rompe el login. Su directorio de trabajo es la raíz del proyecto del flujo. Con otros agentes solo cambia el directorio.
+- **Filtro de visualización** (`src/chat_filter.rs`, lista de patrones en un solo sitio): oculta en el chat los `<system-reminder>`, la salida de hooks, los avisos de MCP/herramientas diferidas y los bloques `dragon`. Solo afecta a lo que se pinta; el parser de comandos sigue leyendo el texto original.
+- **Resultados de comandos**: una línea corta por comando (`OK spawn programador-1`, `ERR motivo`, máx. 120 caracteres). El mensaje de vuelta al modelo es el mismo resumen compacto y no se vuelca al chat.
+
 ## Diagrama de flujo
 
 ```

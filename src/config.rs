@@ -120,6 +120,10 @@ pub struct OrchestratorConfig {
 pub struct LaunchOverride {
     pub permission_mode: Option<PermissionMode>,
     pub extra_args: Vec<String>,
+    /// Launch without the user's hooks/MCP/skills (the orchestrator, feature 045).
+    pub isolate: bool,
+    /// Working directory of the launch; `None` = the adapter's default.
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 impl OrchestratorConfig {
@@ -128,6 +132,7 @@ impl OrchestratorConfig {
         LaunchOverride {
             permission_mode: self.permission_mode,
             extra_args: self.extra_args.clone(),
+            ..LaunchOverride::default()
         }
     }
 }
@@ -445,6 +450,7 @@ mod tests {
         let launch = LaunchOverride {
             permission_mode: Some(PermissionMode::Yolo),
             extra_args: vec!["--b".into()],
+            ..LaunchOverride::default()
         };
         assert_eq!(
             config.launch_args_for("claude-code", None, Some(&launch)),
@@ -469,6 +475,7 @@ mod tests {
         let plan = LaunchOverride {
             permission_mode: Some(PermissionMode::Plan),
             extra_args: Vec::new(),
+            ..LaunchOverride::default()
         };
         assert!(config.launch_args_for("pi", None, Some(&plan)).is_empty());
         assert_eq!(
@@ -479,6 +486,7 @@ mod tests {
         let yolo = LaunchOverride {
             permission_mode: Some(PermissionMode::Yolo),
             extra_args: Vec::new(),
+            ..LaunchOverride::default()
         };
         assert!(config.is_yolo_for("claude-code", Some(&yolo)));
     }

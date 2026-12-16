@@ -5,6 +5,7 @@ mod agent;
 mod app;
 mod art;
 mod blocks;
+mod chat_filter;
 mod config;
 mod confirm;
 mod dialog;

@@ -78,6 +78,11 @@ impl EnrageState {
         })
     }
 
+    /// Root of the harness project this state was read from.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Id of the instance selected: the active agent tab while the viewer has
     /// the focus, else the one selected in the focused role panel.
     pub fn selected_instance_id(&self) -> Option<String> {

@@ -75,7 +75,9 @@ impl AdapterFactory for RealFactory {
         meta: &SessionMeta,
         override_launch: Option<&LaunchOverride>,
     ) -> Result<Box<dyn AgentAdapter>, String> {
-        let cwd = (!meta.cwd.trim().is_empty()).then(|| PathBuf::from(meta.cwd.trim()));
+        let cwd = override_launch
+            .and_then(|l| l.cwd.clone())
+            .or_else(|| (!meta.cwd.trim().is_empty()).then(|| PathBuf::from(meta.cwd.trim())));
         let model = meta.model.trim();
         // Read on every build so Settings changes apply to new sessions and
         // Enrage instances (which go through this same factory).
@@ -84,6 +86,7 @@ impl AdapterFactory for RealFactory {
             std::env::var(ENV_PERMISSION_MODE).ok().as_deref(),
             override_launch,
         );
+        let isolated = override_launch.is_some_and(|l| l.isolate);
         Ok(match meta.agent.as_str() {
             "strata" => {
                 let mut adapter = StrataAdapter::with_base_url(STRATA_BASE_URL);
@@ -92,12 +95,21 @@ impl AdapterFactory for RealFactory {
                 }
                 Box::new(adapter)
             }
-            "claude-code" => Box::new(
-                ClaudeCodeAdapter::new(cwd, None)
-                    .with_program(resolved("claude")?)
-                    .with_model(model)
-                    .with_extra_args(launch),
-            ),
+            "claude-code" => {
+                // Isolation first, so the user's own extra args stay last.
+                let mut args = if isolated {
+                    crate::agent::claude_code::isolation_args()
+                } else {
+                    Vec::new()
+                };
+                args.extend(launch);
+                Box::new(
+                    ClaudeCodeAdapter::new(cwd, None)
+                        .with_program(resolved("claude")?)
+                        .with_model(model)
+                        .with_extra_args(args),
+                )
+            }
             "codex" => Box::new(
                 CodexAdapter::new(cwd)
                     .with_program(resolved("codex")?)

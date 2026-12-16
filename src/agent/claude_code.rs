@@ -63,6 +63,22 @@ pub fn turn_args(
     args
 }
 
+/// Flags that keep a launch free of the user's own hooks, MCP servers and
+/// skills (feature 045): no settings source (hooks live there), only MCP
+/// servers named by `--mcp-config` (none), no slash commands/skills. `--bare`
+/// is NOT used: it also drops OAuth/keychain login. The `=` form keeps the
+/// empty value alive through `.cmd` shims. Verified with `--resume` on the
+/// installed CLI. Additive: callers put them before the user's extra args.
+pub fn isolation_args() -> Vec<String> {
+    [
+        "--setting-sources=",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+    ]
+    .map(str::to_string)
+    .to_vec()
+}
+
 impl ClaudeCodeAdapter {
     pub fn new(cwd: Option<PathBuf>, session_id: Option<String>) -> Self {
         Self {
@@ -745,5 +761,50 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn isolation_args_are_additive_and_keep_user_args_last_after_resume() {
+        let iso = isolation_args();
+        for flag in [
+            "--setting-sources=",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+        ] {
+            assert!(iso.iter().any(|a| a == flag), "{flag} missing");
+        }
+        assert!(!iso.iter().any(|a| a == "--bare"), "--bare breaks login");
+        let mut extra = iso.clone();
+        extra.extend([
+            "--permission-mode".to_string(),
+            "plan".to_string(),
+            "--mine".to_string(),
+        ]);
+        let args = turn_args("hola", Some("s1"), Some("opus"), &extra);
+        let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+        assert!(pos("--model") < pos("--resume"));
+        assert_eq!(args[pos("--resume") + 1], "s1");
+        assert!(pos("--resume") < pos("--setting-sources="));
+        assert!(pos("--setting-sources=") < pos("--mine"));
+        assert_eq!(args.last().unwrap(), "--mine");
+    }
+
+    /// Real capture (claude -p "hola" --output-format stream-json --verbose,
+    /// hooks of the user enabled), trimmed: hook and init lines must not turn
+    /// into chat text; only the assistant message does.
+    #[test]
+    fn real_stream_with_hooks_yields_only_the_assistant_text() {
+        let fixture = include_str!("../../tests/fixtures/claude_stream_with_hooks.jsonl");
+        let mut mapper = StreamMapper::default();
+        let texts: Vec<String> = fixture
+            .lines()
+            .flat_map(|line| mapper.map_line(line))
+            .filter_map(|event| match event {
+                AgentEvent::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(!texts[0].contains("hook") && !texts[0].contains("system-reminder"));
     }
 }

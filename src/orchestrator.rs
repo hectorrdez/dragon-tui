@@ -10,19 +10,17 @@ use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::text::Span;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::event::AgentEvent;
-use crate::config::{AppConfig, PermissionMode};
+use crate::config::{AppConfig, LaunchOverride, PermissionMode};
 use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
 use crate::harness::FeatureInfo;
 use crate::icons::Icon;
-use crate::interact::Interact;
+use crate::interact::{self, Interact};
 use crate::pipeline::{Stage, stage_of};
 use crate::roles::pool::RolePool;
 use crate::roles::{Role, RoleInstance};
@@ -290,6 +288,20 @@ pub fn executable_of(agent: &str) -> Option<&'static str> {
     }
 }
 
+/// Launch overrides of the orchestrator: the user's configured ones (043,
+/// untouched: mode and extra args) plus isolation (045) and the harness
+/// project root as working directory.
+pub fn launch_for(
+    configured: Option<LaunchOverride>,
+    root: Option<&std::path::Path>,
+) -> LaunchOverride {
+    LaunchOverride {
+        isolate: true,
+        cwd: root.map(std::path::Path::to_path_buf),
+        ..configured.unwrap_or_default()
+    }
+}
+
 /// Creates and launches the orchestrator unless one already exists. A launch
 /// failure leaves it stopped in the pool (resume with `r`) and returns the error.
 pub fn ensure(
@@ -302,9 +314,13 @@ pub fn ensure(
         return Ok(());
     }
     let (agent, model) = default_choice(cfg, available);
-    let launch = cfg.enrage.orchestrator.as_ref().map(|o| o.launch());
+    it.orch.root = Some(enrage.dir().to_path_buf());
+    let launch = launch_for(
+        cfg.enrage.orchestrator.as_ref().map(|o| o.launch()),
+        it.orch.root.as_deref(),
+    );
     let result = it
-        .spawn_with(Role::Orquestador, &agent, &model, launch)
+        .spawn_with(Role::Orquestador, &agent, &model, Some(launch))
         .map(|_| ());
     enrage.sync_pool(&it.pool);
     result
@@ -313,6 +329,8 @@ pub fn ensure(
 /// Runtime state of the orchestrator link, owned by `Interact`.
 #[derive(Debug)]
 pub struct OrchState {
+    /// Harness project root: working directory of the orchestrator.
+    pub root: Option<std::path::PathBuf>,
     parser: BlockParser,
     bound: Option<String>,
     /// The orchestrator still has to receive its prompt and the state.
@@ -331,6 +349,7 @@ pub struct OrchState {
 impl Default for OrchState {
     fn default() -> Self {
         Self {
+            root: None,
             parser: BlockParser::new(),
             bound: None,
             intro_pending: false,
@@ -425,10 +444,7 @@ pub fn drive(
             Parsed::Invalid(reason) => Err(reason),
             Parsed::Command(command) => execute(it, &orch_id, &features, command),
         };
-        let line = match outcome {
-            Ok(text) => format!("OK {text}"),
-            Err(text) => format!("ERR {text}"),
-        };
+        let line = result_line(outcome);
         it.system_line(&orch_id, &line);
         it.orch.pending.push(line);
     }
@@ -479,6 +495,28 @@ pub fn drive(
         it.orch.sent_state = Some(summary);
         it.orch.last_event = Some(now);
     }
+}
+
+/// Longest result line shown in the chat and returned to the model.
+pub const MAX_RESULT_LINE: usize = 120;
+
+/// One short line per command result (`OK spawn programador-1`, `ERR motivo`):
+/// whitespace collapsed to single spaces, cut at `MAX_RESULT_LINE` characters.
+pub fn result_line(outcome: Result<String, String>) -> String {
+    let (tag, text) = match outcome {
+        Ok(text) => ("OK", text),
+        Err(text) => ("ERR", text),
+    };
+    let joined = format!(
+        "{tag} {}",
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    );
+    if joined.chars().count() <= MAX_RESULT_LINE {
+        return joined;
+    }
+    let mut cut: String = joined.chars().take(MAX_RESULT_LINE - 3).collect();
+    cut.push_str("...");
+    cut
 }
 
 fn valid_model(model: &str) -> Result<String, String> {
@@ -618,47 +656,20 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
     let [chat_area, input_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
 
-    let lines: Vec<Line> = id
-        .as_ref()
-        .and_then(|id| it.chats.get(id))
-        .map(|chat| {
-            chat.iter()
-                .map(|l| {
-                    if l.system {
-                        let style = if l.text.starts_with("ERR") {
-                            theme::status_style(theme::Status::Error)
-                        } else {
-                            Style::new().fg(theme::TEXT_SECONDARY)
-                        };
-                        Line::styled(format!("# {}", l.text), style)
-                    } else if l.user {
-                        Line::styled(
-                            format!("> {}", l.text),
-                            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
-                        )
-                    } else {
-                        Line::styled(l.text.clone(), Style::new().fg(theme::TEXT))
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // Scroll by the rows ratatui really renders (same Paragraph, same wrap).
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let rows = paragraph.line_count(chat_area.width);
-    let overflow =
-        u16::try_from(rows.saturating_sub(chat_area.height as usize)).unwrap_or(u16::MAX);
-    frame.render_widget(paragraph.scroll((overflow, 0)), chat_area);
+    let lines = interact::chat_lines(
+        id.as_ref()
+            .and_then(|id| it.chats.get(id))
+            .map_or(&[], Vec::as_slice),
+        true,
+    );
+    interact::render_chat(frame, chat_area, lines);
     let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
     let text = if typing_here {
         format!("> {}_", it.input)
     } else {
         "o para escribir al orquestador".to_string()
     };
-    frame.render_widget(
-        Paragraph::new(Line::styled(text, Style::new().fg(theme::TEXT))),
-        input_area,
-    );
+    interact::render_input(frame, input_area, text);
 }
 
 #[cfg(test)]
@@ -1257,6 +1268,8 @@ mod tests {
                 Some(LaunchOverride {
                     permission_mode: Some(crate::config::PermissionMode::Yolo),
                     extra_args: vec!["--x".to_string()],
+                    isolate: true,
+                    cwd: Some(fx.path().to_path_buf()),
                 }),
             )]
         );
@@ -1279,7 +1292,7 @@ mod tests {
                 "opus",
                 Some(LaunchOverride {
                     permission_mode: Some(PermissionMode::Yolo),
-                    extra_args: Vec::new(),
+                    ..LaunchOverride::default()
                 }),
             )
             .unwrap();
@@ -1305,5 +1318,125 @@ mod tests {
             !text(&mut terminal, &it).contains("YOLO"),
             "no badge stopped"
         );
+    }
+
+    #[test]
+    fn result_line_is_short_single_line_and_truncated() {
+        assert_eq!(
+            result_line(Ok("spawn programador-1".into())),
+            "OK spawn programador-1"
+        );
+        let err = result_line(Err("json invalido:\n  {\"cmd\": \"x\"}\n  linea 2".into()));
+        assert!(err.starts_with("ERR json invalido: {"), "{err}");
+        assert!(!err.contains('\n'));
+        let long = result_line(Err("x".repeat(500)));
+        assert_eq!(long.chars().count(), MAX_RESULT_LINE);
+        assert!(long.starts_with("ERR xxx") && long.ends_with("..."));
+        let wide = result_line(Ok("漢".repeat(300)));
+        assert_eq!(wide.chars().count(), MAX_RESULT_LINE);
+    }
+
+    #[test]
+    fn launch_for_adds_isolation_and_keeps_the_users_config() {
+        let root = std::path::Path::new("/proj");
+        let configured = LaunchOverride {
+            permission_mode: Some(crate::config::PermissionMode::Plan),
+            extra_args: vec!["--mine".into()],
+            ..LaunchOverride::default()
+        };
+        let got = launch_for(Some(configured.clone()), Some(root));
+        assert!(got.isolate);
+        assert_eq!(got.cwd.as_deref(), Some(root));
+        assert_eq!(got.permission_mode, configured.permission_mode);
+        assert_eq!(got.extra_args, configured.extra_args);
+        let bare = launch_for(None, None);
+        assert!(bare.isolate && bare.cwd.is_none() && bare.extra_args.is_empty());
+    }
+
+    #[test]
+    fn ensure_isolates_the_orchestrator_in_the_harness_root_without_config() {
+        let fx = FakeHarness::new("orch-isolate", HISTORY);
+        let made: Made = Arc::default();
+        let mut it = Interact::new(Arc::new(MadeFactory(made.clone())));
+        let mut enrage = EnrageState::build(fx.path(), &RolePool::new()).unwrap();
+        ensure(&mut it, &mut enrage, &AppConfig::default(), &|_| true).unwrap();
+        let seen = made.lock().unwrap().clone();
+        let launch = seen[0].2.clone().expect("launch override");
+        assert!(launch.isolate);
+        assert_eq!(launch.cwd.as_deref(), Some(fx.path()));
+        assert!(launch.extra_args.is_empty());
+    }
+
+    /// Noisy orchestrator text: reminder, hook line, MCP notice, a command.
+    const NOISY: &str = "Hola, voy a trabajar.\n<system-reminder>ctx interno</system-reminder>\nSessionStart:resume hook success: ok\n2 MCP servers require authentication\n```dragon\n{\"cmd\":\"spawn\",\"role\":\"programador\"}\n```\nListo, lanzado.";
+
+    #[test]
+    fn panel_hides_noise_but_keeps_the_conversation_and_last_text() {
+        let tail = "ULTIMA-PALABRA";
+        let text = panel_with_message("noisy", &format!("{NOISY} {tail}"), 60, 12);
+        for hidden in [
+            "system-reminder",
+            "ctx interno",
+            "hook success",
+            "MCP servers",
+            "dragon",
+            "\"cmd\"",
+        ] {
+            assert!(!text.contains(hidden), "{hidden} leaked:\n{text}");
+        }
+        assert!(text.contains("Hola, voy a trabajar."), "{text}");
+        assert!(text.contains(tail), "{text}");
+    }
+
+    #[test]
+    fn parser_still_sees_the_unfiltered_text_the_chat_hides() {
+        // What the chat paints is filtered ...
+        assert!(!crate::chat_filter::clean(NOISY).contains("```dragon"));
+        // ... but the parser gets the original text and finds the command.
+        let parsed = feed_all(&[NOISY]);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert!(matches!(
+            &parsed[0],
+            Parsed::Command(Command::Spawn { role, .. }) if role == "programador"
+        ));
+    }
+
+    #[test]
+    fn panel_shares_chat_lines_and_input_with_the_session_view() {
+        let chat = vec![
+            ChatLine {
+                user: true,
+                system: false,
+                text: "hola".into(),
+            },
+            ChatLine {
+                user: false,
+                system: false,
+                text: "que tal".into(),
+            },
+            ChatLine {
+                user: false,
+                system: true,
+                text: "OK spawn x".into(),
+            },
+        ];
+        // Same component; the orchestrator only adds the noise filter.
+        assert_eq!(
+            interact::chat_lines(&chat, true),
+            interact::chat_lines(&chat, false)
+        );
+        // The orchestrator input wraps like any other input and keeps its tail visible.
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, mut enrage, _log) = fixture("input-parity");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        let key = crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('o'));
+        assert!(it.handle_key(key, &mut enrage).consumed);
+        it.input = format!("{} FINAL-DEL-INPUT", "palabra ".repeat(30));
+        let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        terminal
+            .draw(|f| render_panel(f, f.area(), &it, true))
+            .unwrap();
+        assert!(buffer_rows(terminal.backend()).contains("FINAL-DEL-INPUT"));
     }
 }
