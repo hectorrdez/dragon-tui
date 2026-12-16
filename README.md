@@ -325,7 +325,42 @@ Hoja de ruta a corto plazo:
 
 ## Capturas
 
-> Capturas pendientes: se anadiran con la primera version publicada (feature 026).
+Capturas reales de la TUI en ejecución (Windows 11, terminal de 140 columnas).
+
+**Bienvenida**: estado vacío con el dragón y la ayuda de teclas.
+
+![Pantalla de bienvenida](docs/screenshots/01-bienvenida.png)
+
+**Nueva conversación** (`Ctrl+N`): agente, modelo, directorio y título.
+
+![Diálogo de nueva conversación](docs/screenshots/02-nueva-conversacion.png)
+
+**Chat en vivo** con tres columnas: conversaciones, chat y agentes en ejecución con sus contadores.
+
+![Chat con un agente de Strata](docs/screenshots/03-chat.png)
+
+**Detalle de agente** (`Tab` hasta Agentes y `Enter`): razonamiento, herramientas y subagentes.
+
+![Detalle de un agente](docs/screenshots/04-detalle-agente.png)
+
+**Ajustes** (`F2`): estado de los adaptadores y modo de permisos por agente.
+
+![Pantalla de ajustes](docs/screenshots/05-ajustes.png)
+
+**Modo Enrage** (`Ctrl+E`): pipeline de features por etapas.
+
+![Modo Enrage](docs/screenshots/06-enrage.png)
+
+### Regenerar las capturas
+
+Las capturas se generan ejecutando la TUI real dentro de un pseudo-terminal (ConPTY), emulando la pantalla y dibujándola como PNG; no se fotografía ninguna ventana. Con `cargo build --release` hecho y Python 3.13:
+
+```powershell
+tools/screenshots/run.ps1                    # todas las escenas
+python tools/screenshots/capture.py --scene 03   # solo una (usa el venv de tools/screenshots)
+```
+
+Usa un `%APPDATA%` temporal, así que no toca tus sesiones. La escena de chat necesita Strata en `127.0.0.1:8080` y se omite si no responde.
 
 ## Contribuir
 
