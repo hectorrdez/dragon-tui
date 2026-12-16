@@ -17,23 +17,20 @@ const KEY_HINTS: &str = " Tab foco   Enter enviar   q salir";
 /// The input box grows with its content up to this many text lines.
 const INPUT_MAX_LINES: usize = 5;
 
-// Fake data until the session and agent layers exist.
-const FAKE_CONVERSATIONS: [&str; 3] = [
-    "Refactor del parser",
-    "Revisar tests de sesion",
-    "Plan de adaptadores",
-];
-
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     frame.render_widget(Block::new().style(Style::new().bg(theme::CANVAS_BG)), area);
 
     let ([left, center, right], status_bar) = layout(area);
 
-    render_conversations(frame, left, app.focus == Focus::Conversations);
+    render_conversations(frame, left, app, app.focus == Focus::Conversations);
     render_chat(frame, center, app, app.focus == Focus::Chat);
     agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
     render_status_bar(frame, status_bar);
+
+    if let Some(dialog) = &app.dialog {
+        crate::dialog::render(frame, area, dialog);
+    }
 }
 
 /// Splits the screen into the three panel columns and the bottom status bar.
@@ -58,10 +55,11 @@ fn render_status_bar(frame: &mut Frame, area: Rect) {
     );
 }
 
-fn render_conversations(frame: &mut Frame, area: Rect, focused: bool) {
-    let lines: Vec<Line> = FAKE_CONVERSATIONS
+fn render_conversations(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
+    let lines: Vec<Line> = app
+        .conversations
         .iter()
-        .map(|title| Line::styled(*title, Style::new().fg(theme::TEXT)))
+        .map(|meta| Line::styled(meta.title.as_str(), Style::new().fg(theme::TEXT)))
         .collect();
     frame.render_widget(
         Paragraph::new(lines).block(theme::panel_block(TITLE_CONVERSATIONS, focused)),

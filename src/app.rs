@@ -1,8 +1,13 @@
+use std::path::PathBuf;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::panels::agents::AgentsPanel;
 use crate::ui;
+
+use crate::dialog::{DialogResult, NewConversationDialog};
+use crate::session::store::{SessionMeta, SessionStore};
 
 /// Lines moved by one PageUp / PageDown press.
 pub const PAGE_LINES: u16 = 5;
@@ -53,14 +58,30 @@ pub struct App {
     pub input: String,
     /// Lines scrolled up from the newest message (0 = bottom).
     pub scroll: u16,
+    /// "Nueva conversacion" modal; while open it receives every key.
+    pub dialog: Option<NewConversationDialog>,
+    /// Sessions shown in the Conversaciones panel, newest first.
+    pub conversations: Vec<SessionMeta>,
+    /// Last persistence failure, if any.
+    pub notice: Option<String>,
+    store_root: PathBuf,
     pub agents: AgentsPanel,
 }
 
 impl App {
     pub fn new() -> Self {
+        Self::with_store_root(SessionStore::default_root())
+    }
+
+    /// App that persists sessions under `store_root`.
+    pub fn with_store_root(store_root: PathBuf) -> Self {
         Self {
             should_quit: false,
             focus: Focus::Chat,
+            dialog: None,
+            conversations: Vec::new(),
+            notice: None,
+            store_root,
             // Fake history until the session layer exists.
             messages: vec![
                 ChatMessage {
@@ -79,12 +100,44 @@ impl App {
         }
     }
 
+    /// Fills `conversations` with the sessions stored under the store root.
+    pub fn load_conversations(&mut self) {
+        self.conversations = SessionStore::new(self.store_root.clone())
+            .list()
+            .unwrap_or_default();
+    }
+
+    /// Persists a new session and lists it in the Conversaciones panel.
+    fn add_conversation(&mut self, meta: SessionMeta) {
+        if let Err(err) = SessionStore::new(self.store_root.clone()).create(&meta) {
+            self.notice = Some(format!("no se pudo guardar la conversacion: {err}"));
+        }
+        self.conversations.insert(0, meta);
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         if ctrl && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+
+        if let Some(dialog) = self.dialog.as_mut() {
+            match dialog.handle_key(key) {
+                DialogResult::Pending => {}
+                DialogResult::Cancel => self.dialog = None,
+                DialogResult::Create(meta) => {
+                    self.dialog = None;
+                    self.add_conversation(meta);
+                }
+            }
+            return;
+        }
+
+        if ctrl && key.code == KeyCode::Char('n') {
+            self.dialog = Some(NewConversationDialog::new());
             return;
         }
 
@@ -334,6 +387,87 @@ mod tests {
         app.on_key(key(KeyCode::PageDown));
         app.on_key(key(KeyCode::PageDown));
         assert_eq!(app.scroll, 0, "scroll never goes below the bottom");
+    }
+
+    fn temp_store_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "dragon-tui-app-test-{}-{tag}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn ctrl_n_opens_dialog_and_dialog_captures_keys() {
+        let mut app = App::with_store_root(temp_store_root("capture"));
+        app.on_key(with_mods(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert!(app.dialog.is_some());
+        type_str(&mut app, "abc");
+        assert!(app.input.is_empty(), "chat must not receive keys");
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Chat, "Tab goes to the dialog");
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn esc_closes_dialog_without_creating() {
+        let root = temp_store_root("cancel");
+        let mut app = App::with_store_root(root.clone());
+        app.on_key(with_mods(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.dialog.is_none());
+        assert!(app.conversations.is_empty());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn create_persists_and_lists_conversation() {
+        let root = temp_store_root("create");
+        let mut app = App::with_store_root(root.clone());
+        app.on_key(with_mods(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        app.on_key(key(KeyCode::Down)); // ClaudeCode
+        app.on_key(key(KeyCode::Tab)); // Model
+        type_str(&mut app, "sonnet");
+        app.on_key(key(KeyCode::Tab)); // Cwd
+        app.on_key(key(KeyCode::Tab)); // Title
+        type_str(&mut app, "Plan");
+        app.on_key(key(KeyCode::Tab)); // Create
+        app.on_key(key(KeyCode::Enter));
+
+        assert!(app.dialog.is_none());
+        assert_eq!(app.conversations.len(), 1);
+        let meta = app.conversations[0].clone();
+        assert_eq!(meta.agent, "claude-code");
+        assert_eq!(meta.model, "sonnet");
+        assert_eq!(meta.title, "Plan");
+        assert!(app.notice.is_none());
+
+        let stored = SessionStore::new(root.clone()).list().expect("list");
+        assert_eq!(stored, vec![meta]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn load_conversations_reads_stored_sessions() {
+        let root = temp_store_root("load");
+        let store = SessionStore::new(root.clone());
+        let meta = SessionMeta {
+            id: "1".into(),
+            title: "guardada".into(),
+            agent: "codex".into(),
+            model: String::new(),
+            cwd: "/".into(),
+            created_at: 5,
+        };
+        store.create(&meta).expect("create");
+
+        let mut app = App::with_store_root(root.clone());
+        app.load_conversations();
+        assert_eq!(app.conversations, vec![meta]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]

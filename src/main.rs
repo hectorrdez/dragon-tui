@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod agent;
 mod app;
+mod dialog;
 #[allow(dead_code)]
 mod harness;
 #[allow(dead_code)]
@@ -45,6 +46,7 @@ fn main() -> io::Result<()> {
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
     let mut app = App::new();
+    app.load_conversations();
     loop {
         terminal.draw(|frame| ui::draw(frame, &app))?;
 
