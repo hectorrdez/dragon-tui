@@ -9,3 +9,7 @@
 .claude/local.log
 .claude/local.lock
 .claude/sonar.token
+
+# private dev harness (never published)
+.claude/
+CLAUDE.md
