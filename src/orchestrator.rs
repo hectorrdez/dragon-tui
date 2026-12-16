@@ -577,14 +577,6 @@ fn existing(it: &Interact, orch_id: &str, name: &str) -> Result<String, String> 
         .ok_or_else(|| format!("no existe la instancia {name}"))
 }
 
-/// Rows a text takes when wrapped at `width` columns.
-fn wrapped_rows(text: &str, width: usize) -> usize {
-    let width = width.max(1);
-    text.split('\n')
-        .map(|l| l.chars().count().div_ceil(width).max(1))
-        .sum()
-}
-
 /// Always-visible orchestrator panel: transcript and input line.
 /// True when the orchestrator is running with its permission checks off
 /// (its own launch override, feature 043; reuses the YOLO badge of 040).
@@ -651,18 +643,12 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
                 .collect()
         })
         .unwrap_or_default();
-    let rows: usize = lines
-        .iter()
-        .map(|l| wrapped_rows(&l.to_string(), chat_area.width as usize))
-        .sum();
+    // Scroll by the rows ratatui really renders (same Paragraph, same wrap).
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(chat_area.width);
     let overflow =
         u16::try_from(rows.saturating_sub(chat_area.height as usize)).unwrap_or(u16::MAX);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((overflow, 0)),
-        chat_area,
-    );
+    frame.render_widget(paragraph.scroll((overflow, 0)), chat_area);
     let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
     let text = if typing_here {
         format!("> {}_", it.input)
@@ -680,6 +666,7 @@ mod tests {
     use super::*;
     use crate::config::LaunchOverride;
     use crate::enrage::test_support::{FakeHarness, HISTORY};
+    use crate::interact::ChatLine;
     use crate::roles::pool::AdapterFactory;
     use async_trait::async_trait;
     use std::sync::{Arc, Mutex};
@@ -1142,6 +1129,109 @@ mod tests {
                 .push((kind.into(), model.into(), launch.cloned()));
             Box::new(crate::agent::adapter::FakeAdapter::new(Vec::new()))
         }
+    }
+
+    /// Buffer of a test backend as text, one line per terminal row.
+    fn buffer_rows(backend: &ratatui::backend::TestBackend) -> String {
+        let buf = backend.buffer();
+        let width = buf.area.width as usize;
+        buf.content()
+            .chunks(width)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    const WRAP_MARK: &str = "ZZLAST";
+
+    /// Orchestrator panel with one agent message `text`, rendered at `width` x `height`.
+    fn panel_with_message(tag: &str, text: &str, width: u16, height: u16) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, mut enrage, _log) = fixture(tag);
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        let id = it
+            .pool
+            .by_role(Role::Orquestador)
+            .first()
+            .unwrap()
+            .id
+            .clone();
+        it.chats.entry(id).or_default().push(ChatLine {
+            user: false,
+            system: false,
+            text: text.into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| render_panel(f, f.area(), &it, true))
+            .unwrap();
+        buffer_rows(terminal.backend())
+    }
+
+    #[test]
+    fn panel_wrap_keeps_last_word_visible_with_long_text() {
+        let text = format!("{} {WRAP_MARK}", "palabra ".repeat(40));
+        assert!(panel_with_message("wrap-long", &text, 22, 10).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn panel_wrap_keeps_last_word_visible_after_word_wider_than_panel() {
+        let text = format!("{} {WRAP_MARK}", "W".repeat(200));
+        assert!(panel_with_message("wrap-word", &text, 22, 10).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn panel_wrap_keeps_last_line_visible_with_embedded_newlines() {
+        let text = format!(
+            "{}\n{}\n{WRAP_MARK}",
+            "linea uno ".repeat(10),
+            "linea dos ".repeat(10)
+        );
+        assert!(panel_with_message("wrap-nl", &text, 22, 10).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn panel_wrap_keeps_last_word_visible_with_wide_chars() {
+        let text = format!("{} {WRAP_MARK}", "漢字".repeat(120));
+        assert!(panel_with_message("wrap-cjk", &text, 22, 10).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn panel_wrap_keeps_last_word_visible_at_small_width() {
+        let text = format!("{} {WRAP_MARK}", "abcde fghijkl ".repeat(30));
+        assert!(panel_with_message("wrap-small", &text, 12, 12).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn panel_wrap_keeps_last_word_visible_after_resize() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, mut enrage, _log) = fixture("wrap-resize");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        let id = it
+            .pool
+            .by_role(Role::Orquestador)
+            .first()
+            .unwrap()
+            .id
+            .clone();
+        let text = format!("{} {WRAP_MARK}", "palabra ".repeat(40));
+        it.chats.entry(id).or_default().push(ChatLine {
+            user: false,
+            system: false,
+            text,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        terminal
+            .draw(|f| render_panel(f, f.area(), &it, true))
+            .unwrap();
+        assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
+        terminal.backend_mut().resize(24, 10);
+        terminal
+            .draw(|f| render_panel(f, f.area(), &it, true))
+            .unwrap();
+        assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
     }
 
     #[test]

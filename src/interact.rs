@@ -713,13 +713,11 @@ pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &s
                 .collect()
         })
         .unwrap_or_default();
-    let overflow = u16::try_from(lines.len().saturating_sub(inner.height as usize)).unwrap_or(0);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((overflow, 0)),
-        inner,
-    );
+    // Scroll by the rows ratatui really renders (same Paragraph, same wrap).
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(inner.width);
+    let overflow = u16::try_from(rows.saturating_sub(inner.height as usize)).unwrap_or(u16::MAX);
+    frame.render_widget(paragraph.scroll((overflow, 0)), inner);
 
     let block = theme::panel_block(
         theme::panel_title(Icon::Prompt, "Mensaje", None, interact.typing),
@@ -1069,6 +1067,99 @@ mod tests {
             .collect();
         assert!(text.contains("Sesion programador-1"));
         assert!(text.contains("Nueva instancia"));
+    }
+
+    /// Buffer of a test backend as text, one line per terminal row.
+    fn buffer_rows(backend: &ratatui::backend::TestBackend) -> String {
+        let buf = backend.buffer();
+        let width = buf.area.width as usize;
+        buf.content()
+            .chunks(width)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    const WRAP_MARK: &str = "ZZLAST";
+
+    /// Session view of an agent whose transcript is one message `text`.
+    fn session_with_message(tag: &str, text: &str, width: u16) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, _enrage, _log) = setup(tag);
+        it.chats
+            .entry("programador-1".into())
+            .or_default()
+            .push(ChatLine {
+                user: false,
+                system: false,
+                text: text.into(),
+            });
+        let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+        terminal
+            .draw(|f| render_session(f, f.area(), &it, "programador-1"))
+            .unwrap();
+        buffer_rows(terminal.backend())
+    }
+
+    #[test]
+    fn session_wrap_keeps_last_word_visible_with_long_text() {
+        let text = format!("{} {WRAP_MARK}", "palabra ".repeat(40));
+        assert!(session_with_message("sw-long", &text, 30).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn session_wrap_keeps_last_word_visible_after_word_wider_than_panel() {
+        let text = format!("{} {WRAP_MARK}", "W".repeat(200));
+        assert!(session_with_message("sw-word", &text, 30).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn session_wrap_keeps_last_line_visible_with_embedded_newlines() {
+        let text = format!(
+            "{}\n{}\n{WRAP_MARK}",
+            "linea uno ".repeat(10),
+            "linea dos ".repeat(10)
+        );
+        assert!(session_with_message("sw-nl", &text, 30).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn session_wrap_keeps_last_word_visible_with_wide_chars() {
+        let text = format!("{} {WRAP_MARK}", "漢字".repeat(120));
+        assert!(session_with_message("sw-cjk", &text, 30).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn session_wrap_keeps_last_word_visible_at_small_width() {
+        let text = format!("{} {WRAP_MARK}", "abcde fghijkl ".repeat(30));
+        assert!(session_with_message("sw-small", &text, 12).contains(WRAP_MARK));
+    }
+
+    #[test]
+    fn session_wrap_keeps_last_word_visible_after_resize() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, _enrage, _log) = setup("sw-resize");
+        let text = format!("{} {WRAP_MARK}", "palabra ".repeat(40));
+        it.chats
+            .entry("programador-1".into())
+            .or_default()
+            .push(ChatLine {
+                user: false,
+                system: false,
+                text,
+            });
+        let mut terminal = Terminal::new(TestBackend::new(60, 40)).unwrap();
+        terminal
+            .draw(|f| render_session(f, f.area(), &it, "programador-1"))
+            .unwrap();
+        assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
+        terminal.backend_mut().resize(24, 40);
+        terminal
+            .draw(|f| render_session(f, f.area(), &it, "programador-1"))
+            .unwrap();
+        assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
     }
 
     type Seen = Arc<Mutex<Vec<(String, String, Option<LaunchOverride>)>>>;
