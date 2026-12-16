@@ -3,7 +3,7 @@
 //! `Color::Rgb` literal.
 
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType};
 
 pub const CANVAS_BG: Color = Color::Rgb(0x0d, 0x0b, 0x0b);
@@ -67,7 +67,7 @@ pub fn border_color(focused: bool) -> Color {
 }
 
 /// Square-cornered, titled panel. Focused panels get the accent border.
-pub fn panel_block(title: &'static str, focused: bool) -> Block<'static> {
+pub fn panel_block(title: impl Into<Line<'static>>, focused: bool) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Plain)
         .title(title)
