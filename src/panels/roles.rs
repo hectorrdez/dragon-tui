@@ -11,6 +11,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::Value;
 
 use crate::agent::event::AgentEvent;
+use crate::icons::{self, Icon};
 use crate::roles::{Role, RoleInstance};
 use crate::theme::{self, Status};
 
@@ -393,8 +394,14 @@ fn body_lines(panel: &RolePanel) -> Vec<Line<'static>> {
                 view.sonar, view.jenkins, view.bruno
             ))];
             let gate = match view.gate {
-                Some(Gate::Pass) => Span::styled("PASS", theme::status_style(Status::Running)),
-                Some(Gate::Fail) => Span::styled("FAIL", theme::status_style(Status::Error)),
+                Some(Gate::Pass) => Span::styled(
+                    format!("{} PASS", icons::g(Icon::Ok)),
+                    theme::status_style(Status::Running),
+                ),
+                Some(Gate::Fail) => Span::styled(
+                    format!("{} FAIL", icons::g(Icon::Error)),
+                    theme::status_style(Status::Error),
+                ),
                 None => Span::styled("sin ejecutar", Style::new().fg(theme::TEXT_SECONDARY)),
             };
             lines.push(Line::from(vec![
@@ -424,8 +431,24 @@ fn body_lines(panel: &RolePanel) -> Vec<Line<'static>> {
     }
 }
 
+/// Icon shown in a role panel's title.
+fn role_icon(role: Role) -> Icon {
+    match role {
+        Role::Orquestador => Icon::Orchestrator,
+        Role::Refinador => Icon::Refiner,
+        Role::Programador => Icon::Developer,
+        Role::Tester => Icon::Tester,
+        Role::Desplegador => Icon::Deployer,
+    }
+}
+
 pub fn render(frame: &mut Frame, area: Rect, panel: &RolePanel, focused: bool) {
-    let title = format!(" {} ({}) ", label(panel.role), panel.instances.len());
+    let title = theme::panel_title(
+        role_icon(panel.role),
+        label(panel.role),
+        Some(panel.instances.len()),
+        focused,
+    );
     let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);

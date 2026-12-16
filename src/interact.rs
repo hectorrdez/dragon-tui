@@ -24,6 +24,7 @@ use crate::agent::adapter::{AgentAdapter, EventStream};
 use crate::agent::event::AgentEvent;
 use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
+use crate::icons::Icon;
 use crate::live::{self, RealFactory};
 use crate::panels::agents::AgentInfo;
 use crate::panels::detail::{self, AgentDetail};
@@ -551,11 +552,11 @@ pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &s
     }
 
     let title = if interact.is_stopped(id) {
-        format!(" Sesion {id} (detenido) ")
+        format!("Sesion {id} (detenido)")
     } else {
-        format!(" Sesion {id} ")
+        format!("Sesion {id}")
     };
-    let block = theme::panel_block(title, false);
+    let block = theme::panel_block(theme::panel_title(Icon::Chat, &title, None, false), false);
     let inner = block.inner(chat_area);
     frame.render_widget(block, chat_area);
     let lines: Vec<Line> = interact
@@ -584,7 +585,10 @@ pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &s
         inner,
     );
 
-    let block = theme::panel_block(" Mensaje ", interact.typing);
+    let block = theme::panel_block(
+        theme::panel_title(Icon::Prompt, "Mensaje", None, interact.typing),
+        interact.typing,
+    );
     let inner = block.inner(input_area);
     frame.render_widget(block, input_area);
     let text = if interact.typing {
@@ -609,12 +613,15 @@ pub fn render_prompt(frame: &mut Frame, area: Rect, prompt: &SpawnPrompt) {
         height,
     );
     frame.render_widget(Clear, popup);
-    let block = theme::panel_block(" Nueva instancia ", true);
+    let block = theme::panel_block(
+        theme::panel_title(Icon::Dragon, "Nueva instancia", None, true),
+        true,
+    );
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let mark = |field: PromptField| {
         if prompt.field == field {
-            Style::new().fg(theme::CANVAS_BG).bg(theme::ACCENT)
+            theme::selected_row_style()
         } else {
             Style::new().fg(theme::TEXT)
         }

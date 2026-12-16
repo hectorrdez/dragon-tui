@@ -5,6 +5,7 @@ mod dialog;
 mod enrage;
 #[allow(dead_code)]
 mod harness;
+mod icons;
 mod interact;
 mod live;
 mod models;

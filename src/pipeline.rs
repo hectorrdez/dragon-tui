@@ -12,6 +12,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph};
 
 use crate::harness::{FeatureInfo, FeatureState, HarnessState, KanbanConfig};
+use crate::icons::Icon;
 use crate::theme::{self, Status};
 
 const STAGE_COUNT: usize = 4;
@@ -43,6 +44,15 @@ impl Stage {
             Stage::Implementar => "Implementar",
             Stage::Testear => "Testear",
             Stage::Desplegar => "Desplegar",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Stage::Refinar => Icon::StageRefine,
+            Stage::Implementar => Icon::StageImplement,
+            Stage::Testear => Icon::StageTest,
+            Stage::Desplegar => Icon::StageDeploy,
         }
     }
 
@@ -179,7 +189,8 @@ fn render_column(
     focused: bool,
     selected: usize,
 ) {
-    let block = theme::panel_block(stage.title(), focused);
+    let title = theme::panel_title(stage.icon(), stage.title(), Some(cards.len()), focused);
+    let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -187,7 +198,7 @@ fn render_column(
     let count = cards.len();
     let noun = if count == 1 { "feature" } else { "features" };
     frame.render_widget(
-        Paragraph::new(format!("{count} {noun}")).style(Style::new().fg(theme::TEXT_SECONDARY)),
+        Paragraph::new(format!("{count} {noun}")).style(theme::dim()),
         header,
     );
 
@@ -425,5 +436,19 @@ mod tests {
             !text.contains("000 slug"),
             "top cards should have scrolled away"
         );
+    }
+
+    #[test]
+    fn column_headers_show_stage_icon_and_count() {
+        let view = PipelineView::from_state(&state_with(vec![
+            feature("001", "a", FeatureState::Pending),
+            feature("002", "b", FeatureState::Pending),
+            feature("003", "c", FeatureState::Ended),
+        ]));
+        let text = render_text(&view);
+        assert!(text.contains("◇ Refinar (2)"));
+        assert!(text.contains("▣ Implementar (0)"));
+        assert!(text.contains("◎ Testear (0)"));
+        assert!(text.contains("➤ Desplegar (1)"));
     }
 }

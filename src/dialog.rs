@@ -11,14 +11,15 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
+use crate::icons::{self, Icon};
 use crate::models::{self, ModelCache, ModelList};
 use crate::session::store::SessionMeta;
-use crate::theme::{self, SELECTED_BAR};
+use crate::theme;
 
 /// Title used when the user leaves the title field empty.
 pub const DEFAULT_TITLE: &str = "Nueva conversacion";
 
-const DIALOG_TITLE: &str = " Nueva conversacion ";
+const DIALOG_TITLE: &str = "Nueva conversacion";
 const DIALOG_WIDTH: u16 = 64;
 /// Fits the bordered panel: the model list always takes `MODEL_WINDOW` rows.
 const DIALOG_HEIGHT: u16 = 19;
@@ -64,6 +65,17 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::Pi => "pi",
             AgentKind::Opencode => "opencode",
+        }
+    }
+
+    /// Icon shown next to the agent name.
+    pub fn icon(self) -> Icon {
+        match self {
+            AgentKind::Strata => Icon::Strata,
+            AgentKind::ClaudeCode => Icon::ClaudeCode,
+            AgentKind::Codex => Icon::Codex,
+            AgentKind::Pi => Icon::Pi,
+            AgentKind::Opencode => Icon::Opencode,
         }
     }
 
@@ -377,14 +389,23 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &NewConversationDialog) {
     for agent in AgentKind::ALL {
         if agent == dialog.agent {
             lines.push(Line::styled(
-                format!("{SELECTED_BAR} {}", agent.label()),
+                format!(
+                    "{} {} {}",
+                    theme::selected_bar(),
+                    icons::g(agent.icon()),
+                    agent.label()
+                ),
                 theme::selected_row_style(),
             ));
         } else {
-            lines.push(Line::styled(
-                format!("  {}", agent.label()),
-                Style::new().fg(theme::TEXT),
-            ));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!("{} ", icons::g(agent.icon())),
+                    Style::new().fg(theme::TEXT_SECONDARY),
+                ),
+                Span::styled(agent.label(), Style::new().fg(theme::TEXT)),
+            ]));
         }
     }
     lines.push(Line::default());
@@ -417,7 +438,10 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &NewConversationDialog) {
     ]));
 
     frame.render_widget(
-        Paragraph::new(lines).block(theme::panel_block(DIALOG_TITLE, true)),
+        Paragraph::new(lines).block(theme::panel_block(
+            theme::panel_title(Icon::Dragon, DIALOG_TITLE, None, true),
+            true,
+        )),
         popup,
     );
 }
@@ -797,5 +821,15 @@ mod tests {
 
         let tiny = popup_area(Rect::new(0, 0, 20, 5));
         assert_eq!((tiny.width, tiny.height), (20, 5));
+    }
+
+    #[test]
+    fn modal_shows_title_icon_and_agent_icons() {
+        let text = buffer_text(&render_buffer(&NewConversationDialog::new()));
+        assert!(text.contains("♨ Nueva conversacion"));
+        for kind in AgentKind::ALL {
+            let expected = format!("{} {}", kind.icon().unicode(), kind.label());
+            assert!(text.contains(&expected), "missing {expected}");
+        }
     }
 }

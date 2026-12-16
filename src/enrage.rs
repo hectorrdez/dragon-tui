@@ -16,6 +16,7 @@ use ratatui::widgets::Paragraph;
 use crate::agent::event::AgentEvent;
 use crate::harness::watcher::HarnessEvent;
 use crate::harness::{self, HarnessState};
+use crate::icons::{self, Icon};
 use crate::panels::roles::{self, RolePanel};
 use crate::pipeline::{self, PipelineView};
 use crate::roles::Role;
@@ -231,13 +232,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState) {
 
     let title = Line::from(vec![
         Span::styled(
+            format!(" {} ", icons::g(Icon::Enrage)),
+            Style::new().fg(theme::ACCENT),
+        ),
+        Span::styled(
             MODE_NAME,
             Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            "  pipeline y paneles por rol",
-            Style::new().fg(theme::TEXT_SECONDARY),
-        ),
+        Span::styled("  pipeline y paneles por rol", theme::dim()),
     ]);
     frame.render_widget(Paragraph::new(title), header);
 

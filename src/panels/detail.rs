@@ -10,14 +10,15 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::agent::event::AgentEvent;
 use crate::app::PAGE_LINES;
+use crate::icons::{self, Icon};
 use crate::panels::agents::AgentInfo;
 use crate::theme::{self, Status};
 use crate::ui::wrapped_rows;
 
-pub const TITLE_HEADER: &str = " Agente ";
-pub const TITLE_REASONING: &str = " Razonamiento ";
-pub const TITLE_TOOLS: &str = " Herramientas ";
-pub const TITLE_SUBAGENTS: &str = " Subagentes ";
+pub const TITLE_HEADER: &str = "Agente";
+pub const TITLE_REASONING: &str = "Razonamiento";
+pub const TITLE_TOOLS: &str = "Herramientas";
+pub const TITLE_SUBAGENTS: &str = "Subagentes";
 
 /// Marker of a collapsed tool call.
 pub const COLLAPSED: &str = "▸";
@@ -306,7 +307,10 @@ pub fn render(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
 }
 
 fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
-    let block = theme::panel_block(TITLE_HEADER, false);
+    let block = theme::panel_block(
+        theme::panel_title(icons::agent_icon(&detail.model), TITLE_HEADER, None, false),
+        false,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let lines = vec![
@@ -334,7 +338,10 @@ fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
 }
 
 fn render_reasoning(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
-    let block = theme::panel_block(TITLE_REASONING, false);
+    let block = theme::panel_block(
+        theme::panel_title(Icon::Chat, TITLE_REASONING, None, false),
+        false,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -366,7 +373,10 @@ fn render_reasoning(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
 }
 
 fn render_tools(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
-    let block = theme::panel_block(TITLE_TOOLS, true);
+    let block = theme::panel_block(
+        theme::panel_title(Icon::ToolCall, TITLE_TOOLS, Some(detail.tools.len()), true),
+        true,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -390,13 +400,17 @@ fn render_tools(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
         }
         let (bar, name_style) = if selected {
             (
-                Span::styled(theme::SELECTED_BAR, theme::selected_bar_style()),
+                Span::styled(theme::selected_bar(), theme::selected_bar_style()),
                 Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
             )
         } else {
             (Span::raw(" "), Style::new().fg(theme::TEXT))
         };
-        let marker = if tool.expanded { EXPANDED } else { COLLAPSED };
+        let marker = if tool.expanded {
+            icons::g(Icon::Expanded)
+        } else {
+            icons::g(Icon::Collapsed)
+        };
         let (state, state_color) = match &tool.result {
             None => ("pendiente", theme::TEXT_SECONDARY),
             Some(result) if result.is_error => ("error", theme::STATUS_ERROR),
@@ -405,6 +419,10 @@ fn render_tools(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
         lines.push(Line::from(vec![
             bar,
             Span::raw(format!(" {marker} ")),
+            Span::styled(
+                format!("{} ", icons::g(icons::tool_icon(&tool.name))),
+                Style::new().fg(theme::TEXT_SECONDARY),
+            ),
             Span::styled(tool.name.clone(), name_style),
             Span::styled(format!("  {state}"), Style::new().fg(state_color)),
         ]));
@@ -463,7 +481,15 @@ fn render_tools(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
 }
 
 fn render_subagents(frame: &mut Frame, area: Rect, rows: &[(String, usize)], detail: &AgentDetail) {
-    let block = theme::panel_block(TITLE_SUBAGENTS, false);
+    let block = theme::panel_block(
+        theme::panel_title(
+            Icon::Agents,
+            TITLE_SUBAGENTS,
+            Some(detail.subagents.len()),
+            false,
+        ),
+        false,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 

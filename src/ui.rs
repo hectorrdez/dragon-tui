@@ -1,26 +1,31 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::{App, Focus, Role};
 use crate::enrage::{self, MODE_NAME};
+use crate::icons::{self, Icon};
 use crate::interact;
 use crate::panels::{agents, detail};
 use crate::settings;
 use crate::theme;
 
-const TITLE_CONVERSATIONS: &str = " Conversaciones ";
-const TITLE_CHAT: &str = " Chat ";
+const TITLE_CONVERSATIONS: &str = "Conversaciones";
+const TITLE_CHAT: &str = "Chat";
 
-/// Key hints shown on the bottom bar.
-const KEY_HINTS: &str = " Tab foco   Enter enviar   q salir";
+/// Key hints shown on the bottom bar (groups split by 3 spaces, key first).
+const KEY_HINTS: &str = "Tab foco   Enter enviar   Ctrl+N nueva   F2 ajustes   q salir";
 /// Key hints shown while the agent detail view is open.
-const DETAIL_KEY_HINTS: &str = " Esc volver  Enter expandir";
+const DETAIL_KEY_HINTS: &str = "Esc volver   Enter expandir";
 
 /// The input box grows with its content up to this many text lines.
 const INPUT_MAX_LINES: usize = 5;
+
+/// Shown in the chat panel while there are no conversations.
+pub const WELCOME_HINT: &str = "Pulsa Ctrl+N para crear una nueva conversación";
+const EMPTY_CONVERSATIONS: &str = "Sin conversaciones";
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -61,12 +66,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
             KEY_HINTS.to_string()
         }
     };
-    // A notice (e.g. "no harness en este directorio") is shown ahead of the hints until the next key.
-    let status_text = match &app.notice {
-        Some(notice) => format!("{notice}  |  {hints}"),
-        None => hints,
-    };
-    render_status_bar(frame, status_bar, &status_text);
+    render_status_bar(
+        frame,
+        status_bar,
+        app.notice.as_deref(),
+        &hints,
+        app.agents.agents.len(),
+    );
 
     if let Some(dialog) = &app.dialog {
         crate::dialog::render(frame, area, dialog);
@@ -91,38 +97,137 @@ pub fn layout(screen: Rect) -> ([Rect; 3], Rect) {
     (columns, status_bar)
 }
 
-fn render_status_bar(frame: &mut Frame, area: Rect, hints: &str) {
-    frame.render_widget(Paragraph::new(hints).style(theme::status_bar_style()), area);
+/// Key-hint chips on the left (a notice, if any, comes first), app info on the right.
+fn render_status_bar(
+    frame: &mut Frame,
+    area: Rect,
+    notice: Option<&str>,
+    hints: &str,
+    agent_count: usize,
+) {
+    frame.render_widget(Block::new().style(theme::status_bar_style()), area);
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if let Some(notice) = notice {
+        spans.push(Span::styled(
+            format!(" {} {notice} ", icons::g(Icon::Idle)),
+            Style::new()
+                .fg(theme::STATUS_IDLE)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled("|", Style::new().fg(theme::BORDER_UNFOCUSED)));
+    }
+    spans.extend(theme::hint_chips(hints));
+    let left = Line::from(spans);
+
+    let right = Line::styled(
+        format!(
+            "{} dragon-tui v{} {} {agent_count} agentes ",
+            icons::g(Icon::Dragon),
+            env!("CARGO_PKG_VERSION"),
+            icons::g(Icon::Dot),
+        ),
+        theme::dim(),
+    );
+    let right_width = right.width() as u16;
+    let [_, right_area] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(right_width.min(area.width)),
+    ])
+    .areas(area);
+    frame.render_widget(Paragraph::new(left.clone()), area);
+    if left.width() as u16 + right_width <= area.width {
+        frame.render_widget(Paragraph::new(right), right_area);
+    }
+}
+
+/// True while the chat panel shows the first-run welcome card: no conversations,
+/// nothing typed or shown, and no modal covering the main area.
+pub fn show_welcome(app: &App) -> bool {
+    app.conversations.is_empty()
+        && app.active.is_none()
+        && app.messages.is_empty()
+        && app.dialog.is_none()
 }
 
 fn render_conversations(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
-    let lines: Vec<Line> = app
-        .conversations
-        .iter()
-        .enumerate()
-        .map(|(index, meta)| {
-            let active = app.active.as_deref() == Some(meta.id.as_str());
-            let marker = if active {
-                "* "
-            } else if focused && index == app.conv_selected {
-                "> "
-            } else {
-                "  "
-            };
-            Line::styled(
-                format!("{marker}{}", meta.title),
-                Style::new().fg(theme::TEXT),
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, meta) in app.conversations.iter().enumerate() {
+        let active = app.active.as_deref() == Some(meta.id.as_str());
+        let selected = focused && index == app.conv_selected;
+        let (bar, title_style, row_style) = if selected {
+            (
+                Span::styled(theme::selected_bar(), theme::selected_bar_style()),
+                theme::selected_row_style(),
+                Style::new().bg(theme::SURFACE_HIGH),
             )
-        })
-        .collect();
+        } else if active {
+            (
+                Span::raw(" "),
+                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+                Style::new(),
+            )
+        } else {
+            (Span::raw(" "), Style::new().fg(theme::TEXT), Style::new())
+        };
+        let mut head = vec![
+            bar,
+            Span::styled(
+                format!("{} ", icons::g(icons::agent_icon(&meta.agent))),
+                Style::new().fg(theme::ACCENT),
+            ),
+            Span::styled(meta.title.clone(), title_style),
+        ];
+        if active {
+            head.push(Span::styled(
+                format!(" {}", icons::g(Icon::Running)),
+                Style::new().fg(theme::STATUS_RUNNING),
+            ));
+        }
+        lines.push(Line::from(head).style(row_style));
+        let subtitle = if meta.model.is_empty() {
+            meta.agent.clone()
+        } else {
+            format!("{} {} {}", meta.agent, icons::g(Icon::Dot), meta.model)
+        };
+        lines.push(
+            Line::from(Span::styled(format!("   {subtitle}"), theme::dim())).style(row_style),
+        );
+    }
+    if lines.is_empty() {
+        lines.push(Line::styled(EMPTY_CONVERSATIONS, theme::dim()));
+    }
+    let title = theme::panel_title_fit(
+        Icon::Conversations,
+        &[TITLE_CONVERSATIONS],
+        Some(app.conversations.len()),
+        focused,
+        area.width,
+    );
     frame.render_widget(
-        Paragraph::new(lines).block(theme::panel_block(TITLE_CONVERSATIONS, focused)),
+        Paragraph::new(lines).block(theme::panel_block(title, focused)),
         area,
     );
 }
 
+fn chat_title(app: &App, focused: bool) -> Line<'static> {
+    let active = app
+        .active
+        .as_deref()
+        .and_then(|id| app.conversations.iter().find(|c| c.id == id));
+    match active {
+        Some(meta) => theme::panel_title(
+            icons::agent_icon(&meta.agent),
+            &format!("{} - {}", meta.title, meta.agent),
+            None,
+            focused,
+        ),
+        None => theme::panel_title(Icon::Chat, TITLE_CHAT, None, focused),
+    }
+}
+
 fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
-    let block = theme::panel_block(TITLE_CHAT, focused);
+    let block = theme::panel_block(chat_title(app, focused), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -132,15 +237,81 @@ fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     let [messages_area, input_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(input_lines + 2)]).areas(inner);
 
-    render_messages(frame, messages_area, app);
+    if show_welcome(app) {
+        render_welcome(frame, messages_area, app);
+    } else {
+        render_messages(frame, messages_area, app);
+    }
     render_input(frame, input_area, app, focused, input_rows);
 }
 
-/// Label and color that distinguish who wrote a message.
-fn role_style(role: Role) -> (&'static str, Color) {
+/// Centered first-run card: dragon title, the Ctrl+N call to action and key hints.
+fn render_welcome(frame: &mut Frame, area: Rect, app: &App) {
+    let key = |k: &str| {
+        Span::styled(
+            format!("{k:<7}"),
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+        )
+    };
+    let hint = |k: &str, label: &str| {
+        Line::from(vec![
+            Span::raw("            "),
+            key(k),
+            Span::styled(label.to_string(), theme::dim()),
+        ])
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("{} ", icons::g(Icon::Dragon)),
+                Style::new().fg(theme::ACCENT_SECONDARY),
+            ),
+            Span::styled(
+                "DRAGON TUI",
+                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+            ),
+        ])
+        .alignment(Alignment::Center),
+        Line::styled("orquestador de agentes de IA", theme::dim()).alignment(Alignment::Center),
+        Line::default(),
+        Line::from(vec![
+            Span::styled(
+                format!("{} ", icons::g(Icon::Prompt)),
+                Style::new().fg(theme::ACCENT),
+            ),
+            Span::styled(
+                WELCOME_HINT,
+                Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+            ),
+        ])
+        .alignment(Alignment::Center),
+        Line::default(),
+        hint("F2", "ajustes"),
+        hint("Tab", "cambiar foco"),
+    ];
+    if app.enrage.is_some() {
+        lines.push(hint("E", &format!("modo {MODE_NAME}")));
+    }
+    lines.push(hint("q", "salir"));
+
+    let card_height = (lines.len() as u16).min(area.height);
+    let card = Rect::new(
+        area.x,
+        area.y + (area.height - card_height) / 2,
+        area.width,
+        card_height,
+    );
+    frame.render_widget(Paragraph::new(lines), card);
+}
+
+/// Label, icon and color that distinguish who wrote a message.
+fn role_style(role: Role, agent: &str) -> (String, Color) {
     match role {
-        Role::User => ("tu> ", theme::ACCENT),
-        Role::Agent => ("agente> ", theme::STATUS_RUNNING),
+        Role::User => (format!("{} usuario", icons::g(Icon::Prompt)), theme::ACCENT),
+        Role::Agent => (
+            format!("{} {agent}", icons::g(icons::agent_icon(agent))),
+            theme::STATUS_RUNNING,
+        ),
     }
 }
 
@@ -148,25 +319,29 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
     let width = area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     let mut rows = 0usize;
+    let agent = app
+        .active
+        .as_deref()
+        .and_then(|id| app.conversations.iter().find(|c| c.id == id))
+        .map_or("agente", |meta| meta.agent.as_str());
 
     for (index, message) in app.messages.iter().enumerate() {
         if index > 0 {
             lines.push(Line::default());
             rows += 1;
         }
-        let (label, color) = role_style(message.role);
-        let indent = " ".repeat(label.chars().count());
-        for (segment_index, segment) in message.text.split('\n').enumerate() {
-            let lead: String = if segment_index == 0 {
-                label.to_string()
-            } else {
-                indent.clone()
-            };
-            rows += wrapped_rows(&format!("{lead}{segment}"), width);
-            lines.push(Line::from(vec![
-                Span::styled(lead, Style::new().fg(color)),
-                Span::styled(segment, Style::new().fg(theme::TEXT)),
-            ]));
+        let (label, color) = role_style(message.role, agent);
+        lines.push(Line::from(vec![
+            Span::styled(theme::selected_bar(), Style::new().fg(color)),
+            Span::styled(
+                format!(" {label}"),
+                Style::new().fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        rows += 1;
+        for segment in message.text.split('\n') {
+            rows += wrapped_rows(segment, width);
+            lines.push(Line::styled(segment, Style::new().fg(theme::TEXT)));
         }
     }
 
@@ -187,14 +362,27 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool, rows: usize) {
     let block = Block::bordered()
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} ", icons::g(Icon::Prompt)),
+                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("Mensaje ", theme::dim()),
+        ]))
         .border_style(Style::new().fg(theme::border_color(focused)))
         .style(Style::new().bg(theme::PANEL_BG).fg(theme::TEXT));
 
-    let lines: Vec<Line> = app
-        .input
-        .split('\n')
-        .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
-        .collect();
+    let lines: Vec<Line> = if app.input.is_empty() {
+        vec![Line::styled(
+            "Escribe una instrucción para el agente...",
+            theme::dim(),
+        )]
+    } else {
+        app.input
+            .split('\n')
+            .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
+            .collect()
+    };
 
     // When the text is taller than the box, keep the last rows (where typing happens) visible.
     let visible = area.height.saturating_sub(2) as usize;
@@ -258,7 +446,11 @@ mod tests {
     const LONG_TEXT: &str = "alfa bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango";
 
     fn render(app: &App) -> Buffer {
-        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        render_wide(app, WIDTH)
+    }
+
+    fn render_wide(app: &App, width: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
         terminal.draw(|frame| draw(frame, app)).unwrap();
         terminal.backend().buffer().clone()
     }
@@ -441,5 +633,151 @@ mod tests {
         press(&mut app, KeyCode::PageDown);
         let back = buffer_text(&render(&app));
         assert!(back.contains("msg 29"));
+    }
+
+    fn conv(id: &str, title: &str, agent: &str) -> crate::session::store::SessionMeta {
+        crate::session::store::SessionMeta {
+            id: id.into(),
+            title: title.into(),
+            agent: agent.into(),
+            model: "haiku".into(),
+            cwd: ".".into(),
+            created_at: 0,
+        }
+    }
+
+    fn app_with_conversations() -> App {
+        let mut app = App::new();
+        app.conversations = vec![
+            conv("1", "Principal", "claude-code"),
+            conv("2", "Pruebas", "codex"),
+        ];
+        app
+    }
+
+    #[test]
+    fn welcome_shows_ctrl_n_hint_when_no_conversations() {
+        let text = buffer_text(&render(&App::new()));
+        assert!(text.contains(WELCOME_HINT), "welcome card missing");
+        assert!(text.contains("F2"));
+        assert!(text.contains("cambiar foco"));
+        assert!(text.contains(EMPTY_CONVERSATIONS));
+        assert!(show_welcome(&App::new()));
+    }
+
+    #[test]
+    fn welcome_offers_enrage_only_with_harness() {
+        let fx = crate::enrage::test_support::FakeHarness::new(
+            "ui-welcome",
+            crate::enrage::test_support::HISTORY,
+        );
+        let plain = buffer_text(&render(&App::new()));
+        assert!(!plain.contains("modo Enrage"));
+        let mut app = App::new();
+        app.enrage = crate::enrage::EnrageState::load(fx.path());
+        assert!(buffer_text(&render(&app)).contains("modo Enrage"));
+    }
+
+    #[test]
+    fn welcome_hidden_with_conversations_or_active_chat() {
+        let app = app_with_conversations();
+        assert!(!show_welcome(&app));
+        let text = buffer_text(&render(&app));
+        assert!(!text.contains(WELCOME_HINT));
+        assert!(!text.contains(EMPTY_CONVERSATIONS));
+
+        let mut active = App::new();
+        active.active = Some("x".into());
+        assert!(!show_welcome(&active));
+        assert!(!show_welcome(&App::seeded()), "seeded chat has messages");
+    }
+
+    #[test]
+    fn welcome_hidden_while_dialog_or_settings_or_enrage_open() {
+        let mut app = App::new();
+        app.dialog = Some(crate::dialog::NewConversationDialog::new());
+        assert!(!show_welcome(&app));
+        assert!(!buffer_text(&render(&app)).contains(WELCOME_HINT));
+
+        let mut app = App::new();
+        app.settings = Some(crate::settings::SettingsScreen::open());
+        assert!(!buffer_text(&render(&app)).contains(WELCOME_HINT));
+
+        let fx = crate::enrage::test_support::FakeHarness::new(
+            "ui-welcome-enrage",
+            crate::enrage::test_support::HISTORY,
+        );
+        let mut app = App::new();
+        app.enrage = crate::enrage::EnrageState::load(fx.path());
+        app.enrage_active = true;
+        assert!(!buffer_text(&render(&app)).contains(WELCOME_HINT));
+    }
+
+    #[test]
+    fn panel_titles_show_icons_and_counts() {
+        let text = buffer_text(&render_wide(&app_with_conversations(), 160));
+        assert!(text.contains("⌂ Conversaciones (2)"), "titles missing");
+        assert!(text.contains("⚑ Agentes corriendo (0)"));
+        let seeded = buffer_text(&render_wide(&App::seeded(), 160));
+        assert!(seeded.contains("Agentes corriendo (3)"));
+        // Narrow terminals shorten the title instead of cutting it.
+        let narrow = buffer_text(&render(&App::seeded()));
+        assert!(narrow.contains("⚑ Agentes corriendo "));
+        assert!(!narrow.contains("(3)"));
+    }
+
+    #[test]
+    fn conversation_rows_show_agent_icon_and_dim_subtitle() {
+        let mut app = app_with_conversations();
+        app.active = Some("1".into());
+        app.focus = Focus::Conversations;
+        let buffer = render(&app);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("✦ Principal"), "claude icon + title");
+        assert!(text.contains("⌬ Pruebas"), "codex icon + title");
+        assert!(text.contains("claude-code"));
+        assert!(text.contains("codex"));
+        // Selected row (index 0, focused) carries the accent bar in column 2.
+        assert_eq!(buffer[(2, 1)].symbol(), theme::SELECTED_BAR);
+        // Subtitle is dim.
+        assert_eq!(buffer[(5, 2)].fg, theme::TEXT_SECONDARY);
+    }
+
+    #[test]
+    fn status_bar_shows_key_chips_and_app_info() {
+        let buffer = render(&App::new());
+        let last_row: String = (0..WIDTH)
+            .map(|x| buffer[(x, HEIGHT - 1)].symbol())
+            .collect();
+        assert!(last_row.contains("Ctrl+N nueva"), "row was {last_row:?}");
+        assert!(last_row.contains("F2 ajustes"), "row was {last_row:?}");
+        assert!(last_row.contains("dragon-tui v"), "row was {last_row:?}");
+        // The key itself is accent colored.
+        let x = last_row.find("Ctrl+N").unwrap() as u16;
+        assert_eq!(buffer[(x, HEIGHT - 1)].fg, theme::ACCENT);
+    }
+
+    #[test]
+    fn messages_have_distinct_role_headers() {
+        let text = buffer_text(&render(&App::seeded()));
+        assert!(text.contains("› usuario"));
+        assert!(text.contains("agente"));
+    }
+
+    #[test]
+    fn ascii_mode_renders_no_icon_glyphs() {
+        let mut app = App::seeded();
+        app.conversations = vec![conv("1", "Principal", "claude-code")];
+        app.focus = Focus::Conversations;
+        let text = crate::icons::with_ascii(true, || buffer_text(&render(&app)));
+        for icon in Icon::ALL {
+            let glyph = icon.unicode();
+            assert!(!text.contains(glyph), "{icon:?} leaked in ASCII mode");
+        }
+        assert!(text.contains("* RUNNING"));
+        let welcome = crate::icons::with_ascii(true, || buffer_text(&render(&App::new())));
+        for icon in Icon::ALL {
+            assert!(!welcome.contains(icon.unicode()), "{icon:?} leaked");
+        }
     }
 }

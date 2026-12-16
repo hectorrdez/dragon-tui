@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::agent::event::AgentEvent;
+use crate::icons::{self, Icon};
 use crate::theme::{self, Status};
 
 pub const TITLE: &str = " Agentes ";
@@ -135,42 +136,64 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
     let mut lines: Vec<Line> = Vec::new();
     for (index, agent) in panel.agents.iter().enumerate() {
         let selected = index == panel.selected;
-        let (bar, name_style) = if selected {
+        let (bar, name_style, row_style) = if selected {
             (
-                Span::styled(theme::SELECTED_BAR, theme::selected_bar_style()),
+                Span::styled(theme::selected_bar(), theme::selected_bar_style()),
                 theme::selected_row_style(),
+                Style::new().bg(theme::SURFACE_HIGH),
             )
         } else {
-            (Span::raw(" "), Style::new().fg(theme::TEXT))
+            (Span::raw(" "), Style::new().fg(theme::TEXT), Style::new())
         };
-        lines.push(Line::from(vec![
-            bar,
-            Span::styled(agent.name.as_str(), name_style.add_modifier(Modifier::BOLD)),
-            Span::raw(" "),
-            theme::status_badge(agent.status),
-        ]));
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(agent.model.as_str(), Style::new().fg(theme::TEXT_SECONDARY)),
-        ]));
-        lines.push(Line::styled(
-            format!(" in {} out {}", agent.input_tokens, agent.output_tokens),
-            Style::new().fg(theme::TEXT),
-        ));
-        lines.push(Line::styled(
-            format!(" ${:.4}", agent.cost_usd),
-            Style::new().fg(theme::TEXT),
-        ));
+        let kind = icons::agent_icon(&agent.model);
+        lines.push(
+            Line::from(vec![
+                bar,
+                Span::styled(
+                    format!("{} ", icons::g(kind)),
+                    Style::new().fg(theme::ACCENT),
+                ),
+                Span::styled(agent.name.as_str(), name_style.add_modifier(Modifier::BOLD)),
+            ])
+            .style(row_style),
+        );
+        lines.push(
+            Line::from(vec![
+                Span::raw(" "),
+                theme::status_badge(agent.status),
+                Span::styled(format!(" {} ", icons::g(Icon::Dot)), theme::dim()),
+                Span::styled(agent.model.as_str(), theme::dim()),
+            ])
+            .style(row_style),
+        );
+        lines.push(
+            Line::from(Span::styled(
+                format!(" in {} out {}", agent.input_tokens, agent.output_tokens),
+                theme::dim(),
+            ))
+            .style(row_style),
+        );
+        lines.push(
+            Line::from(Span::styled(
+                format!(" ${:.4}", agent.cost_usd),
+                theme::dim(),
+            ))
+            .style(row_style),
+        );
         lines.push(Line::default());
     }
     if panel.agents.is_empty() {
-        lines.push(Line::styled(
-            " sin agentes",
-            Style::new().fg(theme::TEXT_SECONDARY),
-        ));
+        lines.push(Line::styled("Sin agentes corriendo", theme::dim()));
     }
+    let title = theme::panel_title_fit(
+        Icon::Agents,
+        &["Agentes corriendo", "Agentes"],
+        Some(panel.agents.len()),
+        focused,
+        area.width,
+    );
     frame.render_widget(
-        Paragraph::new(lines).block(theme::panel_block(TITLE, focused)),
+        Paragraph::new(lines).block(theme::panel_block(title, focused)),
         area,
     );
 }
@@ -320,7 +343,32 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         // Row 6 is the second agent's first line (border row 0, agent 0 at 1..=5).
-        assert_eq!(buffer[(1, 6)].symbol(), theme::SELECTED_BAR);
-        assert_eq!(buffer[(1, 1)].symbol(), " ");
+        assert_eq!(buffer[(2, 6)].symbol(), theme::SELECTED_BAR);
+        assert_eq!(buffer[(2, 1)].symbol(), " ");
+    }
+
+    #[test]
+    fn render_shows_icon_title_count_and_selected_background() {
+        let panel = AgentsPanel::seeded();
+        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), &panel, true))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("⚑ Agentes corriendo (3)"));
+        assert!(text.contains("● RUNNING"));
+        assert!(text.contains("◐ IDLE"));
+        assert!(text.contains("✖ ERROR"));
+        assert!(text.contains("✦ claude-1"), "agent icon from the model");
+        // Selected row (first) has the raised background; the second does not.
+        assert_eq!(buffer[(10, 1)].bg, theme::SURFACE_HIGH);
+        assert_ne!(buffer[(10, 6)].bg, theme::SURFACE_HIGH);
+    }
+
+    #[test]
+    fn empty_panel_shows_dim_message() {
+        let text = render_text(&AgentsPanel::default(), false);
+        assert!(text.contains("Sin agentes corriendo"));
     }
 }

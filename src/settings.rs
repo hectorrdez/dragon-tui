@@ -19,11 +19,12 @@ use tokio::time::timeout;
 
 use crate::agent::strata::DEFAULT_BASE_URL;
 use crate::agent::which::resolve_exe;
-use crate::theme::{self, SELECTED_BAR};
+use crate::icons::{self, Icon};
+use crate::theme;
 
 pub const KEY_HINTS: &str = " Up/Down elegir   Esc volver   q salir";
-const TITLE: &str = " Ajustes - Adaptadores ";
-const DETAIL_TITLE: &str = " Detalle ";
+const TITLE: &str = "Ajustes - Adaptadores";
+const DETAIL_TITLE: &str = "Detalle";
 
 /// Display order. Index 0 is Strata (HTTP); the rest are CLIs, see `CLI_BINARIES`.
 pub const ADAPTER_NAMES: [&str; 5] = ["Strata", "Claude Code", "Codex", "Pi", "Opencode"];
@@ -218,8 +219,18 @@ fn badge_of(status: Option<&AdapterStatus>) -> (&'static str, Color) {
     }
 }
 
+/// Icon of a row's badge.
+fn badge_icon(status: Option<&AdapterStatus>) -> Icon {
+    match status.map(|s| &s.state) {
+        None | Some(AdapterState::Missing) => Icon::Idle,
+        Some(AdapterState::Connected) => Icon::Ok,
+        Some(AdapterState::Error(_)) => Icon::Error,
+    }
+}
+
 pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
-    let block = theme::panel_block(TITLE, true);
+    let title = theme::panel_title(Icon::Settings, TITLE, Some(ADAPTER_NAMES.len()), true);
+    let block = theme::panel_block(title, true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -235,23 +246,28 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
         .enumerate()
         .map(|(index, name)| {
             let selected = index == screen.selected;
-            let bar = if selected {
-                Span::styled(SELECTED_BAR, theme::selected_bar_style())
+            let (bar, name_style, row_style) = if selected {
+                (
+                    Span::styled(theme::selected_bar(), theme::selected_bar_style()),
+                    theme::selected_row_style(),
+                    Style::new().bg(theme::SURFACE_HIGH),
+                )
             } else {
-                Span::raw(" ")
+                (Span::raw(" "), Style::new().fg(theme::TEXT), Style::new())
             };
-            let name_style = if selected {
-                theme::selected_row_style()
-            } else {
-                Style::new().fg(theme::TEXT)
-            };
-            let (label, color) = badge_of(statuses.as_ref().and_then(|list| list.get(index)));
+            let status = statuses.as_ref().and_then(|list| list.get(index));
+            let (label, color) = badge_of(status);
             Line::from(vec![
                 bar,
-                Span::styled(format!(" {name:<12}"), name_style),
+                Span::styled(
+                    format!(" {} ", icons::g(icons::agent_icon(name))),
+                    Style::new().fg(theme::ACCENT),
+                ),
+                Span::styled(format!("{name:<12}"), name_style),
                 Span::raw(" "),
-                theme::labeled_badge(label, color),
+                theme::labeled_badge(badge_icon(status), label, color),
             ])
+            .style(row_style)
         })
         .collect();
     frame.render_widget(Paragraph::new(rows), table);
@@ -271,7 +287,7 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
                             Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
                         ),
                         Span::raw(" "),
-                        theme::labeled_badge(label, color),
+                        theme::labeled_badge(badge_icon(Some(status)), label, color),
                     ]),
                     Line::styled(status.detail.clone(), Style::new().fg(theme::TEXT)),
                 ]
@@ -282,7 +298,10 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
     frame.render_widget(
         Paragraph::new(detail_lines)
             .wrap(Wrap { trim: true })
-            .block(theme::panel_block(DETAIL_TITLE, false)),
+            .block(theme::panel_block(
+                theme::panel_title(Icon::Folder, DETAIL_TITLE, None, false),
+                false,
+            )),
         detail,
     );
 }
@@ -510,5 +529,19 @@ mod tests {
             ["Strata", "Claude Code", "Codex", "Pi", "Opencode"]
         );
         assert_eq!(CLI_BINARIES.len(), ADAPTER_NAMES.len() - 1);
+    }
+
+    #[test]
+    fn badges_and_title_carry_icons() {
+        let screen = seeded(0, sample_statuses());
+        let text = buffer_text(&render_screen(&screen));
+        assert!(text.contains("⚙ Ajustes - Adaptadores (5)"));
+        assert!(text.contains("✔ CONECTADO"));
+        assert!(text.contains("✖ ERROR"));
+        assert!(text.contains("◐ AUSENTE"));
+        assert!(text.contains("✦ Claude Code"), "agent icon per row");
+        let ascii = crate::icons::with_ascii(true, || buffer_text(&render_screen(&screen)));
+        assert!(ascii.contains("v CONECTADO"));
+        assert!(!ascii.contains("✔"));
     }
 }
