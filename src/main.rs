@@ -9,6 +9,8 @@ mod panels;
 #[allow(dead_code)]
 mod pipeline;
 #[allow(dead_code)]
+mod roles;
+#[allow(dead_code)]
 mod session;
 #[allow(dead_code)]
 mod theme;
