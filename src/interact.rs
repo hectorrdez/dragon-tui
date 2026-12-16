@@ -1,0 +1,927 @@
+//! Interaction with harness agent instances (feature 023): select any
+//! instance of the role pool, watch its live session and talk to it.
+//!
+//! `Interact` owns the shared `RolePool`, the adapters' event channel keyed
+//! by instance id and the per-instance session views. Selection itself lives
+//! in the Enrage role panels (`EnrageState::selected_instance_id`).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use async_trait::async_trait;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use futures::StreamExt;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Clear, Paragraph, Wrap};
+use tokio::runtime::{Handle, Runtime};
+use tokio::task::JoinHandle;
+
+use crate::agent::adapter::{AgentAdapter, EventStream};
+use crate::agent::event::AgentEvent;
+use crate::dialog::AgentKind;
+use crate::enrage::EnrageState;
+use crate::live::{self, RealFactory};
+use crate::panels::agents::AgentInfo;
+use crate::panels::detail::{self, AgentDetail};
+use crate::panels::roles::label;
+use crate::roles::Role;
+use crate::roles::pool::{AdapterFactory, RolePool};
+use crate::session::store::SessionMeta;
+use crate::theme::{self, Status};
+
+const ROLES: [Role; 5] = [
+    Role::Orquestador,
+    Role::Refinador,
+    Role::Programador,
+    Role::Tester,
+    Role::Desplegador,
+];
+
+/// Adapter whose `start` always fails; stands in when the real one cannot be built.
+struct FailedAdapter(String);
+
+#[async_trait]
+impl AgentAdapter for FailedAdapter {
+    async fn start(&mut self) -> Result<EventStream, String> {
+        Err(self.0.clone())
+    }
+    async fn send(&mut self, _message: String) -> Result<(), String> {
+        Err(self.0.clone())
+    }
+    async fn stop(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Pool factory on top of the live factory (real adapters by agent id).
+struct LiveBridge(Arc<dyn live::AdapterFactory>);
+
+impl AdapterFactory for LiveBridge {
+    fn make(&self, agent_kind: &str, model: &str) -> Box<dyn AgentAdapter> {
+        let meta = SessionMeta {
+            id: String::new(),
+            title: String::new(),
+            agent: agent_kind.to_string(),
+            model: model.to_string(),
+            cwd: String::new(),
+            created_at: 0,
+        };
+        match self.0.build(&meta) {
+            Ok(adapter) => adapter,
+            Err(err) => Box::new(FailedAdapter(err)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptField {
+    Role,
+    Kind,
+    Model,
+}
+
+/// Tiny prompt of `n`: role, agent kind and model of the new instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnPrompt {
+    role: usize,
+    kind: usize,
+    model: String,
+    field: PromptField,
+}
+
+impl SpawnPrompt {
+    fn new() -> Self {
+        Self {
+            role: 2,
+            kind: 0,
+            model: String::new(),
+            field: PromptField::Role,
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        ROLES[self.role]
+    }
+
+    fn step(&mut self, forward: bool) {
+        let len = match self.field {
+            PromptField::Role => ROLES.len(),
+            PromptField::Kind => AgentKind::ALL.len(),
+            PromptField::Model => return,
+        };
+        let slot = match self.field {
+            PromptField::Role => &mut self.role,
+            _ => &mut self.kind,
+        };
+        *slot = if forward {
+            (*slot + 1) % len
+        } else {
+            (*slot + len - 1) % len
+        };
+    }
+
+    fn move_field(&mut self, forward: bool) {
+        use PromptField::{Kind, Model, Role};
+        self.field = match (self.field, forward) {
+            (Role, true) | (Model, false) => Kind,
+            (Kind, true) | (Role, false) => Model,
+            (Model, true) | (Kind, false) => Role,
+        };
+    }
+}
+
+/// One line of an instance's chat transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLine {
+    pub user: bool,
+    pub text: String,
+}
+
+/// What `Interact::handle_key` did with a key.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct KeyOutcome {
+    pub consumed: bool,
+    pub notice: Option<String>,
+}
+
+impl KeyOutcome {
+    fn done() -> Self {
+        Self {
+            consumed: true,
+            notice: None,
+        }
+    }
+
+    fn notice(msg: impl Into<String>) -> Self {
+        Self {
+            consumed: true,
+            notice: Some(msg.into()),
+        }
+    }
+
+    fn from(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self::done(),
+            Err(err) => Self::notice(err),
+        }
+    }
+}
+
+pub struct Interact {
+    pub pool: RolePool,
+    factory: Arc<dyn AdapterFactory>,
+    runtime: Option<Runtime>,
+    tx: Sender<(String, AgentEvent)>,
+    rx: Receiver<(String, AgentEvent)>,
+    forwards: HashMap<String, JoinHandle<()>>,
+    stopped: HashSet<String>,
+    pub details: HashMap<String, AgentDetail>,
+    pub chats: HashMap<String, Vec<ChatLine>>,
+    pub input: String,
+    pub typing: bool,
+    pub prompt: Option<SpawnPrompt>,
+}
+
+impl Interact {
+    pub fn new(factory: Arc<dyn AdapterFactory>) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            pool: RolePool::new(),
+            factory,
+            runtime: None,
+            tx,
+            rx,
+            forwards: HashMap::new(),
+            stopped: HashSet::new(),
+            details: HashMap::new(),
+            chats: HashMap::new(),
+            input: String::new(),
+            typing: false,
+            prompt: None,
+        }
+    }
+
+    pub fn with_real_adapters() -> Self {
+        Self::new(Arc::new(LiveBridge(Arc::new(RealFactory))))
+    }
+
+    /// True while keys must reach `handle_key` untouched (typing or prompt open).
+    pub fn captures_input(&self) -> bool {
+        self.typing || self.prompt.is_some()
+    }
+
+    pub fn is_stopped(&self, id: &str) -> bool {
+        self.stopped.contains(id)
+    }
+
+    fn handle(&mut self) -> Result<Handle, String> {
+        if self.runtime.is_none() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| format!("no se pudo crear el runtime: {e}"))?;
+            self.runtime = Some(runtime);
+        }
+        self.runtime
+            .as_ref()
+            .map(|r| r.handle().clone())
+            .ok_or_else(|| "runtime no disponible".to_string())
+    }
+
+    /// Creates an instance and launches its adapter. The orchestrator
+    /// singleton rule comes back as an `Err`. A launch failure keeps the
+    /// instance (stopped) so it can be resumed.
+    pub fn spawn(&mut self, role: Role, kind: &str, model: &str) -> Result<String, String> {
+        let id = self.pool.spawn(role, kind, model)?;
+        let info = AgentInfo::new(&id, &id, model, Status::Idle);
+        self.details.insert(id.clone(), AgentDetail::new(&info));
+        self.chats.entry(id.clone()).or_default();
+        if let Err(err) = self.launch(&id) {
+            self.stopped.insert(id.clone());
+            return Err(format!("{id}: {err}"));
+        }
+        Ok(id)
+    }
+
+    fn launch(&mut self, id: &str) -> Result<(), String> {
+        let handle = self.handle()?;
+        let factory = self.factory.clone();
+        let stream = handle.block_on(self.pool.launch(id, &*factory))?;
+        let tx = self.tx.clone();
+        let key = id.to_string();
+        let task = handle.spawn(async move {
+            let mut stream = stream;
+            while let Some(event) = stream.next().await {
+                if tx.send((key.clone(), event)).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Some(old) = self.forwards.insert(id.to_string(), task) {
+            old.abort();
+        }
+        self.stopped.remove(id);
+        self.set_status(id, Status::Running);
+        Ok(())
+    }
+
+    fn set_status(&mut self, id: &str, status: Status) {
+        if let Some(detail) = self.details.get_mut(id) {
+            detail.status = status;
+        }
+    }
+
+    /// Sends `text` to the adapter of `id` only.
+    pub fn send(&mut self, id: &str, text: &str) -> Result<(), String> {
+        if self.pool.get(id).is_none() {
+            return Err(format!("no existe la instancia {id}"));
+        }
+        if !self.pool.is_launched(id) {
+            return Err(format!("{id} esta detenido: r para reanudar"));
+        }
+        let handle = self.handle()?;
+        handle.block_on(self.pool.send(id, text.to_string()))?;
+        self.chats
+            .entry(id.to_string())
+            .or_default()
+            .push(ChatLine {
+                user: true,
+                text: text.to_string(),
+            });
+        Ok(())
+    }
+
+    /// Interrupts `id`: stops its adapter and its event forwarding.
+    pub fn interrupt(&mut self, id: &str) -> Result<(), String> {
+        if self.pool.get(id).is_none() {
+            return Err(format!("no existe la instancia {id}"));
+        }
+        let handle = self.handle()?;
+        let result = handle.block_on(self.pool.stop_adapter(id));
+        if let Some(task) = self.forwards.remove(id) {
+            task.abort();
+        }
+        self.stopped.insert(id.to_string());
+        self.set_status(id, Status::Idle);
+        result.map_err(|e| format!("{id}: {e}"))
+    }
+
+    /// Starts `id` again after an interrupt (same instance, same transcript).
+    pub fn resume(&mut self, id: &str) -> Result<(), String> {
+        if self.pool.get(id).is_none() {
+            return Err(format!("no existe la instancia {id}"));
+        }
+        if self.pool.is_launched(id) {
+            return Err(format!("{id} ya esta activo"));
+        }
+        self.launch(id).map_err(|e| format!("{id}: {e}"))
+    }
+
+    /// Closes `id`: stops it and removes it from the pool.
+    pub fn close(&mut self, id: &str) -> Result<(), String> {
+        let handle = self.handle()?;
+        let result = handle.block_on(self.pool.close(id));
+        if let Some(task) = self.forwards.remove(id) {
+            task.abort();
+        }
+        self.stopped.remove(id);
+        self.details.remove(id);
+        self.chats.remove(id);
+        result.map(|_| ())
+    }
+
+    /// Drains pending adapter events, updates detail views and transcripts
+    /// and returns them so the caller can feed the role panels.
+    pub fn pump(&mut self) -> Vec<(String, AgentEvent)> {
+        let batch: Vec<(String, AgentEvent)> = self.rx.try_iter().collect();
+        for (id, event) in &batch {
+            if let Some(detail) = self.details.get_mut(id) {
+                detail.apply(event);
+            }
+            if let AgentEvent::Text(text) = event {
+                let chat = self.chats.entry(id.clone()).or_default();
+                match chat.last_mut() {
+                    Some(last) if !last.user => last.text.push_str(text),
+                    _ => chat.push(ChatLine {
+                        user: false,
+                        text: text.clone(),
+                    }),
+                }
+            }
+        }
+        batch
+    }
+
+    /// Pumps events and applies them to the Enrage role panels.
+    pub fn pump_into(&mut self, enrage: Option<&mut EnrageState>) {
+        let batch = self.pump();
+        if let Some(enrage) = enrage {
+            for (id, event) in &batch {
+                enrage.apply_instance_event(id, event);
+            }
+        }
+    }
+
+    /// Handles a key while Enrage is active. `consumed` is false when the
+    /// key is not for the interaction layer.
+    pub fn handle_key(&mut self, key: KeyEvent, enrage: &mut EnrageState) -> KeyOutcome {
+        if self.prompt.is_some() {
+            return self.prompt_key(key, enrage);
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let selected = enrage.selected_instance_id();
+
+        if ctrl && key.code == KeyCode::Char('x') {
+            return match selected {
+                Some(id) => KeyOutcome::from(self.interrupt(&id)),
+                None => KeyOutcome::notice("sin instancia seleccionada"),
+            };
+        }
+        if self.typing {
+            return self.typing_key(key, selected);
+        }
+        if ctrl {
+            return match key.code {
+                KeyCode::Left => {
+                    enrage.cycle_instance(false);
+                    KeyOutcome::done()
+                }
+                KeyCode::Right => {
+                    enrage.cycle_instance(true);
+                    KeyOutcome::done()
+                }
+                _ => KeyOutcome::default(),
+            };
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return KeyOutcome::default();
+        }
+        match key.code {
+            KeyCode::Char('[') => {
+                enrage.cycle_instance(false);
+                KeyOutcome::done()
+            }
+            KeyCode::Char(']') => {
+                enrage.cycle_instance(true);
+                KeyOutcome::done()
+            }
+            KeyCode::Char('n') => {
+                self.prompt = Some(SpawnPrompt::new());
+                KeyOutcome::done()
+            }
+            KeyCode::Char('x') => match selected {
+                Some(id) => {
+                    let result = self.close(&id);
+                    enrage.sync_pool(&self.pool);
+                    KeyOutcome::from(result)
+                }
+                None => KeyOutcome::notice("sin instancia seleccionada"),
+            },
+            KeyCode::Char('r') => match selected {
+                Some(id) => KeyOutcome::from(self.resume(&id)),
+                None => KeyOutcome::default(),
+            },
+            KeyCode::Char('a') => self.assign(enrage, selected),
+            KeyCode::Enter if selected.is_some() => {
+                self.typing = true;
+                KeyOutcome::done()
+            }
+            KeyCode::Esc => match selected {
+                Some(id) if self.pool.is_launched(&id) => KeyOutcome::from(self.interrupt(&id)),
+                _ => KeyOutcome::default(),
+            },
+            _ => KeyOutcome::default(),
+        }
+    }
+
+    fn assign(&mut self, enrage: &EnrageState, selected: Option<String>) -> KeyOutcome {
+        let Some(id) = selected else {
+            return KeyOutcome::notice("selecciona una instancia para asignar");
+        };
+        let Some(feature) = enrage.selected_card_id() else {
+            return KeyOutcome::notice("sin tarjeta seleccionada en el pipeline");
+        };
+        KeyOutcome::from(self.pool.assign_feature(&id, &feature))
+    }
+
+    fn typing_key(&mut self, key: KeyEvent, selected: Option<String>) -> KeyOutcome {
+        match key.code {
+            KeyCode::Esc => self.typing = false,
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.input.push(c)
+            }
+            KeyCode::Enter if !self.input.trim().is_empty() => {
+                let Some(id) = selected else {
+                    self.typing = false;
+                    return KeyOutcome::notice("sin instancia seleccionada");
+                };
+                let text = std::mem::take(&mut self.input);
+                return KeyOutcome::from(self.send(&id, text.trim_end()));
+            }
+            _ => {}
+        }
+        KeyOutcome::done()
+    }
+
+    fn prompt_key(&mut self, key: KeyEvent, enrage: &mut EnrageState) -> KeyOutcome {
+        let Some(prompt) = self.prompt.as_mut() else {
+            return KeyOutcome::default();
+        };
+        match key.code {
+            KeyCode::Esc => self.prompt = None,
+            KeyCode::Tab | KeyCode::Down => prompt.move_field(true),
+            KeyCode::BackTab | KeyCode::Up => prompt.move_field(false),
+            KeyCode::Left => prompt.step(false),
+            KeyCode::Right => prompt.step(true),
+            KeyCode::Backspace if prompt.field == PromptField::Model => {
+                prompt.model.pop();
+            }
+            KeyCode::Char(c)
+                if prompt.field == PromptField::Model
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                prompt.model.push(c)
+            }
+            KeyCode::Enter => {
+                let done = prompt.clone();
+                self.prompt = None;
+                let kind = AgentKind::ALL[done.kind].id();
+                let result = self.spawn(done.role(), kind, done.model.trim());
+                enrage.sync_pool(&self.pool);
+                return match result {
+                    Ok(_) => KeyOutcome::done(),
+                    Err(err) => KeyOutcome::notice(err),
+                };
+            }
+            _ => {}
+        }
+        KeyOutcome::done()
+    }
+}
+
+/// Key hints while an instance is selected or the prompt is open.
+pub fn key_hints(interact: &Interact, selected: bool) -> String {
+    if interact.prompt.is_some() {
+        " Tab campo   Izq/Der cambiar   Enter crear   Esc cancelar".to_string()
+    } else if interact.typing {
+        " Enter enviar   Esc dejar de escribir   Ctrl+X interrumpir".to_string()
+    } else if selected {
+        " Enter escribir   [ ] ciclar   n nueva   x cerrar   r reanudar   a asignar   Esc/Ctrl+X interrumpir"
+            .to_string()
+    } else {
+        " Tab foco   n nueva instancia   Esc o E salir".to_string()
+    }
+}
+
+/// Splits the Enrage main area: the Enrage view and, when an instance is
+/// selected, the session view on the right.
+pub fn split_main(main: Rect, session: bool) -> (Rect, Option<Rect>) {
+    if !session {
+        return (main, None);
+    }
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(main);
+    (left, Some(right))
+}
+
+/// Session view of instance `id`: agent detail on top, transcript and input below.
+pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &str) {
+    let [top, chat_area, input_area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(8),
+        Constraint::Length(3),
+    ])
+    .areas(area);
+    if let Some(view) = interact.details.get(id) {
+        detail::render(frame, top, view);
+    }
+
+    let title = if interact.is_stopped(id) {
+        format!(" Sesion {id} (detenido) ")
+    } else {
+        format!(" Sesion {id} ")
+    };
+    let block = theme::panel_block(title, false);
+    let inner = block.inner(chat_area);
+    frame.render_widget(block, chat_area);
+    let lines: Vec<Line> = interact
+        .chats
+        .get(id)
+        .map(|chat| {
+            chat.iter()
+                .map(|l| {
+                    if l.user {
+                        Line::styled(
+                            format!("> {}", l.text),
+                            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        Line::styled(l.text.clone(), Style::new().fg(theme::TEXT))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let overflow = u16::try_from(lines.len().saturating_sub(inner.height as usize)).unwrap_or(0);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((overflow, 0)),
+        inner,
+    );
+
+    let block = theme::panel_block(" Mensaje ", interact.typing);
+    let inner = block.inner(input_area);
+    frame.render_widget(block, input_area);
+    let text = if interact.typing {
+        format!("{}_", interact.input)
+    } else {
+        "Enter para escribir".to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::styled(text, Style::new().fg(theme::TEXT))),
+        inner,
+    );
+}
+
+/// Overlay of the spawn prompt.
+pub fn render_prompt(frame: &mut Frame, area: Rect, prompt: &SpawnPrompt) {
+    let width = 44.min(area.width);
+    let height = 5.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    let block = theme::panel_block(" Nueva instancia ", true);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let mark = |field: PromptField| {
+        if prompt.field == field {
+            Style::new().fg(theme::CANVAS_BG).bg(theme::ACCENT)
+        } else {
+            Style::new().fg(theme::TEXT)
+        }
+    };
+    let lines = vec![
+        Line::styled(
+            format!("Rol:    < {} >", label(prompt.role())),
+            mark(PromptField::Role),
+        ),
+        Line::styled(
+            format!("Agente: < {} >", AgentKind::ALL[prompt.kind].label()),
+            mark(PromptField::Kind),
+        ),
+        Line::styled(
+            format!("Modelo: {}", prompt.model),
+            mark(PromptField::Model),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enrage::test_support::{FakeHarness, HISTORY};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    struct RecAdapter {
+        label: String,
+        log: Log,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for RecAdapter {
+        async fn start(&mut self) -> Result<EventStream, String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:start", self.label));
+            let events = vec![AgentEvent::Text(format!("hi from {}", self.label))];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+        async fn send(&mut self, message: String) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:send:{message}", self.label));
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:stop", self.label));
+            Ok(())
+        }
+    }
+
+    struct RecFactory(Log);
+
+    impl AdapterFactory for RecFactory {
+        fn make(&self, _kind: &str, model: &str) -> Box<dyn AgentAdapter> {
+            Box::new(RecAdapter {
+                label: model.to_string(),
+                log: self.0.clone(),
+            })
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::from(code)
+    }
+
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    fn type_text(it: &mut Interact, enrage: &mut EnrageState, text: &str) {
+        for c in text.chars() {
+            it.handle_key(key(KeyCode::Char(c)), enrage);
+        }
+    }
+
+    /// programador m1/m2 and tester m3, focus on the programador panel.
+    fn setup(tag: &str) -> (FakeHarness, Interact, EnrageState, Log) {
+        let fx = FakeHarness::new(tag, HISTORY);
+        let log: Log = Arc::default();
+        let mut it = Interact::new(Arc::new(RecFactory(log.clone())));
+        it.spawn(Role::Programador, "claude-code", "m1").unwrap();
+        it.spawn(Role::Programador, "claude-code", "m2").unwrap();
+        it.spawn(Role::Tester, "claude-code", "m3").unwrap();
+        let mut enrage = EnrageState::build(fx.path(), &RolePool::new()).unwrap();
+        enrage.sync_pool(&it.pool);
+        enrage.focus = 1;
+        (fx, it, enrage, log)
+    }
+
+    fn entries(log: &Log) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    fn selected(enrage: &EnrageState) -> String {
+        enrage.selected_instance_id().unwrap_or_default()
+    }
+
+    #[test]
+    fn select_by_key_and_cycle_within_role() {
+        let (_fx, mut it, mut enrage, _log) = setup("cycle");
+        assert_eq!(selected(&enrage), "programador-1");
+        it.handle_key(key(KeyCode::Char(']')), &mut enrage);
+        assert_eq!(selected(&enrage), "programador-2");
+        it.handle_key(key(KeyCode::Char(']')), &mut enrage);
+        assert_eq!(selected(&enrage), "programador-1", "wraps");
+        it.handle_key(key(KeyCode::Char('[')), &mut enrage);
+        assert_eq!(selected(&enrage), "programador-2");
+        it.handle_key(ctrl(KeyCode::Right), &mut enrage);
+        assert_eq!(selected(&enrage), "programador-1");
+        it.handle_key(ctrl(KeyCode::Left), &mut enrage);
+        assert_eq!(selected(&enrage), "programador-2");
+        enrage.cycle_focus(true);
+        assert_eq!(selected(&enrage), "tester-1");
+    }
+
+    #[test]
+    fn select_by_click_on_tab() {
+        let (_fx, _it, mut enrage, _log) = setup("click");
+        let area = Rect::new(0, 0, 120, 40);
+        let [_, _, roles_area] = crate::enrage::areas(area);
+        let rects = crate::enrage::role_rects(roles_area, enrage.role_panels.len());
+        enrage.focus = 0;
+        // Tab 1 is " programador-1 " (15 cols) + 1 space; tab 2 starts at offset 16.
+        assert!(enrage.click(area, rects[0].x + 1 + 17, rects[0].y + 1));
+        assert_eq!(enrage.focus, 1);
+        assert_eq!(selected(&enrage), "programador-2");
+        assert!(enrage.click(area, rects[1].x + 2, rects[1].y + 3));
+        assert_eq!(selected(&enrage), "tester-1");
+        assert!(enrage.click(area, 1, 5));
+        assert_eq!(enrage.focus, 0);
+    }
+
+    #[test]
+    fn send_reaches_only_selected_instance() {
+        let (_fx, mut it, mut enrage, log) = setup("send");
+        it.handle_key(key(KeyCode::Char(']')), &mut enrage);
+        it.handle_key(key(KeyCode::Enter), &mut enrage);
+        assert!(it.captures_input());
+        type_text(&mut it, &mut enrage, "hola");
+        let out = it.handle_key(key(KeyCode::Enter), &mut enrage);
+        assert!(out.notice.is_none());
+        let sends: Vec<String> = entries(&log)
+            .into_iter()
+            .filter(|e| e.contains(":send:"))
+            .collect();
+        assert_eq!(sends, ["m2:send:hola"]);
+        assert_eq!(it.chats["programador-2"].last().unwrap().text, "hola");
+        assert!(it.chats["programador-1"].is_empty());
+    }
+
+    #[test]
+    fn interrupt_stops_only_selected_and_blocks_send() {
+        let (_fx, mut it, mut enrage, log) = setup("interrupt");
+        it.handle_key(key(KeyCode::Char(']')), &mut enrage);
+        it.handle_key(ctrl(KeyCode::Char('x')), &mut enrage);
+        let stops: Vec<String> = entries(&log)
+            .into_iter()
+            .filter(|e| e.ends_with(":stop"))
+            .collect();
+        assert_eq!(stops, ["m2:stop"]);
+        assert!(!it.pool.is_launched("programador-2"));
+        assert!(it.pool.is_launched("programador-1"));
+        assert!(it.is_stopped("programador-2"));
+        let err = it.send("programador-2", "x").unwrap_err();
+        assert!(err.contains("reanudar"), "{err}");
+    }
+
+    #[test]
+    fn esc_interrupts_running_then_falls_through() {
+        let (_fx, mut it, mut enrage, _log) = setup("esc");
+        let first = it.handle_key(key(KeyCode::Esc), &mut enrage);
+        assert!(first.consumed);
+        assert!(it.is_stopped("programador-1"));
+        let second = it.handle_key(key(KeyCode::Esc), &mut enrage);
+        assert!(!second.consumed, "stopped instance: Esc leaves Enrage");
+    }
+
+    #[test]
+    fn resume_restarts_the_instance() {
+        let (_fx, mut it, mut enrage, log) = setup("resume");
+        it.handle_key(ctrl(KeyCode::Char('x')), &mut enrage);
+        it.handle_key(key(KeyCode::Char('r')), &mut enrage);
+        assert!(it.pool.is_launched("programador-1"));
+        assert!(!it.is_stopped("programador-1"));
+        let starts = entries(&log).iter().filter(|e| *e == "m1:start").count();
+        assert_eq!(starts, 2);
+        assert!(it.send("programador-1", "again").is_ok());
+        let out = it.handle_key(key(KeyCode::Char('r')), &mut enrage);
+        assert!(out.notice.unwrap().contains("ya esta activo"));
+    }
+
+    #[test]
+    fn second_orchestrator_is_rejected_with_notice() {
+        let (_fx, mut it, mut enrage, _log) = setup("orq");
+        for expect_ok in [true, false] {
+            it.handle_key(key(KeyCode::Char('n')), &mut enrage);
+            assert!(it.prompt.is_some());
+            // Role defaults to Programador; step back twice to Orquestador.
+            it.handle_key(key(KeyCode::Left), &mut enrage);
+            it.handle_key(key(KeyCode::Left), &mut enrage);
+            let out = it.handle_key(key(KeyCode::Enter), &mut enrage);
+            assert!(it.prompt.is_none());
+            if expect_ok {
+                assert!(out.notice.is_none(), "{out:?}");
+            } else {
+                assert!(out.notice.unwrap().contains("ya hay un orquestador"));
+            }
+        }
+        assert_eq!(it.pool.by_role(Role::Orquestador).len(), 1);
+        assert!(
+            enrage
+                .role_panels
+                .iter()
+                .any(|p| p.role == Role::Orquestador)
+        );
+    }
+
+    #[test]
+    fn prompt_spawns_with_model_and_x_closes() {
+        let (_fx, mut it, mut enrage, _log) = setup("spawn");
+        it.handle_key(key(KeyCode::Char('n')), &mut enrage);
+        it.handle_key(key(KeyCode::Tab), &mut enrage); // kind
+        it.handle_key(key(KeyCode::Tab), &mut enrage); // model
+        type_text(&mut it, &mut enrage, "m9");
+        it.handle_key(key(KeyCode::Enter), &mut enrage);
+        let created = it.pool.get("programador-3").expect("created");
+        assert_eq!(created.model, "m9");
+        assert_eq!(enrage.role_panels[0].ids().len(), 3);
+        it.handle_key(key(KeyCode::Char('x')), &mut enrage);
+        assert!(it.pool.get("programador-1").is_none());
+        assert_eq!(
+            enrage.role_panels[0].ids(),
+            ["programador-2", "programador-3"]
+        );
+    }
+
+    #[test]
+    fn events_update_the_right_panel_and_detail() {
+        let (_fx, mut it, mut enrage, _log) = setup("events");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = 0;
+        while seen < 3 && Instant::now() < deadline {
+            let batch = it.pump();
+            for (id, ev) in &batch {
+                enrage.apply_instance_event(id, ev);
+            }
+            seen += batch.len();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(seen, 3);
+        let programador = &enrage.role_panels[0];
+        assert_eq!(
+            programador.events("programador-2").unwrap(),
+            [AgentEvent::Text("hi from m2".into())]
+        );
+        assert_eq!(
+            programador.events("programador-1").unwrap(),
+            [AgentEvent::Text("hi from m1".into())]
+        );
+        assert!(programador.events("tester-1").is_none());
+        assert_eq!(it.chats["tester-1"][0].text, "hi from m3");
+    }
+
+    #[test]
+    fn assign_uses_pipeline_card() {
+        let (_fx, mut it, mut enrage, _log) = setup("assign");
+        let card = enrage.selected_card_id().expect("card under cursor");
+        let out = it.handle_key(key(KeyCode::Char('a')), &mut enrage);
+        assert!(out.notice.is_none(), "{out:?}");
+        assert_eq!(
+            it.pool.get("programador-1").unwrap().feature.as_deref(),
+            Some(card.as_str())
+        );
+    }
+
+    #[test]
+    fn session_view_renders() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, mut enrage, _log) = setup("render");
+        it.handle_key(key(KeyCode::Char('n')), &mut enrage);
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal
+            .draw(|f| {
+                render_session(f, f.area(), &it, "programador-1");
+                render_prompt(f, f.area(), it.prompt.as_ref().unwrap());
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Sesion programador-1"));
+        assert!(text.contains("Nueva instancia"));
+    }
+}

@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::{App, Focus, Role};
 use crate::enrage::{self, MODE_NAME};
+use crate::interact;
 use crate::panels::{agents, detail};
 use crate::settings;
 use crate::theme;
@@ -36,8 +37,20 @@ pub fn draw(frame: &mut Frame, app: &App) {
         detail::render(frame, main, agent);
         DETAIL_KEY_HINTS.to_string()
     } else if let Some(enrage) = app.enrage.as_ref().filter(|_| app.enrage_active) {
-        enrage::render(frame, main, enrage);
-        enrage::key_hints()
+        let selected = enrage.selected_instance_id();
+        let (view, session) = interact::split_main(main, selected.is_some());
+        enrage::render(frame, view, enrage);
+        if let (Some(id), Some(area)) = (&selected, session) {
+            interact::render_session(frame, area, &app.interact, id);
+        }
+        if let Some(prompt) = &app.interact.prompt {
+            interact::render_prompt(frame, area, prompt);
+        }
+        if selected.is_some() || app.interact.captures_input() {
+            interact::key_hints(&app.interact, selected.is_some())
+        } else {
+            enrage::key_hints()
+        }
     } else {
         render_conversations(frame, left, app, app.focus == Focus::Conversations);
         render_chat(frame, center, app, app.focus == Focus::Chat);

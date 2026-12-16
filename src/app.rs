@@ -8,6 +8,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::agent::event::AgentEvent;
 use crate::enrage::EnrageState;
 use crate::harness::watcher::{HarnessEvent, HarnessWatcher};
+use crate::interact::{self, Interact};
 use crate::live::{Hub, LiveMsg};
 use crate::panels::agents::{AgentInfo, AgentsPanel};
 use crate::panels::detail::AgentDetail;
@@ -107,6 +108,8 @@ pub struct App {
     /// Sessions whose last chat message is an agent reply still being streamed.
     streaming: HashSet<String>,
     hub: Hub,
+    /// Role pool and live sessions of the Enrage instances (feature 023).
+    pub interact: Interact,
 }
 
 impl App {
@@ -149,6 +152,7 @@ impl App {
             chats: HashMap::new(),
             streaming: HashSet::new(),
             hub,
+            interact: Interact::with_real_adapters(),
         }
     }
 
@@ -161,6 +165,7 @@ impl App {
         for (session_id, msg) in self.hub.poll() {
             self.on_live(&session_id, msg);
         }
+        self.interact.pump_into(self.enrage.as_mut());
     }
 
     fn on_live(&mut self, session_id: &str, msg: LiveMsg) {
@@ -292,7 +297,7 @@ impl App {
     /// Enables Enrage when `dir` holds a harness, and starts watching it.
     /// Without a harness nothing changes.
     pub fn attach_harness(&mut self, dir: &Path) {
-        let Some(state) = EnrageState::load(dir) else {
+        let Some(state) = EnrageState::build(dir, &self.interact.pool) else {
             return;
         };
         let (watcher, events) = HarnessWatcher::spawn(dir.to_path_buf());
@@ -335,6 +340,13 @@ impl App {
             self.enrage_active = false;
             return;
         };
+        let outcome = self.interact.handle_key(key, state);
+        if let Some(notice) = outcome.notice {
+            self.notice = Some(notice);
+        }
+        if outcome.consumed {
+            return;
+        }
         match key.code {
             KeyCode::Esc => self.enrage_active = false,
             KeyCode::Tab => state.cycle_focus(true),
@@ -458,6 +470,11 @@ impl App {
             return;
         }
 
+        // While typing to an instance or filling the spawn prompt, every key goes there.
+        if self.enrage_active && self.interact.captures_input() {
+            self.on_enrage_key(key);
+            return;
+        }
         // E toggles Enrage outside the chat input (or with Ctrl). Inside Enrage every key is routed there.
         let is_e = matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'e'));
         if is_e && (ctrl || (!alt && (self.focus != Focus::Chat || self.enrage_active))) {
@@ -545,16 +562,38 @@ impl App {
     /// Left click inside the Agents panel selects the row under the cursor and
     /// focuses the panel. `screen` is the full terminal area.
     pub fn on_mouse(&mut self, mouse: MouseEvent, screen: Rect) {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) || self.enrage_active {
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return;
         }
         let (columns, _) = ui::layout(screen);
+        if self.enrage_active {
+            self.on_enrage_click(mouse, columns);
+            return;
+        }
         if self
             .agents
             .handle_click(columns[2], mouse.column, mouse.row)
         {
             self.focus = Focus::Agents;
         }
+    }
+
+    /// Left click in Enrage: focuses the pipeline or role panel and selects the clicked instance.
+    fn on_enrage_click(&mut self, mouse: MouseEvent, columns: [Rect; 3]) {
+        if self.interact.prompt.is_some() {
+            return;
+        }
+        let main = Rect::new(
+            columns[0].x,
+            columns[0].y,
+            columns[2].right() - columns[0].x,
+            columns[0].height,
+        );
+        let Some(state) = self.enrage.as_mut() else {
+            return;
+        };
+        let (view, _) = interact::split_main(main, state.selected_instance_id().is_some());
+        state.click(view, mouse.column, mouse.row);
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
@@ -1292,6 +1331,24 @@ mod tests {
         app.on_key(key(KeyCode::Tab)); // wraps back to the pipeline
         assert_eq!(app.enrage.as_ref().unwrap().focus, 0);
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn enrage_typing_goes_to_selected_instance_and_e_does_not_toggle() {
+        use crate::roles::Role;
+        let fx = FakeHarness::new("app-interact", HISTORY);
+        let mut app = enrage_app("interact", &fx);
+        app.interact.spawn(Role::Programador, "nope", "m1").ok();
+        app.interact.pool.get("programador-1").expect("instance");
+        let state = EnrageState::build(fx.path(), &app.interact.pool).unwrap();
+        app.enrage = Some(state);
+        app.enrage_active = true;
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.interact.typing);
+        app.on_key(key(KeyCode::Char('e')));
+        assert!(app.enrage_active, "typing e must not leave Enrage");
+        assert_eq!(app.interact.input, "e");
     }
 
     #[test]

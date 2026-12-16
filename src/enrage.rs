@@ -13,6 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::agent::event::AgentEvent;
 use crate::harness::watcher::HarnessEvent;
 use crate::harness::{self, HarnessState};
 use crate::panels::roles::{self, RolePanel};
@@ -38,6 +39,7 @@ pub struct EnrageState {
 impl EnrageState {
     /// Enrage state for the harness in `dir`, with no role instances.
     /// None when `dir/.claude/history.md` is missing.
+    #[cfg(test)]
     pub fn load(dir: &Path) -> Option<Self> {
         Self::build(dir, &RolePool::new())
     }
@@ -63,6 +65,106 @@ impl EnrageState {
             harness,
             focus: 0,
         })
+    }
+
+    /// Id of the instance selected in the focused role panel, if any.
+    pub fn selected_instance_id(&self) -> Option<String> {
+        let panel = self.role_panels.get(self.focus.checked_sub(1)?)?;
+        panel.selected_id().map(String::from)
+    }
+
+    /// Id of the pipeline card under the cursor, if any.
+    pub fn selected_card_id(&self) -> Option<String> {
+        let column = self.view.cursor.column;
+        let row = *self.view.cursor.rows.get(column)?;
+        self.view
+            .columns
+            .get(column)?
+            .get(row)
+            .map(|c| c.id.clone())
+    }
+
+    /// Cycles (wrapping) the instance of the focused role panel.
+    pub fn cycle_instance(&mut self, forward: bool) {
+        if let Some(panel) = self
+            .focus
+            .checked_sub(1)
+            .and_then(|i| self.role_panels.get_mut(i))
+        {
+            panel.cycle(forward);
+        }
+    }
+
+    /// Routes one agent event to the panel holding `instance_id`.
+    pub fn apply_instance_event(&mut self, instance_id: &str, event: &AgentEvent) {
+        for panel in &mut self.role_panels {
+            panel.apply(instance_id, event);
+        }
+    }
+
+    /// Makes the panels match `pool`: new instances and roles appear, closed
+    /// ones go away. Recorded events and the selection are kept.
+    pub fn sync_pool(&mut self, pool: &RolePool) {
+        let selected = self.selected_instance_id();
+        for instance in pool.list() {
+            if !self.role_panels.iter().any(|p| p.role == instance.role) {
+                self.role_panels.push(RolePanel::new(instance.role, &[]));
+            }
+            if let Some(panel) = self
+                .role_panels
+                .iter_mut()
+                .find(|p| p.role == instance.role)
+            {
+                panel.add_instance(&instance.id);
+            }
+        }
+        for panel in &mut self.role_panels {
+            let stale: Vec<String> = panel
+                .ids()
+                .into_iter()
+                .filter(|id| pool.get(id).is_none())
+                .map(String::from)
+                .collect();
+            for id in stale {
+                panel.remove_instance(&id);
+            }
+        }
+        self.role_panels.retain(|p| !p.ids().is_empty());
+        self.focus = match &selected {
+            Some(id) => self
+                .role_panels
+                .iter()
+                .position(|p| p.ids().contains(&id.as_str()))
+                .map_or(0, |i| i + 1),
+            None => self.focus.min(self.role_panels.len()),
+        };
+    }
+
+    /// Left click at (`col`, `row`) inside the Enrage view drawn in `area`:
+    /// focuses the pipeline or the role panel under it and, on a tab, selects
+    /// that instance. Returns true when something was hit.
+    pub fn click(&mut self, area: Rect, col: u16, row: u16) -> bool {
+        let [_, pipeline_area, roles_area] = areas(area);
+        let point = ratatui::layout::Position::new(col, row);
+        if pipeline_area.contains(point) {
+            self.focus = 0;
+            return true;
+        }
+        for (index, rect) in role_rects(roles_area, self.role_panels.len())
+            .into_iter()
+            .enumerate()
+        {
+            if !rect.contains(point) {
+                continue;
+            }
+            self.focus = index + 1;
+            // Tabs row sits one cell inside the panel border.
+            if row == rect.y + 1 && col > rect.x {
+                self.role_panels[index].select_tab_at(col - rect.x - 1);
+            }
+            return true;
+        }
+        false
     }
 
     /// Moves the focus to the next (or previous) slot, wrapping around.
@@ -125,12 +227,7 @@ pub fn key_hints() -> String {
 
 /// Draws the Enrage view into `area`: header, pipeline on top, role panels below.
 pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState) {
-    let [header, pipeline_area, roles_area] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Percentage(50),
-        Constraint::Min(0),
-    ])
-    .areas(area);
+    let [header, pipeline_area, roles_area] = areas(area);
 
     let title = Line::from(vec![
         Span::styled(
@@ -148,19 +245,35 @@ pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState) {
     render_role_row(frame, roles_area, state);
 }
 
+/// Header, pipeline and role-row rectangles of the Enrage view.
+pub(crate) fn areas(area: Rect) -> [Rect; 3] {
+    Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Percentage(50),
+        Constraint::Min(0),
+    ])
+    .areas(area)
+}
+
+/// One rectangle per role panel inside the role row.
+pub(crate) fn role_rects(area: Rect, count: usize) -> Vec<Rect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let columns: Vec<Constraint> = (0..count)
+        .map(|_| Constraint::Ratio(1, count as u32))
+        .collect();
+    Layout::horizontal(columns).split(area).to_vec()
+}
+
 fn render_role_row(frame: &mut Frame, area: Rect, state: &EnrageState) {
     if state.role_panels.is_empty() {
         let muted = Line::styled(" sin roles activos", Style::new().fg(theme::TEXT_SECONDARY));
         frame.render_widget(Paragraph::new(muted), area);
         return;
     }
-    let columns: Vec<Constraint> = state
-        .role_panels
-        .iter()
-        .map(|_| Constraint::Ratio(1, state.role_panels.len() as u32))
-        .collect();
-    let areas = Layout::horizontal(columns).split(area);
-    for (index, (panel, rect)) in state.role_panels.iter().zip(areas.iter()).enumerate() {
+    let rects = role_rects(area, state.role_panels.len());
+    for (index, (panel, rect)) in state.role_panels.iter().zip(rects.iter()).enumerate() {
         roles::render(frame, *rect, panel, state.focus == index + 1);
     }
 }

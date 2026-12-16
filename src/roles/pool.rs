@@ -90,6 +90,23 @@ impl RolePool {
         Ok(instance)
     }
 
+    /// Sends `message` to the launched adapter of `id`.
+    pub async fn send(&mut self, id: &str, message: String) -> Result<(), String> {
+        match self.adapters.get_mut(id) {
+            Some(adapter) => adapter.send(message).await,
+            None => Err(format!("{id} no esta lanzado")),
+        }
+    }
+
+    /// Stops the adapter of `id` and drops its handle; the instance stays so it
+    /// can be launched again (resume).
+    pub async fn stop_adapter(&mut self, id: &str) -> Result<(), String> {
+        match self.adapters.remove(id) {
+            Some(mut adapter) => adapter.stop().await,
+            None => Err(format!("{id} no esta lanzado")),
+        }
+    }
+
     /// Refinador for `feature`: the one already assigned to it, else the least-assigned one.
     pub fn route_refinement(&self, feature: &str) -> Option<String> {
         let refiners = || self.instances.iter().filter(|i| i.role == Role::Refinador);

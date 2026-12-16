@@ -94,6 +94,55 @@ impl RolePanel {
         }
     }
 
+    /// Adds an empty log for `id` unless it is already there.
+    pub fn add_instance(&mut self, id: &str) {
+        if !self.instances.iter().any(|i| i.id == id) {
+            self.instances.push(InstanceLog {
+                id: id.to_string(),
+                events: Vec::new(),
+            });
+        }
+    }
+
+    /// Drops the instance `id`, keeping the selection in range.
+    pub fn remove_instance(&mut self, id: &str) {
+        self.instances.retain(|i| i.id != id);
+        self.selected = self.selected.min(self.instances.len().saturating_sub(1));
+        self.scroll = 0;
+    }
+
+    /// Moves the selection one step, wrapping around the instances.
+    pub fn cycle(&mut self, forward: bool) {
+        let len = self.instances.len();
+        if len < 2 {
+            return;
+        }
+        self.selected = if forward {
+            (self.selected + 1) % len
+        } else {
+            (self.selected + len - 1) % len
+        };
+        self.scroll = 0;
+    }
+
+    /// Selects the tab under column offset `x` (0 = first column of the tabs row).
+    /// Returns true when a tab was hit.
+    pub fn select_tab_at(&mut self, x: u16) -> bool {
+        let mut start = 0usize;
+        for (index, instance) in self.instances.iter().enumerate() {
+            let width = instance.id.chars().count() + 2;
+            if (x as usize) >= start && (x as usize) < start + width {
+                if self.selected != index {
+                    self.selected = index;
+                    self.scroll = 0;
+                }
+                return true;
+            }
+            start += width + 1;
+        }
+        false
+    }
+
     /// Selects the previous (-1) or next (+1) instance, clamped to the list.
     fn switch(&mut self, step: isize) {
         if self.instances.is_empty() {
