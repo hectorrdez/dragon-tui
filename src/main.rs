@@ -11,6 +11,7 @@ mod live;
 mod models;
 #[allow(dead_code)]
 mod panels;
+mod picker;
 #[allow(dead_code)]
 mod pipeline;
 #[allow(dead_code)]

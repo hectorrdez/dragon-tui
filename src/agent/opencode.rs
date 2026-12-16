@@ -34,7 +34,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use super::adapter::{AgentAdapter, EventStream};
-use super::event::AgentEvent;
+use super::event::{AgentEvent, questions_from_args};
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:4096";
 
@@ -234,11 +234,20 @@ fn map_tool_part(part: &Value) -> Vec<AgentEvent> {
     let id = str_field(part, "callID");
     let state = &part["state"];
     match state["status"].as_str() {
-        Some("running") => vec![AgentEvent::ToolCall {
-            id,
-            name: str_field(part, "tool"),
-            args: state["input"].clone(),
-        }],
+        Some("running") => {
+            let name = str_field(part, "tool");
+            let args = state["input"].clone();
+            // opencode's `question` tool: { questions: [{ question, header, options, multiple }] }.
+            // Defensive mapping verified against a fixture only, not a live server.
+            let questions = if name == "question" {
+                questions_from_args(&id, &args)
+            } else {
+                Vec::new()
+            };
+            let mut events = vec![AgentEvent::ToolCall { id, name, args }];
+            events.extend(questions);
+            events
+        }
         Some("completed") => vec![AgentEvent::ToolResult {
             id,
             output: str_field(state, "output"),
@@ -464,5 +473,22 @@ mod tests {
         let mut buf = b": keepalive\n\n".to_vec();
         assert!(take_sse_frames(&mut buf).is_empty());
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn question_tool_maps_to_question_events() {
+        let ev = part_event(json!({
+            "type": "tool", "callID": "call_q", "tool": "question",
+            "state": { "status": "running", "input": { "questions": [
+                { "question": "Cual?", "header": "Pick", "multiple": true,
+                  "options": [ { "label": "A", "description": "a" } ] }
+            ] } }
+        }));
+        let events = map_event(&ev, SES);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[1],
+            AgentEvent::Question { id, multi_select: true, .. } if id == "call_q-0"
+        ));
     }
 }

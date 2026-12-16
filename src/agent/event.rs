@@ -23,6 +23,70 @@ pub enum AgentEvent {
         parent_id: Option<String>,
         name: String,
     },
+    /// A structured question with selectable options (Claude Code `AskUserQuestion`,
+    /// opencode `question`). Old JSONL files simply never contain this variant.
+    Question {
+        id: String,
+        header: String,
+        question: String,
+        options: Vec<QuestionOption>,
+        multi_select: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Maps the `questions` array of an ask-user tool call to one `Question` per entry.
+/// `id` is `<tool_use id>-<index>`. Accepts `multiSelect` (Claude Code) or `multiple`
+/// (opencode). Entries without a question text are skipped.
+pub fn questions_from_args(tool_id: &str, args: &serde_json::Value) -> Vec<AgentEvent> {
+    let Some(items) = args.get("questions").and_then(|q| q.as_array()) else {
+        return Vec::new();
+    };
+    let text = |v: &serde_json::Value, key: &str| {
+        v.get(key)
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let question = text(item, "question");
+            if question.is_empty() {
+                return None;
+            }
+            let options = item
+                .get("options")
+                .and_then(|o| o.as_array())
+                .map(|list| {
+                    list.iter()
+                        .map(|o| QuestionOption {
+                            label: text(o, "label"),
+                            description: text(o, "description"),
+                        })
+                        .filter(|o| !o.label.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let multi_select = ["multiSelect", "multiple"]
+                .iter()
+                .any(|k| item.get(*k).and_then(|b| b.as_bool()) == Some(true));
+            Some(AgentEvent::Question {
+                id: format!("{tool_id}-{index}"),
+                header: text(item, "header"),
+                question,
+                options,
+                multi_select,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -78,5 +142,46 @@ mod tests {
             parent_id: Some("c1".into()),
             name: "worker".into(),
         });
+    }
+
+    fn sample_question() -> AgentEvent {
+        AgentEvent::Question {
+            id: "t1-0".into(),
+            header: "Lib".into(),
+            question: "Cual?".into(),
+            options: vec![QuestionOption {
+                label: "A".into(),
+                description: "la a".into(),
+            }],
+            multi_select: true,
+        }
+    }
+
+    #[test]
+    fn question_round_trip() {
+        round_trip(&sample_question());
+    }
+
+    #[test]
+    fn question_is_tagged_like_the_others() {
+        let json = serde_json::to_string(&sample_question()).unwrap();
+        assert!(json.starts_with(r#"{"Question":{"#), "{json}");
+    }
+
+    #[test]
+    fn old_jsonl_lines_still_load() {
+        let old = [
+            r#"{"Text":"hola"}"#,
+            r#"{"Usage":{"input_tokens":1,"output_tokens":2}}"#,
+        ];
+        for line in old {
+            serde_json::from_str::<AgentEvent>(line).expect("old line");
+        }
+        // An option stored without description still loads.
+        let q = r#"{"Question":{"id":"x","header":"","question":"q","options":[{"label":"A"}],"multi_select":false}}"#;
+        assert!(matches!(
+            serde_json::from_str::<AgentEvent>(q).unwrap(),
+            AgentEvent::Question { .. }
+        ));
     }
 }

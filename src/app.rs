@@ -12,6 +12,7 @@ use crate::interact::{self, Interact};
 use crate::live::{Hub, LiveMsg};
 use crate::panels::agents::{AgentInfo, AgentsPanel};
 use crate::panels::detail::AgentDetail;
+use crate::picker::{Picker, PickerQuestion, PickerResult};
 use crate::theme::Status;
 use crate::ui;
 
@@ -108,6 +109,9 @@ pub struct App {
     /// Sessions whose last chat message is an agent reply still being streamed.
     streaming: HashSet<String>,
     hub: Hub,
+    /// Pending agent questions per session. While the active session has one,
+    /// the picker takes every key (feature 034).
+    pub pickers: HashMap<String, Picker>,
     /// Role pool and live sessions of the Enrage instances (feature 023).
     pub interact: Interact,
     /// Subscription usage monitors (feature 035).
@@ -155,6 +159,7 @@ impl App {
             chats: HashMap::new(),
             streaming: HashSet::new(),
             hub,
+            pickers: HashMap::new(),
             interact: Interact::with_real_adapters(),
             usage_claude: crate::usage::UsageMonitor::start(
                 std::sync::Arc::new(crate::usage::ClaudeCodeUsageSource::new()),
@@ -202,6 +207,13 @@ impl App {
                 self.on_agent_event(session_id, &event);
                 if let AgentEvent::Text(text) = &event {
                     self.append_agent_text(session_id, text);
+                }
+                if let Some(question) = PickerQuestion::from_event(&event) {
+                    self.pickers
+                        .entry(session_id.to_string())
+                        .or_default()
+                        .push(question);
+                    self.set_status(session_id, Status::Waiting);
                 }
             }
             LiveMsg::Error(err) => {
@@ -475,6 +487,11 @@ impl App {
             return;
         }
 
+        if let Some(id) = self.active_picker_session() {
+            self.on_picker_key(&id, key);
+            return;
+        }
+
         if self.settings.is_some() {
             self.on_settings_key(key);
             return;
@@ -536,6 +553,42 @@ impl App {
             // Selection moved; handled by the panel.
         } else if key.code == KeyCode::Char('q') && !ctrl && !alt {
             self.should_quit = true;
+        }
+    }
+
+    /// Active session that has a question waiting, if any.
+    fn active_picker_session(&self) -> Option<String> {
+        let id = self.active.as_ref()?;
+        self.pickers
+            .get(id)
+            .is_some_and(|p| !p.is_empty())
+            .then(|| id.clone())
+    }
+
+    /// Picker of the active session, when it has a question waiting.
+    pub fn active_picker(&self) -> Option<&Picker> {
+        let id = self.active_picker_session()?;
+        self.pickers.get(&id)
+    }
+
+    /// Feeds a key to the picker of `id`. A finished picker sends the answer to
+    /// the agent as the next user message (see `picker` docs); Esc drops it.
+    fn on_picker_key(&mut self, id: &str, key: KeyEvent) {
+        let Some(picker) = self.pickers.get_mut(id) else {
+            return;
+        };
+        match picker.handle_key(key) {
+            PickerResult::Pending => {}
+            PickerResult::Cancel => {
+                self.pickers.remove(id);
+                self.set_status(id, Status::Idle);
+            }
+            PickerResult::Answer(text) => {
+                self.pickers.remove(id);
+                if let Some(meta) = self.conversations.iter().find(|c| c.id == id).cloned() {
+                    self.send_user_text(&meta, text);
+                }
+            }
         }
     }
 
@@ -660,7 +713,12 @@ impl App {
             return;
         };
         let text = std::mem::take(&mut self.input);
-        self.messages.push(ChatMessage {
+        self.send_user_text(&meta, text);
+    }
+
+    /// Adds `text` to the chat of `meta` as a user message and hands it to its adapter.
+    fn send_user_text(&mut self, meta: &SessionMeta, text: String) {
+        self.chat_mut(&meta.id).push(ChatMessage {
             role: Role::User,
             text: text.clone(),
         });
@@ -668,7 +726,7 @@ impl App {
         self.streaming.remove(&meta.id);
         self.notice = None;
         self.set_status(&meta.id, Status::Running);
-        if let Err(err) = self.hub.send(&meta, text) {
+        if let Err(err) = self.hub.send(meta, text) {
             self.set_status(&meta.id, Status::Error);
             self.notice = Some(format!("{}: {err}", meta.title));
         }
@@ -1174,6 +1232,171 @@ mod tests {
         assert_eq!(app.messages[0].text, "antes");
         assert_eq!(app.agents.agents[0].input_tokens, 2);
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// Adapter that emits `events` and records every message it receives.
+    struct RecordingAdapter {
+        events: Vec<AgentEvent>,
+        sent: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentAdapter for RecordingAdapter {
+        async fn start(&mut self) -> Result<crate::agent::adapter::EventStream, String> {
+            Ok(Box::pin(futures::stream::iter(self.events.clone())))
+        }
+        async fn send(&mut self, message: String) -> Result<(), String> {
+            self.sent.lock().unwrap().push(message);
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct RecordingFactory {
+        events: Vec<AgentEvent>,
+        sent: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl AdapterFactory for RecordingFactory {
+        fn build(&self, _meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String> {
+            Ok(Box::new(RecordingAdapter {
+                events: self.events.clone(),
+                sent: self.sent.clone(),
+            }))
+        }
+    }
+
+    fn question_event(multi: bool) -> AgentEvent {
+        use crate::agent::event::QuestionOption;
+        AgentEvent::Question {
+            id: "t-0".into(),
+            header: "Base".into(),
+            question: "Cual?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "PG".into(),
+                    description: String::new(),
+                },
+                QuestionOption {
+                    label: "SQLite".into(),
+                    description: String::new(),
+                },
+            ],
+            multi_select: multi,
+        }
+    }
+
+    /// App with a recording adapter that asks `question_event`; the question is already pending.
+    fn asking_app(tag: &str, multi: bool) -> (App, Arc<std::sync::Mutex<Vec<String>>>, PathBuf) {
+        let root = temp_store_root(tag);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory = RecordingFactory {
+            events: vec![question_event(multi)],
+            sent: sent.clone(),
+        };
+        let mut app = App::with_hub(root.clone(), Hub::new(Arc::new(factory)));
+        app.add_conversation(SessionMeta {
+            id: "s1".into(),
+            title: "demo".into(),
+            agent: "strata".into(),
+            model: String::new(),
+            cwd: String::new(),
+            created_at: 1,
+        });
+        type_str(&mut app, "pregunta");
+        app.on_key(key(KeyCode::Enter));
+        tick_until(&mut app, |a| a.active_picker().is_some());
+        (app, sent, root)
+    }
+
+    #[test]
+    fn question_opens_picker_and_marks_agent_waiting() {
+        let (app, _sent, root) = asking_app("q-open", false);
+        assert!(app.active_picker().is_some());
+        assert_eq!(app.agents.agents[0].status, Status::Waiting);
+        let (_, stored) = SessionStore::new(root.clone()).load("s1").expect("load");
+        assert!(
+            stored
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Question { .. }))
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn picker_captures_keys_instead_of_chat_input() {
+        let (mut app, _sent, root) = asking_app("q-capture", false);
+        app.on_key(key(KeyCode::Char('x')));
+        assert!(app.input.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn enter_sends_answer_to_adapter_and_chat() {
+        let (mut app, sent, root) = asking_app("q-answer", false);
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.active_picker().is_none());
+        assert_eq!(app.messages.last().unwrap().role, Role::User);
+        assert_eq!(app.messages.last().unwrap().text, "Base: SQLite");
+        assert_eq!(app.agents.agents[0].status, Status::Running);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sent.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let got = sent.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec!["pregunta".to_string(), "Base: SQLite".to_string()]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn multi_select_answer_joins_labels() {
+        let (mut app, _sent, root) = asking_app("q-multi", true);
+        app.on_key(key(KeyCode::Char(' ')));
+        app.on_key(key(KeyCode::Char('2')));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.messages.last().unwrap().text, "Base: PG, SQLite");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn esc_cancels_without_sending() {
+        let (mut app, sent, root) = asking_app("q-esc", false);
+        let before = app.messages.len();
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.active_picker().is_none());
+        assert_eq!(app.messages.len(), before);
+        assert_eq!(app.agents.agents[0].status, Status::Idle);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sent.lock().unwrap().len(), 1, "only the original prompt");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn replaying_stored_question_does_not_reopen_picker() {
+        let root = temp_store_root("q-replay");
+        let store = SessionStore::new(root.clone());
+        let meta = SessionMeta {
+            id: "old".into(),
+            title: "vieja".into(),
+            agent: "strata".into(),
+            model: String::new(),
+            cwd: String::new(),
+            created_at: 1,
+        };
+        store.create(&meta).expect("create");
+        store.append("old", &question_event(false)).expect("append");
+        let mut app = App::with_store_root(root.clone());
+        app.load_conversations();
+        app.on_key(key(KeyCode::BackTab));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.active_picker().is_none());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

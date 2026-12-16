@@ -38,6 +38,8 @@ pub enum Status {
     Running,
     Idle,
     Error,
+    /// The agent asked a question and waits for the user's pick.
+    Waiting,
 }
 
 impl Status {
@@ -46,6 +48,7 @@ impl Status {
             Status::Running => "RUNNING",
             Status::Idle => "IDLE",
             Status::Error => "ERROR",
+            Status::Waiting => "ESPERANDO",
         }
     }
 
@@ -54,6 +57,7 @@ impl Status {
             Status::Running => Icon::Running,
             Status::Idle => Icon::Idle,
             Status::Error => Icon::Error,
+            Status::Waiting => Icon::Question,
         }
     }
 
@@ -62,6 +66,7 @@ impl Status {
             Status::Running => STATUS_RUNNING,
             Status::Idle => STATUS_IDLE,
             Status::Error => STATUS_ERROR,
+            Status::Waiting => ACCENT,
         }
     }
 }

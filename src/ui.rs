@@ -78,6 +78,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if let Some(dialog) = &app.dialog {
         crate::dialog::render(frame, area, dialog);
     }
+    if let Some(picker) = app.active_picker() {
+        crate::picker::render(frame, area, picker);
+    }
     if let Some(transition) = &app.transition {
         crate::transition::render_overlay(frame, area, transition);
     }

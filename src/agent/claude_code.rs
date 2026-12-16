@@ -11,7 +11,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
 use super::adapter::{AgentAdapter, EventStream};
-use super::event::AgentEvent;
+use super::event::{AgentEvent, questions_from_args};
 
 const CLAUDE_BIN: &str = "claude";
 
@@ -273,6 +273,10 @@ fn map_assistant(value: &Value) -> Vec<AgentEvent> {
                         parent_id: None,
                         name: subagent,
                     });
+                } else if name == "AskUserQuestion" {
+                    let questions = questions_from_args(&id, &args);
+                    events.push(AgentEvent::ToolCall { id, name, args });
+                    events.extend(questions);
                 } else {
                     events.push(AgentEvent::ToolCall { id, name, args });
                 }
@@ -613,5 +617,40 @@ mod tests {
         let mut adapter = ClaudeCodeAdapter::new(None, Some("sess-1".into()));
         assert_eq!(adapter.session_id().as_deref(), Some("sess-1"));
         assert!(adapter.stop().await.is_ok());
+    }
+
+    #[test]
+    fn ask_user_question_maps_single_and_multi() {
+        const ASK: &str = r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_q","name":"AskUserQuestion","input":{"questions":[{"question":"Que base?","header":"DB","multiSelect":false,"options":[{"label":"PG","description":"postgres"},{"label":"SQLite","description":"local"}]},{"question":"Que extras?","header":"Extras","multiSelect":true,"options":[{"label":"A","description":"a"}]}]}}]}}"#;
+        let events = StreamMapper::default().map_line(ASK);
+        assert_eq!(events.len(), 3);
+        assert!(
+            matches!(&events[0], AgentEvent::ToolCall { name, .. } if name == "AskUserQuestion")
+        );
+        match (&events[1], &events[2]) {
+            (
+                AgentEvent::Question {
+                    id: a,
+                    header,
+                    options,
+                    multi_select: false,
+                    ..
+                },
+                AgentEvent::Question {
+                    id: b,
+                    multi_select: true,
+                    question,
+                    ..
+                },
+            ) => {
+                assert_eq!(a, "toolu_q-0");
+                assert_eq!(b, "toolu_q-1");
+                assert_eq!(header, "DB");
+                assert_eq!(options.len(), 2);
+                assert_eq!(options[1].label, "SQLite");
+                assert_eq!(question, "Que extras?");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

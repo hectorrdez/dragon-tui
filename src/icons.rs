@@ -49,11 +49,12 @@ pub enum Icon {
     Collapsed,
     Expanded,
     Dot,
+    Question,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 34] = [
+    pub const ALL: [Icon; 35] = [
         Icon::Running,
         Icon::Idle,
         Icon::Error,
@@ -88,6 +89,7 @@ impl Icon {
         Icon::Collapsed,
         Icon::Expanded,
         Icon::Dot,
+        Icon::Question,
     ];
 
     /// Unicode glyph (width 1).
@@ -127,6 +129,7 @@ impl Icon {
             Icon::Collapsed => "▸",
             Icon::Expanded => "▾",
             Icon::Dot => "·",
+            Icon::Question => "¿",
         }
     }
 
@@ -167,6 +170,7 @@ impl Icon {
             Icon::Collapsed => ">",
             Icon::Expanded => "v",
             Icon::Dot => ".",
+            Icon::Question => "?",
         }
     }
 

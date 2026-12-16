@@ -92,7 +92,8 @@ impl AgentDetail {
     pub fn apply(&mut self, event: &AgentEvent) {
         match event {
             AgentEvent::Thinking(text) => self.reasoning.push_str(text),
-            AgentEvent::Text(_) => {}
+            // Questions are answered through the picker, not shown here.
+            AgentEvent::Text(_) | AgentEvent::Question { .. } => {}
             AgentEvent::ToolCall { id, name, args } => self.tools.push(ToolEntry {
                 id: id.clone(),
                 name: name.clone(),
