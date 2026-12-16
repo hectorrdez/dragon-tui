@@ -110,6 +110,9 @@ pub struct App {
     hub: Hub,
     /// Role pool and live sessions of the Enrage instances (feature 023).
     pub interact: Interact,
+    /// Subscription usage monitors (feature 035).
+    pub usage_claude: crate::usage::UsageMonitor,
+    pub usage_codex: crate::usage::UsageMonitor,
 }
 
 impl App {
@@ -153,6 +156,28 @@ impl App {
             streaming: HashSet::new(),
             hub,
             interact: Interact::with_real_adapters(),
+            usage_claude: crate::usage::UsageMonitor::start(
+                std::sync::Arc::new(crate::usage::ClaudeCodeUsageSource::new()),
+                crate::usage::REFRESH_INTERVAL,
+            ),
+            usage_codex: crate::usage::UsageMonitor::start(
+                std::sync::Arc::new(crate::usage::CodexUsageSource::new()),
+                crate::usage::REFRESH_INTERVAL,
+            ),
+        }
+    }
+
+    /// Usage of the active conversation's agent; `None` unless it is subscription-based.
+    pub fn active_usage(&self) -> Option<crate::usage::UsageSnapshot> {
+        let id = self.active.as_ref()?;
+        let agent = &self.conversations.iter().find(|c| &c.id == id)?.agent;
+        if !crate::usage::is_subscription_agent(agent) {
+            return None;
+        }
+        if crate::usage::is_codex_agent(agent) {
+            self.usage_codex.snapshot()
+        } else {
+            self.usage_claude.snapshot()
         }
     }
 

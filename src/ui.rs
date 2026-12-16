@@ -72,6 +72,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         app.notice.as_deref(),
         &hints,
         app.agents.agents.len(),
+        app.active_usage().as_ref(),
     );
 
     if let Some(dialog) = &app.dialog {
@@ -104,6 +105,7 @@ fn render_status_bar(
     notice: Option<&str>,
     hints: &str,
     agent_count: usize,
+    usage: Option<&crate::usage::UsageSnapshot>,
 ) {
     frame.render_widget(Block::new().style(theme::status_bar_style()), area);
 
@@ -136,8 +138,30 @@ fn render_status_bar(
     ])
     .areas(area);
     frame.render_widget(Paragraph::new(left.clone()), area);
-    if left.width() as u16 + right_width <= area.width {
+    let left_w = left.width() as u16;
+    let info_fits = left_w + right_width <= area.width;
+    // Usage bar goes next to the app info; if it does not fit there, it replaces the info.
+    let placed = usage.and_then(|u| {
+        let candidates = [(info_fits, right_area.x), (true, area.right())];
+        candidates.iter().find_map(|&(allowed, end)| {
+            let free = Rect::new(
+                area.x + left_w,
+                area.y,
+                end.saturating_sub(area.x + left_w + 1),
+                area.height,
+            );
+            [crate::usage::BAR_WIDTH, 5, 0]
+                .into_iter()
+                .find(|&b| allowed && crate::usage::width(u, b) <= free.width)
+                .map(|b| (u, free, b, end == right_area.x))
+        })
+    });
+    let show_info = info_fits && placed.is_none_or(|(_, _, _, beside)| beside);
+    if show_info {
         frame.render_widget(Paragraph::new(right), right_area);
+    }
+    if let Some((u, free, b, _)) = placed {
+        crate::usage::render_bar_width(frame, free, u, b);
     }
 }
 
@@ -779,5 +803,60 @@ mod tests {
         for icon in Icon::ALL {
             assert!(!welcome.contains(icon.unicode()), "{icon:?} leaked");
         }
+    }
+    fn usage_app(agent: &str) -> App {
+        use crate::usage::{UsageMonitor, UsageSnapshot, UsageWindow};
+        let snap = UsageSnapshot {
+            windows: vec![
+                UsageWindow {
+                    label: "5h".into(),
+                    percent: 40.0,
+                    resets_in: Some(std::time::Duration::from_secs(7800)),
+                },
+                UsageWindow {
+                    label: "7d".into(),
+                    percent: 85.0,
+                    resets_in: Some(std::time::Duration::from_secs(13 * 3600)),
+                },
+            ],
+        };
+        let mut app = App::new();
+        app.usage_claude = UsageMonitor::fixed(Some(snap.clone()));
+        app.usage_codex = UsageMonitor::fixed(Some(snap));
+        app.conversations = vec![conv("1", "Principal", agent)];
+        app.active = Some("1".into());
+        app
+    }
+
+    fn last_row(app: &App) -> String {
+        let buffer = render(app);
+        (0..WIDTH)
+            .map(|x| buffer[(x, HEIGHT - 1)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn usage_bar_only_for_subscription_agents() {
+        for agent in ["claude-code", "codex"] {
+            let row = last_row(&usage_app(agent));
+            assert!(
+                row.contains("40%") && row.contains("85%"),
+                "{agent}: {row:?}"
+            );
+        }
+        for agent in ["strata", "opencode", "pi"] {
+            let row = last_row(&usage_app(agent));
+            assert!(!row.contains("85%"), "{agent}: {row:?}");
+        }
+    }
+
+    #[test]
+    fn usage_bar_hidden_without_data_or_active_conversation() {
+        let mut app = usage_app("claude-code");
+        app.usage_claude = crate::usage::UsageMonitor::fixed(None);
+        assert!(!last_row(&app).contains('%'));
+        let mut app = usage_app("claude-code");
+        app.active = None;
+        assert!(!last_row(&app).contains("85%"));
     }
 }

@@ -25,6 +25,7 @@ mod theme;
 #[allow(dead_code)]
 mod transition;
 mod ui;
+mod usage;
 
 use std::io::{self, Stdout};
 use std::time::Duration;
