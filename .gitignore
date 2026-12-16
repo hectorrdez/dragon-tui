@@ -8,3 +8,4 @@
 .claude/tmp/
 .claude/local.log
 .claude/local.lock
+.claude/sonar.token
