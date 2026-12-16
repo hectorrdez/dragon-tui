@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -95,13 +96,14 @@ impl AgentAdapter for ClaudeCodeAdapter {
         let session = Arc::clone(&self.session_id);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut mapper = StreamMapper::default();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(id) = session_id_of(&line)
                     && let Ok(mut slot) = session.lock()
                 {
                     *slot = Some(id);
                 }
-                for event in map_line(&line) {
+                for event in mapper.map_line(&line) {
                     if tx.send(event).is_err() {
                         return;
                     }
@@ -124,16 +126,70 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 }
 
-/// Maps one stream-json line to zero or more events. Malformed or unknown lines yield nothing.
-pub fn map_line(line: &str) -> Vec<AgentEvent> {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return Vec::new();
-    };
-    match str_field(&value, "type") {
-        Some("assistant") => map_assistant(&value),
-        Some("user") => map_user(&value),
-        Some("result") => usage_event(value.get("usage")).into_iter().collect(),
-        _ => Vec::new(),
+/// Turns the stream-json lines of one CLI turn into events. Keep one mapper per stream:
+/// it remembers which assistant messages already reported usage.
+///
+/// Usage accounting (a single source per turn):
+/// - Verbose stream-json repeats an assistant message (same `message.id`) on every
+///   content block, each line carrying the same usage. Usage is tracked per message id
+///   as the largest value seen, and only the growth is emitted: repeats add nothing,
+///   and a later larger value (streaming output tokens) adds just the difference.
+/// - The final `result` line carries the turn total. It is used only when no assistant
+///   line reported usage, so it never double counts the per-message values.
+/// - Input tokens include cache creation and cache read tokens.
+#[derive(Default)]
+pub struct StreamMapper {
+    /// Largest usage seen so far, per assistant `message.id`.
+    per_message: HashMap<String, Totals>,
+    saw_message_usage: bool,
+}
+
+impl StreamMapper {
+    /// Maps one stream-json line to zero or more events. Malformed or unknown lines yield nothing.
+    pub fn map_line(&mut self, line: &str) -> Vec<AgentEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        match str_field(&value, "type") {
+            Some("assistant") => {
+                let mut events = map_assistant(&value);
+                let message = value.get("message").unwrap_or(&Value::Null);
+                events.extend(self.message_usage(message));
+                events
+            }
+            Some("user") => map_user(&value),
+            Some("result") => self.result_usage(&value),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Usage growth for an assistant message. Lines without a message id cannot be
+    /// deduplicated, so their usage is reported as-is.
+    fn message_usage(&mut self, message: &Value) -> Option<AgentEvent> {
+        let totals = usage_totals(message.get("usage"))?;
+        self.saw_message_usage = true;
+        let Some(id) = str_field(message, "id") else {
+            return Some(usage_event(totals));
+        };
+        let seen = self.per_message.entry(id.to_string()).or_default();
+        let delta = Totals {
+            input: totals.input.saturating_sub(seen.input),
+            output: totals.output.saturating_sub(seen.output),
+        };
+        seen.input = seen.input.max(totals.input);
+        seen.output = seen.output.max(totals.output);
+        (delta != Totals::default()).then(|| usage_event(delta))
+    }
+
+    /// The turn total, used only when no assistant message carried usage.
+    fn result_usage(&self, value: &Value) -> Vec<AgentEvent> {
+        if self.saw_message_usage {
+            return Vec::new();
+        }
+        usage_totals(value.get("usage"))
+            .map(usage_event)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -196,7 +252,6 @@ fn map_assistant(value: &Value) -> Vec<AgentEvent> {
             _ => {}
         }
     }
-    events.extend(usage_event(message.get("usage")));
     events
 }
 
@@ -218,15 +273,32 @@ fn map_user(value: &Value) -> Vec<AgentEvent> {
         .collect()
 }
 
-fn usage_event(usage: Option<&Value>) -> Option<AgentEvent> {
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Totals {
+    input: u64,
+    output: u64,
+}
+
+/// Reads a `usage` object. Cache creation and cache read tokens count as input.
+fn usage_totals(usage: Option<&Value>) -> Option<Totals> {
     let usage = usage?;
-    let input = usage.get("input_tokens").and_then(Value::as_u64);
-    let output = usage.get("output_tokens").and_then(Value::as_u64);
+    let field = |key: &str| usage.get(key).and_then(Value::as_u64);
+    let input = field("input_tokens");
+    let output = field("output_tokens");
     input.or(output)?;
-    Some(AgentEvent::Usage {
-        input_tokens: input.unwrap_or(0),
-        output_tokens: output.unwrap_or(0),
+    let cache = field("cache_creation_input_tokens").unwrap_or(0)
+        + field("cache_read_input_tokens").unwrap_or(0);
+    Some(Totals {
+        input: input.unwrap_or(0).saturating_add(cache),
+        output: output.unwrap_or(0),
     })
+}
+
+fn usage_event(totals: Totals) -> AgentEvent {
+    AgentEvent::Usage {
+        input_tokens: totals.input,
+        output_tokens: totals.output,
+    }
 }
 
 fn is_subagent_tool(name: &str) -> bool {
@@ -260,6 +332,22 @@ fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Single-line mapping with a fresh mapper.
+    fn map_line(line: &str) -> Vec<AgentEvent> {
+        StreamMapper::default().map_line(line)
+    }
+
+    /// Total (input, output) of all Usage events in `events`.
+    fn usage_sum(events: &[AgentEvent]) -> (u64, u64) {
+        events.iter().fold((0, 0), |(i, o), event| match event {
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => (i + input_tokens, o + output_tokens),
+            _ => (i, o),
+        })
+    }
 
     const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"C:\\proj","session_id":"sess-1","tools":["Bash"],"model":"claude-sonnet-5-5"}"#;
     const THINKING: &str = r#"{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"plan the listing","signature":"sig"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":0,"output_tokens":1}},"session_id":"sess-1"}"#;
@@ -354,13 +442,79 @@ mod tests {
     }
 
     #[test]
-    fn maps_result_usage() {
+    fn maps_result_usage_with_cache_tokens_as_input() {
         assert_eq!(
             map_line(RESULT),
             vec![AgentEvent::Usage {
-                input_tokens: 2,
+                input_tokens: 2 + 41978,
                 output_tokens: 13,
             }]
+        );
+    }
+
+    #[test]
+    fn repeated_lines_of_one_message_count_usage_once() {
+        // Same message.id on two content blocks, identical usage on both lines.
+        const BLOCK_A: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
+        const BLOCK_B: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"thinking","thinking":"b"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
+        let mut mapper = StreamMapper::default();
+        let mut events = mapper.map_line(BLOCK_A);
+        events.extend(mapper.map_line(BLOCK_B));
+        assert_eq!(usage_sum(&events), (35, 7));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::Usage { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn growing_message_usage_adds_only_the_difference() {
+        const EARLY: &str = r#"{"type":"assistant","message":{"id":"msg_4","content":[{"type":"text","text":"x"}],"usage":{"input_tokens":3,"output_tokens":4}}}"#;
+        const LATE: &str = r#"{"type":"assistant","message":{"id":"msg_4","content":[{"type":"text","text":"x"}],"usage":{"input_tokens":3,"output_tokens":9}}}"#;
+        let mut mapper = StreamMapper::default();
+        let mut events = mapper.map_line(EARLY);
+        events.extend(mapper.map_line(LATE));
+        assert_eq!(usage_sum(&events), (3, 9));
+    }
+
+    #[test]
+    fn two_message_ids_count_twice() {
+        const OTHER: &str = r#"{"type":"assistant","message":{"id":"msg_7","content":[{"type":"text","text":"o"}],"usage":{"input_tokens":6,"output_tokens":8}},"session_id":"s"}"#;
+        let mut mapper = StreamMapper::default();
+        let mut events = mapper.map_line(TEXT); // msg_1: input 2, output 4
+        events.extend(mapper.map_line(TOOL_USE)); // msg_2: no usage, nothing
+        events.extend(mapper.map_line(OTHER)); // msg_7: input 6, output 8
+        assert_eq!(usage_sum(&events), (8, 12));
+        let usage_events = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Usage { .. }))
+            .count();
+        assert_eq!(usage_events, 2);
+    }
+
+    #[test]
+    fn result_after_assistant_usage_does_not_double_count() {
+        let mut mapper = StreamMapper::default();
+        let events = mapper.map_line(TEXT);
+        assert_eq!(usage_sum(&events), (2, 4));
+        assert!(mapper.map_line(RESULT).is_empty());
+    }
+
+    #[test]
+    fn cache_tokens_count_as_input() {
+        const CACHED: &str = r#"{"type":"assistant","message":{"id":"msg_5","content":[{"type":"text","text":"c"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":20,"cache_read_input_tokens":100,"output_tokens":6}}}"#;
+        assert_eq!(
+            map_line(CACHED),
+            vec![
+                AgentEvent::Text("c".into()),
+                AgentEvent::Usage {
+                    input_tokens: 123,
+                    output_tokens: 6,
+                },
+            ]
         );
     }
 
