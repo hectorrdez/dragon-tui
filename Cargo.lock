@@ -590,6 +590,7 @@ dependencies = [
  "async-trait",
  "crossterm",
  "futures",
+ "image",
  "notify",
  "ratatui",
  "ratatui-image",
@@ -598,6 +599,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "unicode-width",
 ]
 
 [[package]]

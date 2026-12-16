@@ -8,9 +8,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 
+use image::DynamicImage;
 use ratatui::Frame;
-use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -18,6 +21,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph, StatefulWidget};
 use ratatui_image::StatefulImage;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme;
 
@@ -208,9 +212,9 @@ fn keyword_kind(before: &str) -> Option<RefKind> {
     }
 }
 
-/// Where thumbnail bytes come from. Implementations must not block the UI
-/// for long; the real one reads a local directory.
-pub trait ImageSource {
+/// Where thumbnail bytes come from. Runs on a worker thread, so it must be
+/// `Send + Sync`. The real one reads a local directory.
+pub trait ImageSource: Send + Sync {
     fn fetch(&self, r: &StitchRef) -> Option<Vec<u8>>;
 }
 
@@ -224,76 +228,104 @@ impl ImageSource for DirSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThumbState<I> {
+/// Decodes encoded image bytes (PNG or JPEG). Anything else is `None`.
+pub fn decode(bytes: &[u8]) -> Option<DynamicImage> {
+    image::load_from_memory(bytes).ok()
+}
+
+/// Load state of one thumbnail. `Loaded` and `Failed` are final.
+#[derive(Debug, Clone)]
+pub enum ThumbState {
+    /// Fetch and decode are running on a worker thread.
     Pending,
-    Loaded(I),
+    Loaded(DynamicImage),
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Thumbnail<I> {
+pub struct Thumbnail {
     pub reference: StitchRef,
-    pub state: ThumbState<I>,
+    pub state: ThumbState,
+    /// Terminal protocol, built from the loaded image on first draw.
+    protocol: Option<StatefulProtocol>,
 }
 
-/// Thumbnails keyed by [`StitchRef::key`]. Each entry loads at most once:
-/// `Loaded` and `Failed` are final.
-pub struct ThumbCache<I> {
-    entries: HashMap<String, Thumbnail<I>>,
+/// Result sent back by a worker: cache key and the decoded image, if any.
+type Done = (String, Option<DynamicImage>);
+
+/// Thumbnails keyed by [`StitchRef::key`]. Each key loads at most once.
+/// Loading happens on worker threads; call [`ThumbCache::poll`] from the UI
+/// loop to pick up finished loads.
+pub struct ThumbCache {
+    entries: HashMap<String, Thumbnail>,
+    done_tx: Sender<Done>,
+    done_rx: Receiver<Done>,
 }
 
-impl<I> Default for ThumbCache<I> {
+impl Default for ThumbCache {
     fn default() -> Self {
+        let (done_tx, done_rx) = mpsc::channel();
         Self {
             entries: HashMap::new(),
+            done_tx,
+            done_rx,
         }
     }
 }
 
-impl<I> ThumbCache<I> {
+impl ThumbCache {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn get(&self, r: &StitchRef) -> Option<&Thumbnail<I>> {
+    pub fn get(&self, r: &StitchRef) -> Option<&Thumbnail> {
         self.entries.get(&r.key())
     }
 
-    pub fn get_mut(&mut self, r: &StitchRef) -> Option<&mut Thumbnail<I>> {
+    pub fn get_mut(&mut self, r: &StitchRef) -> Option<&mut Thumbnail> {
         self.entries.get_mut(&r.key())
     }
 
-    /// Inserts `Pending` for `r` if missing, then fetches and decodes it
-    /// when still `Pending`. Anything else (`Loaded`, `Failed`) is left alone.
-    pub fn load(
-        &mut self,
-        r: &StitchRef,
-        source: &dyn ImageSource,
-        decode: impl FnOnce(&[u8]) -> Option<I>,
-    ) {
-        let entry = self.entries.entry(r.key()).or_insert_with(|| Thumbnail {
-            reference: r.clone(),
-            state: ThumbState::Pending,
-        });
-        if !matches!(entry.state, ThumbState::Pending) {
+    /// Starts loading `r` on a worker thread unless it is already cached.
+    /// Returns at once; the entry is `Pending` until [`Self::poll`] receives
+    /// the result.
+    pub fn request(&mut self, r: &StitchRef, source: Arc<dyn ImageSource>) {
+        let key = r.key();
+        if self.entries.contains_key(&key) {
             return;
         }
-        entry.state = match source.fetch(r).and_then(|bytes| decode(&bytes)) {
-            Some(image) => ThumbState::Loaded(image),
-            None => ThumbState::Failed,
-        };
+        self.entries.insert(
+            key.clone(),
+            Thumbnail {
+                reference: r.clone(),
+                state: ThumbState::Pending,
+                protocol: None,
+            },
+        );
+        let reference = r.clone();
+        let tx = self.done_tx.clone();
+        thread::spawn(move || {
+            let image = source.fetch(&reference).and_then(|bytes| decode(&bytes));
+            // The receiver only disappears with the cache; nothing to report then.
+            let _ = tx.send((key, image));
+        });
     }
-}
 
-/// A decoded image that can draw itself into a buffer area.
-pub trait ThumbImage {
-    fn draw(&mut self, area: Rect, buf: &mut Buffer);
-}
-
-impl ThumbImage for StatefulProtocol {
-    fn draw(&mut self, area: Rect, buf: &mut Buffer) {
-        StatefulImage::<StatefulProtocol>::default().render(area, buf, self);
+    /// Applies finished background loads. Returns how many entries changed.
+    pub fn poll(&mut self) -> usize {
+        let mut changed = 0;
+        while let Ok((key, image)) = self.done_rx.try_recv() {
+            let Some(thumb) = self.entries.get_mut(&key) else {
+                continue;
+            };
+            if matches!(thumb.state, ThumbState::Pending) {
+                thumb.state = match image {
+                    Some(image) => ThumbState::Loaded(image),
+                    None => ThumbState::Failed,
+                };
+                changed += 1;
+            }
+        }
+        changed
     }
 }
 
@@ -304,23 +336,25 @@ pub enum ImageSupport {
     None,
 }
 
-/// Draws a thumbnail: the image when supported and loaded, otherwise the
-/// bordered fallback box with the title and link.
-pub fn render_thumbnail<I: ThumbImage>(
+/// Draws a thumbnail: the image when the terminal supports it and the load
+/// finished, otherwise the bordered fallback box with title and status/link.
+pub fn render_thumbnail(
     frame: &mut Frame,
     area: Rect,
-    thumb: &mut Thumbnail<I>,
+    thumb: &mut Thumbnail,
     support: &ImageSupport,
 ) {
-    match (support, &mut thumb.state) {
-        (ImageSupport::Native(_), ThumbState::Loaded(image)) => {
-            image.draw(area, frame.buffer_mut());
-        }
-        _ => render_fallback(frame, area, &thumb.reference),
+    if let (ImageSupport::Native(picker), ThumbState::Loaded(image)) = (support, &thumb.state) {
+        let protocol = thumb
+            .protocol
+            .get_or_insert_with(|| picker.new_resize_protocol(image.clone()));
+        StatefulImage::<StatefulProtocol>::default().render(area, frame.buffer_mut(), protocol);
+        return;
     }
+    render_fallback(frame, area, &thumb.reference, &thumb.state);
 }
 
-fn render_fallback(frame: &mut Frame, area: Rect, r: &StitchRef) {
+fn render_fallback(frame: &mut Frame, area: Rect, r: &StitchRef, state: &ThumbState) {
     let inner_width = area.width.saturating_sub(2) as usize;
     let block = Block::bordered()
         .border_type(BorderType::Plain)
@@ -328,7 +362,11 @@ fn render_fallback(frame: &mut Frame, area: Rect, r: &StitchRef) {
         .title_style(Style::new().fg(theme::TEXT))
         .border_style(Style::new().fg(theme::border_color(false)))
         .style(Style::new().bg(theme::PANEL_BG).fg(theme::TEXT));
-    let shown = r.link.clone().or_else(|| r.id.clone()).unwrap_or_default();
+    let shown = match state {
+        ThumbState::Pending => "Cargando…".to_string(),
+        ThumbState::Failed => "Miniatura no disponible".to_string(),
+        ThumbState::Loaded(_) => r.link.clone().or_else(|| r.id.clone()).unwrap_or_default(),
+    };
     let line = Line::from(Span::styled(
         truncate(&shown, inner_width),
         Style::new().fg(theme::TEXT_SECONDARY),
@@ -336,15 +374,26 @@ fn render_fallback(frame: &mut Frame, area: Rect, r: &StitchRef) {
     frame.render_widget(Paragraph::new(line).block(block), area);
 }
 
-/// Cuts `text` to `width` characters, ending with `…` when shortened.
+/// Cuts `text` to `width` terminal columns, ending with `…` when shortened.
+/// Wide characters count as two columns and are never split.
 fn truncate(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
+    if text.width() <= width {
         return text.to_string();
     }
     if width == 0 {
         return String::new();
     }
-    let mut out: String = text.chars().take(width - 1).collect();
+    let budget = width - 1;
+    let mut used = 0;
+    let mut out = String::new();
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
     out.push('…');
     out
 }
@@ -352,12 +401,15 @@ fn truncate(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ImageFormat, Rgba, RgbaImage};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use std::cell::Cell;
+    use ratatui::buffer::Buffer;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     const ID: &str = "7b29f9118529466283748adc659fbfd4";
-    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
     fn ids(text: &str) -> Vec<Option<String>> {
         extract_refs(text).into_iter().map(|r| r.id).collect()
@@ -442,106 +494,57 @@ mod tests {
     }
 
     #[test]
-    fn fallback_box_shows_title_and_link() {
-        let mut thumb: Thumbnail<FakeImage> = Thumbnail {
-            reference: StitchRef {
-                kind: RefKind::Screen,
-                id: Some(ID.to_string()),
-                link: Some(format!("https://stitch.withgoogle.com/screens/{ID}")),
-            },
-            state: ThumbState::Loaded(FakeImage),
-        };
-        let mut terminal = Terminal::new(TestBackend::new(100, 4)).unwrap();
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                render_thumbnail(frame, area, &mut thumb, &ImageSupport::None);
-            })
-            .unwrap();
-        let text = buffer_text(terminal.backend().buffer());
-        assert!(text.contains(&format!("Pantalla de Stitch {ID}")), "{text}");
-        assert!(
-            text.contains(&format!("https://stitch.withgoogle.com/screens/{ID}")),
-            "{text}"
-        );
-        assert!(!text.contains("IMG"));
+    fn decode_accepts_real_png_and_rejects_garbage() {
+        let image = decode(&png_bytes(3, 2)).expect("png decodes");
+        assert_eq!((image.width(), image.height()), (3, 2));
+        assert!(decode(b"not an image").is_none());
     }
 
     #[test]
-    fn fallback_truncates_to_box_width() {
-        let mut thumb: Thumbnail<FakeImage> = Thumbnail {
-            reference: StitchRef {
-                kind: RefKind::Screen,
-                id: Some(ID.to_string()),
-                link: None,
-            },
-            state: ThumbState::Pending,
-        };
-        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                render_thumbnail(frame, area, &mut thumb, &ImageSupport::None);
-            })
-            .unwrap();
-        let text = buffer_text(terminal.backend().buffer());
-        assert!(text.contains('…'), "{text}");
-        assert!(!text.contains(ID));
-    }
-
-    #[test]
-    fn image_is_drawn_when_terminal_supports_it() {
-        let mut thumb = Thumbnail {
-            reference: StitchRef {
-                kind: RefKind::Screen,
-                id: Some(ID.to_string()),
-                link: None,
-            },
-            state: ThumbState::Loaded(FakeImage),
-        };
-        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                let support = ImageSupport::Native(Picker::halfblocks());
-                render_thumbnail(frame, area, &mut thumb, &support);
-            })
-            .unwrap();
-        let text = buffer_text(terminal.backend().buffer());
-        assert!(text.contains("IMG"), "{text}");
-        assert!(!text.contains("Pantalla"));
-    }
-
-    #[test]
-    fn cache_moves_pending_to_loaded_and_stops_refetching() {
-        let source = FakeSource::new(Some(PNG_MAGIC.to_vec()));
+    fn cache_goes_pending_then_loaded_and_fetches_once() {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(CountingSource {
+            bytes: Some(png_bytes(4, 4)),
+            fetches: fetches.clone(),
+        });
         let r = screen_ref();
         let mut cache = ThumbCache::new();
         assert!(cache.get(&r).is_none());
 
-        cache.load(&r, &source, decode_png);
+        cache.request(&r, source.clone());
+        assert!(matches!(cache.get(&r).unwrap().state, ThumbState::Pending));
+
+        settle(&mut cache, &r);
         assert!(matches!(
             cache.get(&r).unwrap().state,
             ThumbState::Loaded(_)
         ));
 
-        cache.load(&r, &source, decode_png);
-        assert_eq!(source.calls.get(), 1);
+        cache.request(&r, source);
+        settle(&mut cache, &r);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn cache_marks_missing_or_undecodable_as_failed() {
         let r = screen_ref();
 
-        let missing = FakeSource::new(None);
         let mut cache = ThumbCache::new();
-        cache.load(&r, &missing, decode_png);
-        assert_eq!(cache.get(&r).unwrap().state, ThumbState::Failed);
+        cache.request(&r, Arc::new(CountingSource::new(None)));
+        settle(&mut cache, &r);
+        assert!(matches!(cache.get(&r).unwrap().state, ThumbState::Failed));
 
-        let garbage = FakeSource::new(Some(b"not an image".to_vec()));
         let mut cache = ThumbCache::new();
-        cache.load(&r, &garbage, decode_png);
-        assert_eq!(cache.get(&r).unwrap().state, ThumbState::Failed);
+        let garbage = CountingSource::new(Some(b"not an image".to_vec()));
+        cache.request(&r, Arc::new(garbage));
+        settle(&mut cache, &r);
+        assert!(matches!(cache.get(&r).unwrap().state, ThumbState::Failed));
+    }
+
+    #[test]
+    fn poll_without_requests_changes_nothing() {
+        let mut cache = ThumbCache::new();
+        assert_eq!(cache.poll(), 0);
     }
 
     #[test]
@@ -558,39 +561,150 @@ mod tests {
         );
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    struct FakeImage;
-
-    impl ThumbImage for FakeImage {
-        fn draw(&mut self, area: Rect, buf: &mut Buffer) {
-            buf.set_string(area.x, area.y, "IMG", Style::default());
-        }
+    #[test]
+    fn fallback_box_shows_title_and_link() {
+        let mut thumb = loaded_thumb();
+        thumb.reference.link = Some(format!("https://stitch.withgoogle.com/screens/{ID}"));
+        let text = draw(&mut thumb, &ImageSupport::None, 100, 4);
+        assert!(text.contains(&format!("Pantalla de Stitch {ID}")), "{text}");
+        assert!(
+            text.contains(&format!("https://stitch.withgoogle.com/screens/{ID}")),
+            "{text}"
+        );
     }
 
-    /// Serves fixed bytes and counts calls. No I/O.
-    struct FakeSource {
+    #[test]
+    fn pending_and_failed_show_status_in_fallback() {
+        let mut thumb = pending_thumb();
+        let text = draw(
+            &mut thumb,
+            &ImageSupport::Native(Picker::halfblocks()),
+            60,
+            4,
+        );
+        assert!(text.contains("Cargando"), "{text}");
+
+        thumb.state = ThumbState::Failed;
+        let text = draw(
+            &mut thumb,
+            &ImageSupport::Native(Picker::halfblocks()),
+            60,
+            4,
+        );
+        assert!(text.contains("no disponible"), "{text}");
+    }
+
+    #[test]
+    fn fallback_truncates_to_box_width() {
+        let mut thumb = pending_thumb();
+        let text = draw(&mut thumb, &ImageSupport::None, 20, 3);
+        assert!(text.contains('…'), "{text}");
+        assert!(!text.contains(ID));
+    }
+
+    #[test]
+    fn image_is_drawn_when_terminal_supports_it() {
+        let mut thumb = loaded_thumb();
+        let text = draw(
+            &mut thumb,
+            &ImageSupport::Native(Picker::halfblocks()),
+            20,
+            3,
+        );
+        assert!(!text.contains("Pantalla"), "{text}");
+        assert!(text.chars().any(|c| !c.is_whitespace()), "{text}");
+        assert!(thumb.protocol.is_some());
+    }
+
+    #[test]
+    fn truncate_counts_display_columns_not_chars() {
+        // "ab" = 2 cols, each CJK char = 2 cols: 4 + 2 chars would be 8 cols.
+        let cut = truncate("ab漢字cd", 5);
+        assert_eq!(cut, "ab漢…");
+        assert_eq!(cut.width(), 5);
+
+        let cut = truncate("漢字漢字", 3);
+        assert_eq!(cut, "漢…");
+        assert_eq!(cut.width(), 3);
+
+        assert_eq!(truncate("corto", 10), "corto");
+        assert_eq!(truncate("largo", 0), "");
+    }
+
+    /// Serves fixed bytes and counts fetches. No I/O.
+    struct CountingSource {
         bytes: Option<Vec<u8>>,
-        calls: Cell<usize>,
+        fetches: Arc<AtomicUsize>,
     }
 
-    impl FakeSource {
+    impl CountingSource {
         fn new(bytes: Option<Vec<u8>>) -> Self {
             Self {
                 bytes,
-                calls: Cell::new(0),
+                fetches: Arc::new(AtomicUsize::new(0)),
             }
         }
     }
 
-    impl ImageSource for FakeSource {
+    impl ImageSource for CountingSource {
         fn fetch(&self, _r: &StitchRef) -> Option<Vec<u8>> {
-            self.calls.set(self.calls.get() + 1);
+            self.fetches.fetch_add(1, Ordering::SeqCst);
             self.bytes.clone()
         }
     }
 
-    fn decode_png(bytes: &[u8]) -> Option<FakeImage> {
-        bytes.starts_with(PNG_MAGIC).then_some(FakeImage)
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            width,
+            height,
+            Rgba([200, 30, 30, 255]),
+        ));
+        let mut out = Cursor::new(Vec::new());
+        image
+            .write_to(&mut out, ImageFormat::Png)
+            .expect("encode png");
+        out.into_inner()
+    }
+
+    /// Polls the cache until `r` leaves `Pending`. Bounded: panics on timeout.
+    fn settle(cache: &mut ThumbCache, r: &StitchRef) {
+        for _ in 0..1000 {
+            cache.poll();
+            if !matches!(cache.get(r).unwrap().state, ThumbState::Pending) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("thumbnail still pending after timeout");
+    }
+
+    fn loaded_thumb() -> Thumbnail {
+        let image = decode(&png_bytes(4, 4)).expect("png decodes");
+        Thumbnail {
+            reference: screen_ref(),
+            state: ThumbState::Loaded(image),
+            protocol: None,
+        }
+    }
+
+    fn pending_thumb() -> Thumbnail {
+        Thumbnail {
+            reference: screen_ref(),
+            state: ThumbState::Pending,
+            protocol: None,
+        }
+    }
+
+    /// Renders `thumb` into a test terminal and returns the buffer as text.
+    fn draw(thumb: &mut Thumbnail, support: &ImageSupport, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_thumbnail(frame, area, thumb, support);
+            })
+            .unwrap();
+        buffer_text(terminal.backend().buffer())
     }
 
     fn screen_ref() -> StitchRef {
