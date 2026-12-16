@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod agent;
 mod app;
+mod confirm;
 mod dialog;
 mod enrage;
 #[allow(dead_code)]
@@ -86,6 +87,8 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
                 }
                 _ => {}
             }
+        } else {
+            app.tick_lifecycle();
         }
         app.tick_transition();
 

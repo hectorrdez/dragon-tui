@@ -116,6 +116,18 @@ impl AgentDetail {
                         is_error: *is_error,
                     });
                 }
+                // The result of the tool that spawned a subagent ends it.
+                if let Some(node) = self
+                    .subagents
+                    .iter_mut()
+                    .find(|n| n.id == *id && n.status == Status::Running)
+                {
+                    node.status = if *is_error {
+                        Status::Error
+                    } else {
+                        Status::Idle
+                    };
+                }
             }
             AgentEvent::Usage {
                 input_tokens,
@@ -123,6 +135,15 @@ impl AgentDetail {
             } => {
                 self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
                 self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
+            }
+            AgentEvent::SubagentEnd { id } => {
+                if let Some(node) = self
+                    .subagents
+                    .iter_mut()
+                    .find(|n| n.id == *id && n.status == Status::Running)
+                {
+                    node.status = Status::Idle;
+                }
             }
             AgentEvent::SubagentSpawn {
                 id,

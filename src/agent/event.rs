@@ -23,6 +23,11 @@ pub enum AgentEvent {
         parent_id: Option<String>,
         name: String,
     },
+    /// A subagent finished. Emitted by adapters that know (Claude Code, when the
+    /// `tool_result` of the spawning tool arrives). Old JSONL never contains it.
+    SubagentEnd {
+        id: String,
+    },
     /// A structured question with selectable options (Claude Code `AskUserQuestion`,
     /// opencode `question`). Old JSONL files simply never contain this variant.
     Question {
@@ -142,6 +147,11 @@ mod tests {
             parent_id: Some("c1".into()),
             name: "worker".into(),
         });
+    }
+
+    #[test]
+    fn subagent_end_round_trip() {
+        round_trip(&AgentEvent::SubagentEnd { id: "s1".into() });
     }
 
     fn sample_question() -> AgentEvent {

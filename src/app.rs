@@ -16,6 +16,9 @@ use crate::picker::{Picker, PickerQuestion, PickerResult};
 use crate::theme::Status;
 use crate::ui;
 
+mod lifecycle;
+
+use crate::confirm::ConfirmModal;
 use crate::dialog::{DialogResult, NewConversationDialog};
 use crate::session::store::{SessionMeta, SessionStore};
 
@@ -117,6 +120,10 @@ pub struct App {
     /// Subscription usage monitors (feature 035).
     pub usage_claude: crate::usage::UsageMonitor,
     pub usage_codex: crate::usage::UsageMonitor,
+    /// Yes/No modal for destructive actions (feature 037); takes every key while open.
+    pub confirm: Option<ConfirmModal>,
+    /// Sessions whose adapter was closed; their late live events are dropped.
+    closed: HashSet<String>,
 }
 
 impl App {
@@ -161,6 +168,8 @@ impl App {
             hub,
             pickers: HashMap::new(),
             interact: Interact::with_real_adapters(),
+            confirm: None,
+            closed: HashSet::new(),
             usage_claude: crate::usage::UsageMonitor::start(
                 std::sync::Arc::new(crate::usage::ClaudeCodeUsageSource::new()),
                 crate::usage::REFRESH_INTERVAL,
@@ -199,6 +208,9 @@ impl App {
     }
 
     fn on_live(&mut self, session_id: &str, msg: LiveMsg) {
+        if self.closed.contains(session_id) {
+            return;
+        }
         match msg {
             LiveMsg::Event(event) => {
                 if let Err(err) = self.store().append(session_id, &event) {
@@ -285,6 +297,8 @@ impl App {
                 }
             }
             self.streaming.remove(&meta.id);
+            // Subagents of a replayed history are long gone.
+            self.agents.clear_children(&meta.id);
         }
     }
 
@@ -475,6 +489,11 @@ impl App {
             return;
         }
 
+        if self.confirm.is_some() {
+            self.on_confirm_key(key);
+            return;
+        }
+
         if let Some(dialog) = self.dialog.as_mut() {
             match dialog.handle_key(key) {
                 DialogResult::Pending => {}
@@ -525,6 +544,10 @@ impl App {
         }
         if self.enrage_active {
             self.on_enrage_key(key);
+            return;
+        }
+
+        if self.on_lifecycle_key(key) {
             return;
         }
 
@@ -640,7 +663,10 @@ impl App {
     /// Left click inside the Agents panel selects the row under the cursor and
     /// focuses the panel. `screen` is the full terminal area.
     pub fn on_mouse(&mut self, mouse: MouseEvent, screen: Rect) {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left)
+            || self.confirm.is_some()
+            || self.dialog.is_some()
+        {
             return;
         }
         let (columns, _) = ui::layout(screen);
@@ -648,12 +674,10 @@ impl App {
             self.on_enrage_click(mouse, columns);
             return;
         }
-        if self
-            .agents
-            .handle_click(columns[2], mouse.column, mouse.row)
-        {
-            self.focus = Focus::Agents;
+        if self.settings.is_some() || self.open_detail.is_some() {
+            return;
         }
+        self.on_lifecycle_click(mouse, columns);
     }
 
     /// Left click in Enrage: focuses the pipeline or role panel and selects the clicked instance.
@@ -724,6 +748,8 @@ impl App {
         });
         self.scroll = 0;
         self.streaming.remove(&meta.id);
+        self.closed.remove(&meta.id);
+        self.restore_agent_row(meta);
         self.notice = None;
         self.set_status(&meta.id, Status::Running);
         if let Err(err) = self.hub.send(meta, text) {
@@ -758,6 +784,8 @@ impl App {
                 app.on_agent_event(&info.id, &event);
             }
         }
+        // Seeded history is old news: no live subagent rows.
+        app.agents.children.clear();
         app
     }
 }

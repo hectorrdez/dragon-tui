@@ -141,6 +141,12 @@ impl Hub {
         Ok(())
     }
 
+    /// Detaches the conversation's adapter: dropping its command channel makes the
+    /// session task stop the adapter. Idempotent; returns whether one was attached.
+    pub fn close(&mut self, session_id: &str) -> bool {
+        self.sessions.remove(session_id).is_some()
+    }
+
     /// Drains pending messages without blocking.
     pub fn poll(&self) -> Vec<(String, LiveMsg)> {
         self.rx.try_iter().collect()

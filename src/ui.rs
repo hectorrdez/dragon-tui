@@ -18,6 +18,12 @@ const TITLE_CHAT: &str = "Chat";
 /// Key hints shown on the bottom bar (groups split by 3 spaces, key first).
 const KEY_HINTS: &str = "Tab foco   Enter enviar   Ctrl+N nueva   F2 ajustes   q salir";
 /// Key hints shown while the agent detail view is open.
+/// Key hints with the conversations list focused.
+const CONVERSATION_KEY_HINTS: &str =
+    "Tab foco   Enter abrir   x cerrar   D eliminar   Ctrl+N nueva   q salir";
+/// Key hints with the agents panel focused.
+const AGENT_KEY_HINTS: &str =
+    "Tab foco   Enter detalle   x cerrar   D eliminar   Ctrl+N nueva   q salir";
 const DETAIL_KEY_HINTS: &str = "Esc volver   Enter expandir";
 
 /// The input box grows with its content up to this many text lines.
@@ -60,11 +66,21 @@ pub fn draw(frame: &mut Frame, app: &App) {
         render_conversations(frame, left, app, app.focus == Focus::Conversations);
         render_chat(frame, center, app, app.focus == Focus::Chat);
         agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
+        let base = match app.focus {
+            Focus::Conversations => CONVERSATION_KEY_HINTS,
+            Focus::Agents => AGENT_KEY_HINTS,
+            Focus::Chat => KEY_HINTS,
+        };
         if app.enrage.is_some() {
-            format!("{KEY_HINTS}   E {MODE_NAME}")
+            format!("{base}   E {MODE_NAME}")
         } else {
-            KEY_HINTS.to_string()
+            base.to_string()
         }
+    };
+    let hints = if app.confirm.is_some() {
+        crate::confirm::KEY_HINTS.to_string()
+    } else {
+        hints
     };
     render_status_bar(
         frame,
@@ -77,6 +93,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if let Some(dialog) = &app.dialog {
         crate::dialog::render(frame, area, dialog);
+    }
+    if let Some(confirm) = &app.confirm {
+        crate::confirm::render(frame, area, confirm);
     }
     if let Some(picker) = app.active_picker() {
         crate::picker::render(frame, area, picker);
@@ -205,10 +224,24 @@ fn render_conversations(frame: &mut Frame, area: Rect, app: &App, focused: bool)
             ),
             Span::styled(meta.title.clone(), title_style),
         ];
-        if active {
+        if app.is_closed(&meta.id) {
+            head.push(Span::styled(
+                format!(" {}", icons::g(Icon::Power)),
+                theme::dim(),
+            ));
+        } else if active {
             head.push(Span::styled(
                 format!(" {}", icons::g(Icon::Running)),
                 Style::new().fg(theme::STATUS_RUNNING),
+            ));
+        }
+        let inner_width = usize::from(area.width.saturating_sub(4));
+        let used = Line::from(head.clone()).width();
+        if selected && inner_width > used + 1 {
+            head.push(Span::raw(" ".repeat(inner_width - used - 1)));
+            head.push(Span::styled(
+                icons::g(Icon::Close),
+                Style::new().fg(theme::STATUS_ERROR),
             ));
         }
         lines.push(Line::from(head).style(row_style));

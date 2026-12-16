@@ -519,9 +519,9 @@ pub fn key_hints(interact: &Interact, selected: bool) -> String {
     if interact.prompt.is_some() {
         " Tab campo   Izq/Der cambiar   Enter crear   Esc cancelar".to_string()
     } else if interact.typing {
-        " Enter enviar   Esc dejar de escribir   Ctrl+X interrumpir".to_string()
+        " Enter enviar   Esc dejar de escribir   Ctrl+X cerrar".to_string()
     } else if selected {
-        " Enter escribir   [ ] ciclar   n nueva   x cerrar   r reanudar   a asignar   Esc/Ctrl+X interrumpir"
+        " Enter escribir   [ ] ciclar   n nueva   Esc/Ctrl+X cerrar   r reanudar   x eliminar   a asignar"
             .to_string()
     } else {
         " Tab foco   n nueva instancia   Esc o E salir".to_string()

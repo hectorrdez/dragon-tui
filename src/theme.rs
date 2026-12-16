@@ -40,6 +40,8 @@ pub enum Status {
     Error,
     /// The agent asked a question and waits for the user's pick.
     Waiting,
+    /// The agent was closed: adapter stopped, row kept (dimmed).
+    Stopped,
 }
 
 impl Status {
@@ -49,6 +51,7 @@ impl Status {
             Status::Idle => "IDLE",
             Status::Error => "ERROR",
             Status::Waiting => "ESPERANDO",
+            Status::Stopped => "STOPPED",
         }
     }
 
@@ -58,6 +61,7 @@ impl Status {
             Status::Idle => Icon::Idle,
             Status::Error => Icon::Error,
             Status::Waiting => Icon::Question,
+            Status::Stopped => Icon::Power,
         }
     }
 
@@ -67,6 +71,7 @@ impl Status {
             Status::Idle => STATUS_IDLE,
             Status::Error => STATUS_ERROR,
             Status::Waiting => ACCENT,
+            Status::Stopped => TEXT_SECONDARY,
         }
     }
 }

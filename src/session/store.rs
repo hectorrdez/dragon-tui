@@ -79,6 +79,26 @@ impl SessionStore {
         Ok((meta, events))
     }
 
+    /// Deletes the JSONL of `id`. Only plain ids (no separators, dots or
+    /// drive prefixes) are accepted so nothing outside the root can be hit.
+    /// Idempotent: a missing file is Ok.
+    pub fn delete(&self, id: &str) -> io::Result<()> {
+        let safe = !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !safe {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("id de sesion no valido: {id}"),
+            ));
+        }
+        match fs::remove_file(self.path(id)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+
     pub fn list(&self) -> io::Result<Vec<SessionMeta>> {
         self.ensure_root()?;
         let mut metas = Vec::new();
@@ -167,6 +187,31 @@ mod tests {
         let ids: Vec<&str> = metas.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["b", "c", "a"]);
 
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn delete_removes_file_and_is_idempotent() {
+        let root = temp_root("delete");
+        let store = SessionStore::new(root.clone());
+        store.create(&meta("s1", 1)).expect("create");
+        store.delete("s1").expect("delete");
+        assert!(!root.join("s1.jsonl").exists());
+        store.delete("s1").expect("second delete is ok");
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn delete_outside_root_is_rejected() {
+        let root = temp_root("delete-escape");
+        let outside = root.join("victim.jsonl");
+        fs::write(&outside, "x").expect("write");
+        let inner = root.join("inner");
+        let store = SessionStore::new(inner.clone());
+        for bad in ["../victim", "..\\victim", "a/b", "", "C:x", "."] {
+            assert!(store.delete(bad).is_err(), "{bad}");
+        }
+        assert!(outside.exists());
         fs::remove_dir_all(&root).expect("cleanup");
     }
 

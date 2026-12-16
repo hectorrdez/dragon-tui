@@ -9,7 +9,13 @@ use ratatui::widgets::Paragraph;
 
 use crate::agent::event::AgentEvent;
 use crate::icons::{self, Icon};
+use crate::panels::detail::{SubagentNode, subagent_tree};
 use crate::theme::{self, Status};
+
+/// Ticks (50 ms each) a finished subagent stays in the panel before it vanishes.
+pub const SUBAGENT_LINGER_TICKS: u32 = 60;
+/// Width of the click zone of the close button, at the end of an agent's first line.
+const CLOSE_ZONE: u16 = 3;
 
 pub const TITLE: &str = " Agentes ";
 
@@ -41,11 +47,34 @@ impl AgentInfo {
     }
 }
 
+/// A running (or just finished) subagent drawn under its parent agent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChildRow {
+    pub agent_id: String,
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    /// `Running`, `Idle` (done) or `Error`.
+    pub status: Status,
+    /// Ticks left before removal; `Some` once the subagent finished.
+    pub linger: Option<u32>,
+}
+
+/// What a click on the panel hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentHit {
+    pub index: usize,
+    /// The click landed on the close button of the selected row.
+    pub on_close: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentsPanel {
     pub agents: Vec<AgentInfo>,
     /// Index of the highlighted agent. Always 0 when the list is empty.
     pub selected: usize,
+    /// Live subagent rows, in spawn order.
+    pub children: Vec<ChildRow>,
 }
 
 impl AgentsPanel {
@@ -53,6 +82,7 @@ impl AgentsPanel {
         Self {
             agents,
             selected: 0,
+            children: Vec::new(),
         }
     }
 
@@ -79,20 +109,102 @@ impl AgentsPanel {
         self.agents.get(self.selected)
     }
 
-    /// Adds the token counts of a `Usage` event to the agent with `agent_id`.
-    /// Other events, and unknown agents, are ignored.
+    /// Folds one event of `agent_id` into the panel: token counts, and the
+    /// subagent rows (`SubagentSpawn` adds one, a matching `ToolResult` or
+    /// `SubagentEnd` finishes it). Unknown agents and other events are ignored.
     pub fn apply_event(&mut self, agent_id: &str, event: &AgentEvent) {
-        let AgentEvent::Usage {
-            input_tokens,
-            output_tokens,
-        } = event
-        else {
+        if !self.agents.iter().any(|a| a.id == agent_id) {
             return;
-        };
-        if let Some(agent) = self.agents.iter_mut().find(|a| a.id == agent_id) {
-            agent.input_tokens = agent.input_tokens.saturating_add(*input_tokens);
-            agent.output_tokens = agent.output_tokens.saturating_add(*output_tokens);
         }
+        match event {
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                if let Some(agent) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                    agent.input_tokens = agent.input_tokens.saturating_add(*input_tokens);
+                    agent.output_tokens = agent.output_tokens.saturating_add(*output_tokens);
+                }
+            }
+            AgentEvent::SubagentSpawn {
+                id,
+                parent_id,
+                name,
+            } => {
+                if !self
+                    .children
+                    .iter()
+                    .any(|c| c.agent_id == agent_id && c.id == *id)
+                {
+                    self.children.push(ChildRow {
+                        agent_id: agent_id.to_string(),
+                        id: id.clone(),
+                        name: name.clone(),
+                        parent_id: parent_id.clone(),
+                        status: Status::Running,
+                        linger: None,
+                    });
+                }
+            }
+            AgentEvent::ToolResult { id, is_error, .. } => {
+                self.finish_child(agent_id, id, *is_error)
+            }
+            AgentEvent::SubagentEnd { id } => self.finish_child(agent_id, id, false),
+            _ => {}
+        }
+    }
+
+    /// Marks a running subagent done (or failed) and starts its linger countdown.
+    fn finish_child(&mut self, agent_id: &str, id: &str, is_error: bool) {
+        if let Some(child) = self
+            .children
+            .iter_mut()
+            .find(|c| c.agent_id == agent_id && c.id == id && c.linger.is_none())
+        {
+            child.status = if is_error {
+                Status::Error
+            } else {
+                Status::Idle
+            };
+            child.linger = Some(SUBAGENT_LINGER_TICKS);
+        }
+    }
+
+    /// Advances the linger of finished subagents by one tick and drops the expired.
+    /// Returns true when something was removed.
+    pub fn tick(&mut self) -> bool {
+        for child in &mut self.children {
+            if let Some(left) = child.linger.as_mut() {
+                *left = left.saturating_sub(1);
+            }
+        }
+        let before = self.children.len();
+        self.children.retain(|c| c.linger != Some(0));
+        before != self.children.len()
+    }
+
+    /// Drops every subagent row of `agent_id` (used after replaying stored events).
+    pub fn clear_children(&mut self, agent_id: &str) {
+        self.children.retain(|c| c.agent_id != agent_id);
+    }
+
+    /// Removes an agent and its subagent rows. Returns false for an unknown id.
+    pub fn remove_agent(&mut self, id: &str) -> bool {
+        let Some(index) = self.agents.iter().position(|a| a.id == id) else {
+            return false;
+        };
+        self.agents.remove(index);
+        self.clear_children(id);
+        self.selected = self.selected.min(self.agents.len().saturating_sub(1));
+        true
+    }
+
+    /// Terminal rows used by the agent at `index`: its block plus one row per subagent.
+    fn block_rows(&self, index: usize) -> u16 {
+        let count = self.agents.get(index).map_or(0, |a| {
+            self.children.iter().filter(|c| c.agent_id == a.id).count()
+        });
+        ROWS_PER_AGENT.saturating_add(u16::try_from(count).unwrap_or(u16::MAX))
     }
 
     /// Handles Up/Down and j/k. Returns true when the key was consumed.
@@ -108,28 +220,66 @@ impl AgentsPanel {
     /// Selects the row under a left click at (`column`, `row`) inside `area`,
     /// the panel's full rect. Returns true when a row was hit.
     pub fn handle_click(&mut self, area: Rect, column: u16, row: u16) -> bool {
-        match agent_at(area, self.agents.len(), column, row) {
-            Some(index) => {
-                self.selected = index;
+        match self.hit_test(area, column, row) {
+            Some(hit) => {
+                self.selected = hit.index;
                 true
             }
             None => false,
         }
     }
+
+    /// Row (and close button) drawn at (`column`, `row`) when the panel fills `area`.
+    pub fn hit_test(&self, area: Rect, column: u16, row: u16) -> Option<AgentHit> {
+        let inner = theme::panel_block(TITLE, false).inner(area);
+        if !inside(inner, column, row) {
+            return None;
+        }
+        let mut top = 0u16;
+        for index in 0..self.agents.len() {
+            let height = self.block_rows(index);
+            let offset = row - inner.y;
+            if offset < top + height {
+                let on_close = index == self.selected
+                    && offset == top
+                    && column >= inner.right().saturating_sub(CLOSE_ZONE);
+                // The blank separator row belongs to no agent.
+                return (offset < top + height - 1).then_some(AgentHit { index, on_close });
+            }
+            top += height;
+        }
+        None
+    }
 }
 
-/// Index of the agent drawn at (`column`, `row`) when the panel occupies `area`.
-pub fn agent_at(area: Rect, agent_count: usize, column: u16, row: u16) -> Option<usize> {
-    let inner = theme::panel_block(TITLE, false).inner(area);
-    let inside = column >= inner.x
+fn inside(inner: Rect, column: u16, row: u16) -> bool {
+    column >= inner.x
         && column < inner.x + inner.width
         && row >= inner.y
-        && row < inner.y + inner.height;
-    if !inside {
+        && row < inner.y + inner.height
+}
+
+/// Index of the agent drawn at (`column`, `row`) when the panel occupies `area`
+/// and no agent has subagent rows.
+pub fn agent_at(area: Rect, agent_count: usize, column: u16, row: u16) -> Option<usize> {
+    let inner = theme::panel_block(TITLE, false).inner(area);
+    if !inside(inner, column, row) {
         return None;
     }
     let index = usize::from((row - inner.y) / ROWS_PER_AGENT);
     (index < agent_count).then_some(index)
+}
+
+/// Tree prefix (`├─ `, `└─ `, `│  `) with an ASCII fallback.
+fn tree_prefix(prefix: &str) -> String {
+    if icons::ascii_mode() {
+        prefix
+            .replace("├─", "+-")
+            .replace("└─", "`-")
+            .replace('│', "|")
+    } else {
+        prefix.to_string()
+    }
 }
 
 pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool) {
@@ -146,17 +296,29 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
             (Span::raw(" "), Style::new().fg(theme::TEXT), Style::new())
         };
         let kind = icons::agent_icon(&agent.model);
-        lines.push(
-            Line::from(vec![
-                bar,
-                Span::styled(
-                    format!("{} ", icons::g(kind)),
-                    Style::new().fg(theme::ACCENT),
-                ),
-                Span::styled(agent.name.as_str(), name_style.add_modifier(Modifier::BOLD)),
-            ])
-            .style(row_style),
-        );
+        let name_style = if agent.status == Status::Stopped {
+            theme::dim().add_modifier(Modifier::BOLD)
+        } else {
+            name_style
+        };
+        let mut head = vec![
+            bar,
+            Span::styled(
+                format!("{} ", icons::g(kind)),
+                Style::new().fg(theme::ACCENT),
+            ),
+            Span::styled(agent.name.as_str(), name_style.add_modifier(Modifier::BOLD)),
+        ];
+        let inner_width = usize::from(area.width.saturating_sub(4));
+        let used = Line::from(head.clone()).width();
+        if selected && inner_width > used + 1 {
+            head.push(Span::raw(" ".repeat(inner_width - used - 1)));
+            head.push(Span::styled(
+                icons::g(Icon::Close),
+                Style::new().fg(theme::STATUS_ERROR),
+            ));
+        }
+        lines.push(Line::from(head).style(row_style));
         lines.push(
             Line::from(vec![
                 Span::raw(" "),
@@ -180,6 +342,30 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
             ))
             .style(row_style),
         );
+        let nodes: Vec<SubagentNode> = panel
+            .children
+            .iter()
+            .filter(|c| c.agent_id == agent.id)
+            .map(|c| SubagentNode {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                parent_id: c.parent_id.clone(),
+                status: c.status,
+            })
+            .collect();
+        for (prefix, node_index) in subagent_tree(&nodes) {
+            let node = &nodes[node_index];
+            let (glyph, color) = match node.status {
+                Status::Running => (Icon::Running, theme::STATUS_RUNNING),
+                Status::Error => (Icon::Error, theme::STATUS_ERROR),
+                _ => (Icon::Ok, theme::TEXT_SECONDARY),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {}", tree_prefix(&prefix)), theme::dim()),
+                Span::styled(format!("{} ", icons::g(glyph)), Style::new().fg(color)),
+                Span::styled(node.name.clone(), Style::new().fg(theme::TEXT)),
+            ]));
+        }
         lines.push(Line::default());
     }
     if panel.agents.is_empty() {

@@ -170,6 +170,8 @@ pub struct StreamMapper {
     /// Largest usage seen so far, per assistant `message.id`.
     per_message: HashMap<String, Totals>,
     saw_message_usage: bool,
+    /// Ids of the tool_use blocks that spawned a subagent and have not ended yet.
+    open_subagents: std::collections::HashSet<String>,
 }
 
 impl StreamMapper {
@@ -181,11 +183,29 @@ impl StreamMapper {
         match str_field(&value, "type") {
             Some("assistant") => {
                 let mut events = map_assistant(&value);
+                for event in &events {
+                    if let AgentEvent::SubagentSpawn { id, .. } = event {
+                        self.open_subagents.insert(id.clone());
+                    }
+                }
                 let message = value.get("message").unwrap_or(&Value::Null);
                 events.extend(self.message_usage(message));
                 events
             }
-            Some("user") => map_user(&value),
+            Some("user") => {
+                let mut events = Vec::new();
+                for event in map_user(&value) {
+                    let end = match &event {
+                        AgentEvent::ToolResult { id, .. } if self.open_subagents.remove(id) => {
+                            Some(AgentEvent::SubagentEnd { id: id.clone() })
+                        }
+                        _ => None,
+                    };
+                    events.push(event);
+                    events.extend(end);
+                }
+                events
+            }
             Some("result") => self.result_usage(&value),
             _ => Vec::new(),
         }
@@ -485,6 +505,22 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn tool_result_of_a_task_also_emits_subagent_end() {
+        let mut mapper = StreamMapper::default();
+        mapper.map_line(TASK_USE);
+        let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_02","content":"done"}]}}"#;
+        let events = mapper.map_line(result);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1],
+            AgentEvent::SubagentEnd {
+                id: "toolu_02".into()
+            }
+        );
+        assert_eq!(mapper.map_line(result).len(), 1, "only once");
     }
 
     #[test]
