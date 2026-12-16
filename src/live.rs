@@ -199,3 +199,153 @@ async fn run_session(
         let _ = current.stop().await;
     }
 }
+
+/// Real-adapter smoke tests. Run by hand: `cargo test -- --ignored smoke --nocapture`.
+#[cfg(test)]
+mod smoke_tests {
+    use super::*;
+    use crate::session::store::SessionStore;
+    use std::time::{Duration, Instant};
+
+    const PROMPT: &str = "responde solo: ok";
+    const TIMEOUT: Duration = Duration::from_secs(90);
+
+    struct Outcome {
+        events: Vec<AgentEvent>,
+        errors: Vec<String>,
+        persisted: usize,
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("dragon-smoke-{tag}-{nanos}"))
+    }
+
+    fn meta(agent: &str, model: &str, cwd: &str) -> SessionMeta {
+        SessionMeta {
+            id: format!("smoke-{agent}"),
+            title: "smoke".into(),
+            agent: agent.into(),
+            model: model.into(),
+            cwd: cwd.into(),
+            created_at: 1,
+        }
+    }
+
+    /// Sends the prompt and drains until a Text and a Usage event arrived
+    /// (or the timeout). Events are persisted to a temp JSONL store.
+    fn run_smoke(meta: SessionMeta, want_usage: bool) -> Outcome {
+        let root = temp_dir(&meta.agent);
+        let store = SessionStore::new(root.clone());
+        store.create(&meta).expect("create session");
+        let mut hub = Hub::with_real_adapters();
+        hub.send(&meta, PROMPT.to_string()).expect("send");
+
+        let mut events = Vec::new();
+        let mut errors = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < TIMEOUT {
+            for (id, msg) in hub.poll() {
+                assert_eq!(id, meta.id);
+                match msg {
+                    LiveMsg::Event(e) => {
+                        store.append(&id, &e).expect("append");
+                        events.push(e);
+                    }
+                    LiveMsg::Error(e) => errors.push(e),
+                }
+            }
+            let has_text = events.iter().any(|e| matches!(e, AgentEvent::Text(_)));
+            let has_usage = events.iter().any(|e| matches!(e, AgentEvent::Usage { .. }));
+            if !errors.is_empty() || (has_text && (has_usage || !want_usage)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Dropping the hub drops the command senders: the session task stops the adapter.
+        drop(hub);
+        let persisted = store.load(&meta.id).map(|(_, e)| e.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&root);
+        Outcome {
+            events,
+            errors,
+            persisted,
+        }
+    }
+
+    fn check(name: &str, out: &Outcome, want_usage: bool) {
+        println!("[{name}] errors={:?} events={:?}", out.errors, out.events);
+        assert!(out.errors.is_empty(), "{name}: errors {:?}", out.errors);
+        assert!(
+            out.events.iter().any(|e| matches!(e, AgentEvent::Text(_))),
+            "{name}: no Text event"
+        );
+        if want_usage {
+            assert!(
+                out.events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::Usage { .. })),
+                "{name}: no Usage event"
+            );
+        }
+        assert!(out.persisted > 0, "{name}: JSONL has no events");
+    }
+
+    fn server_up() -> bool {
+        let addr = STRATA_BASE_URL.trim_start_matches("http://");
+        addr.parse()
+            .ok()
+            .and_then(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(2)).ok())
+            .is_some()
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke_strata() {
+        if !server_up() {
+            println!("skip: strata not reachable");
+            return;
+        }
+        let out = run_smoke(meta("strata", "", ""), true);
+        check("strata", &out, true);
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke_claude_code() {
+        if resolve_exe("claude").is_none() {
+            println!("skip: claude not installed");
+            return;
+        }
+        let cwd = temp_dir("cwd");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let out = run_smoke(meta("claude-code", "", &cwd.to_string_lossy()), true);
+        let _ = std::fs::remove_dir_all(&cwd);
+        check("claude-code", &out, true);
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke_codex() {
+        if resolve_exe("codex").is_none() {
+            println!("skip: codex not installed");
+            return;
+        }
+        let out = run_smoke(meta("codex", "", ""), false);
+        check("codex", &out, false);
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke_pi() {
+        if resolve_exe("pi").is_none() {
+            println!("skip: pi not installed");
+            return;
+        }
+        let out = run_smoke(meta("pi", "", ""), false);
+        check("pi", &out, false);
+    }
+}
