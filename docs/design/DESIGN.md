@@ -7,6 +7,10 @@ Screens (Stitch screen ids):
 - Detalle de agente: `b9442eaae9c345b885c7035b67c5dfb2`
 - Nueva conversacion (modal): `bccf5dcc78764962b13703cad5dc8264`
 - Ajustes - Adaptadores: `a1f50460dd8f40949c5ff6327220394b`
+- Enrage - pipeline (Refinar/Implementar/Testear/Desplegar + 4 paneles de rol): `5257318bf2ee4ab1bba4515b5ea401e0`
+- Enrage - chat con miniaturas de Stitch (+ fallback sin imagenes): `0d1a82fb657f4cef9bc22baaa959ee00`
+- Enrage - varias instancias por rol e interaccion: `ad2ca5d6bd234d6993fbc9534fb1fc39`
+- Enrage - fotograma de la animacion de transicion: `08dae96cdd5642c98a22d6ad424a756f`
 
 ## Palette (single source for theme.rs)
 | Role | Hex |
