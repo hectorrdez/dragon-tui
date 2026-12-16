@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -5,7 +6,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::actions::{self, Action, Launcher, SavePrompt, SaveResult};
 use crate::agent::event::AgentEvent;
+use crate::blocks::{self, Block, BlockState, HitTarget};
 use crate::enrage::EnrageState;
 use crate::harness::watcher::{HarnessEvent, HarnessWatcher};
 use crate::interact::{self, Interact};
@@ -15,6 +18,7 @@ use crate::panels::detail::AgentDetail;
 use crate::picker::{Picker, PickerQuestion, PickerResult};
 use crate::theme::Status;
 use crate::ui;
+use crate::viewer::Viewer;
 
 mod lifecycle;
 
@@ -68,7 +72,37 @@ pub enum Role {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: Role,
-    pub text: String,
+    pub blocks: Vec<Block>,
+}
+
+impl ChatMessage {
+    /// Message made of a single text block.
+    pub fn new(role: Role, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            blocks: vec![Block::Text(text.into())],
+        }
+    }
+
+    /// Text blocks joined, without tool calls.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// A clickable chat span in screen coordinates, rebuilt on every render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenHit {
+    pub rect: Rect,
+    pub target: HitTarget,
 }
 
 pub struct App {
@@ -120,6 +154,22 @@ pub struct App {
     /// Subscription usage monitors (feature 035).
     pub usage_claude: crate::usage::UsageMonitor,
     pub usage_codex: crate::usage::UsageMonitor,
+    /// Collapse state and focus of the chat blocks (feature 036).
+    pub blocks: BlockState,
+    /// Full-screen viewer opened by the Ver button.
+    pub viewer: Option<Viewer>,
+    /// Folder prompt of the Guardar button.
+    pub save_prompt: Option<SavePrompt>,
+    /// Opens files and copies to the clipboard; fake in tests.
+    pub launcher: Box<dyn Launcher>,
+    /// Default folder of Guardar; `None` = the user's Downloads.
+    pub save_dir: Option<PathBuf>,
+    /// Where agent content is written before opening it.
+    pub temp_dir: PathBuf,
+    /// Clickable chat spans of the last render.
+    pub chat_hits: RefCell<Vec<ScreenHit>>,
+    /// Width and height of the chat message area of the last render.
+    pub chat_view: Cell<(u16, u16)>,
     /// Yes/No modal for destructive actions (feature 037); takes every key while open.
     pub confirm: Option<ConfirmModal>,
     /// Sessions whose adapter was closed; their late live events are dropped.
@@ -178,6 +228,14 @@ impl App {
                 std::sync::Arc::new(crate::usage::CodexUsageSource::new()),
                 crate::usage::REFRESH_INTERVAL,
             ),
+            blocks: BlockState::default(),
+            viewer: None,
+            save_prompt: None,
+            launcher: Box::new(actions::SystemLauncher),
+            save_dir: None,
+            temp_dir: actions::app_temp_dir(),
+            chat_hits: RefCell::new(Vec::new()),
+            chat_view: Cell::new((60, 20)),
         }
     }
 
@@ -217,9 +275,7 @@ impl App {
                     self.notice = Some(format!("no se pudo guardar el evento: {err}"));
                 }
                 self.on_agent_event(session_id, &event);
-                if let AgentEvent::Text(text) = &event {
-                    self.append_agent_text(session_id, text);
-                }
+                self.apply_to_chat(session_id, &event);
                 if let Some(question) = PickerQuestion::from_event(&event) {
                     self.pickers
                         .entry(session_id.to_string())
@@ -261,16 +317,64 @@ impl App {
         }
     }
 
-    /// Streaming `Text` chunks of one turn merge into a single agent message.
-    fn append_agent_text(&mut self, session_id: &str, text: &str) {
+    /// Reflects an agent event in the chat: text chunks of one turn merge into
+    /// a single agent message; tool calls become blocks, their results are
+    /// matched by id.
+    fn apply_to_chat(&mut self, session_id: &str, event: &AgentEvent) {
+        match event {
+            AgentEvent::Text(text) => {
+                self.append_agent_block(session_id, |blocks| match blocks.last_mut() {
+                    Some(Block::Text(t)) => t.push_str(text),
+                    _ => blocks.push(Block::Text(text.clone())),
+                })
+            }
+            AgentEvent::ToolCall { id, name, args } => {
+                self.append_agent_block(session_id, |blocks| {
+                    blocks.push(Block::Tool {
+                        id: id.clone(),
+                        name: name.clone(),
+                        args: args.clone(),
+                        result: None,
+                    })
+                })
+            }
+            AgentEvent::ToolResult {
+                id,
+                output,
+                is_error,
+            } => {
+                let chat = self.chat_mut(session_id);
+                let slot = chat
+                    .iter_mut()
+                    .rev()
+                    .flat_map(|m| m.blocks.iter_mut().rev())
+                    .find_map(|b| match b {
+                        Block::Tool {
+                            id: tid, result, ..
+                        } if tid == id => Some(result),
+                        _ => None,
+                    });
+                if let Some(slot) = slot {
+                    *slot = Some((output.clone(), *is_error));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn append_agent_block(&mut self, session_id: &str, edit: impl FnOnce(&mut Vec<Block>)) {
         let continuing = self.streaming.contains(session_id);
         let chat = self.chat_mut(session_id);
         match chat.last_mut() {
-            Some(last) if continuing && last.role == Role::Agent => last.text.push_str(text),
-            _ => chat.push(ChatMessage {
-                role: Role::Agent,
-                text: text.to_string(),
-            }),
+            Some(last) if continuing && last.role == Role::Agent => edit(&mut last.blocks),
+            _ => {
+                let mut message = ChatMessage {
+                    role: Role::Agent,
+                    blocks: Vec::new(),
+                };
+                edit(&mut message.blocks);
+                chat.push(message);
+            }
         }
         self.streaming.insert(session_id.to_string());
     }
@@ -292,9 +396,7 @@ impl App {
         if let Ok((_, events)) = self.store().load(&meta.id) {
             for event in events {
                 self.on_agent_event(&meta.id, &event);
-                if let AgentEvent::Text(text) = &event {
-                    self.append_agent_text(&meta.id, text);
-                }
+                self.apply_to_chat(&meta.id, &event);
             }
             self.streaming.remove(&meta.id);
             // Subagents of a replayed history are long gone.
@@ -317,6 +419,7 @@ impl App {
         self.messages = self.chats.remove(id).unwrap_or_default();
         self.active = Some(id.to_string());
         self.scroll = 0;
+        self.blocks.focus = None;
         self.ensure_agent(&meta);
     }
 
@@ -506,6 +609,27 @@ impl App {
             return;
         }
 
+        if let Some(viewer) = self.viewer.as_mut() {
+            if viewer.handle_key(key) {
+                self.viewer = None;
+            }
+            return;
+        }
+        if let Some(prompt) = self.save_prompt.as_mut() {
+            match prompt.handle_key(key) {
+                SaveResult::Pending => {}
+                SaveResult::Cancel => self.save_prompt = None,
+                SaveResult::Done(result) => {
+                    self.save_prompt = None;
+                    self.notice = Some(match result {
+                        Ok(path) => format!("guardado: {}", path.display()),
+                        Err(err) => err,
+                    });
+                }
+            }
+            return;
+        }
+
         if let Some(id) = self.active_picker_session() {
             self.on_picker_key(&id, key);
             return;
@@ -677,6 +801,9 @@ impl App {
         if self.settings.is_some() || self.open_detail.is_some() {
             return;
         }
+        if self.on_chat_click(mouse.column, mouse.row) {
+            return;
+        }
         self.on_lifecycle_click(mouse, columns);
     }
 
@@ -699,6 +826,9 @@ impl App {
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
+        if self.on_block_key(key) {
+            return;
+        }
         let newline = key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
@@ -719,6 +849,226 @@ impl App {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE_LINES),
             _ => {}
         }
+    }
+
+    /// Session id used in block keys.
+    fn session_key(&self) -> String {
+        self.active.clone().unwrap_or_default()
+    }
+
+    /// Working directory of the active session; the process cwd without one.
+    pub fn session_cwd(&self) -> PathBuf {
+        self.active
+            .as_ref()
+            .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
+            .map(|c| c.cwd.trim())
+            .filter(|cwd| !cwd.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Chat rows and hit-map at `width` columns.
+    pub fn chat_layout(&self, width: usize) -> blocks::ChatLayout {
+        let agent = self
+            .active
+            .as_deref()
+            .and_then(|id| self.conversations.iter().find(|c| c.id == id))
+            .map_or("agente", |meta| meta.agent.as_str());
+        let session = self.session_key();
+        blocks::layout(&blocks::LayoutInput {
+            messages: &self.messages,
+            session: &session,
+            width,
+            agent,
+            state: &self.blocks,
+            cwd: &self.session_cwd(),
+        })
+    }
+
+    /// Moves the block focus by `delta` blocks; false when the chat has none.
+    fn move_block_focus(&mut self, delta: isize) -> bool {
+        let session = self.session_key();
+        let keys: Vec<String> = blocks::items(&self.messages, &session)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        let current = self
+            .blocks
+            .focus
+            .as_ref()
+            .and_then(|f| keys.iter().position(|k| k == f));
+        let next = match current {
+            None if delta < 0 => keys.len() - 1,
+            None => 0,
+            Some(i) => (i as isize + delta).clamp(0, keys.len() as isize - 1) as usize,
+        };
+        self.blocks.focus = Some(keys[next].clone());
+        self.reveal_focus();
+        true
+    }
+
+    /// Scrolls the chat so the focused block's row is on screen.
+    fn reveal_focus(&mut self) {
+        let (width, height) = self.chat_view.get();
+        let Some(key) = self.blocks.focus.clone() else {
+            return;
+        };
+        let layout = self.chat_layout(width as usize);
+        let Some(row) = layout
+            .block_rows
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, row)| *row)
+        else {
+            return;
+        };
+        let visible = (height as usize).max(1);
+        let max_scroll = layout.lines.len().saturating_sub(visible);
+        let top = max_scroll - (self.scroll as usize).min(max_scroll);
+        let new_top = if row < top {
+            row
+        } else if row >= top + visible {
+            row + 1 - visible
+        } else {
+            top
+        };
+        self.scroll = u16::try_from(max_scroll - new_top.min(max_scroll)).unwrap_or(u16::MAX);
+    }
+
+    fn expand_all_blocks(&mut self) {
+        let session = self.session_key();
+        let keys = blocks::items(&self.messages, &session)
+            .into_iter()
+            .map(|(key, _)| key);
+        self.blocks.expand_all(keys);
+    }
+
+    /// Keys that act on chat blocks: Up/Down (also with Ctrl) move the focus,
+    /// Enter toggles it, `+`/`-` expand/collapse all, v/g/o/c run the buttons,
+    /// j/k move like Down/Up. Everything but Up/Down needs a focused block and
+    /// an empty input so typing is never swallowed.
+    fn on_block_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let idle = self.input.is_empty();
+        let focused = self.blocks.focus.clone();
+        match key.code {
+            KeyCode::Up if idle && !alt => self.move_block_focus(-1),
+            KeyCode::Down if idle && !alt => self.move_block_focus(1),
+            KeyCode::Esc if focused.is_some() => {
+                self.blocks.focus = None;
+                true
+            }
+            KeyCode::Enter if idle && !alt && !shift => match focused {
+                Some(key) => {
+                    self.blocks.toggle(&key);
+                    true
+                }
+                None => false,
+            },
+            KeyCode::Char(c) if idle && !ctrl && !alt => {
+                let Some(key) = focused else {
+                    return false;
+                };
+                match c {
+                    'j' => self.move_block_focus(1),
+                    'k' => self.move_block_focus(-1),
+                    '+' | '=' => {
+                        self.expand_all_blocks();
+                        true
+                    }
+                    '-' => {
+                        self.blocks.collapse_all();
+                        true
+                    }
+                    _ => match Action::from_key(c) {
+                        Some(action) if self.blocks.is_expanded(&key) => {
+                            self.run_block_action(&key, action);
+                            true
+                        }
+                        _ => false,
+                    },
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Runs a block button; failures become a notice.
+    fn run_block_action(&mut self, key: &str, action: Action) {
+        let session = self.session_key();
+        let Some((_, block)) = blocks::items(&self.messages, &session)
+            .into_iter()
+            .find(|(k, _)| k == key)
+        else {
+            return;
+        };
+        let cwd = self.session_cwd();
+        if !actions::available(&block, &cwd).contains(&action) {
+            self.notice = Some(format!("{} no disponible en este bloque", action.label()));
+            return;
+        }
+        let ctx = actions::Ctx {
+            cwd: &cwd,
+            temp_dir: &self.temp_dir,
+            launcher: self.launcher.as_ref(),
+            save_dir: self.save_dir.as_deref(),
+        };
+        match actions::run(action, &block, &ctx) {
+            Ok(actions::Outcome::View { title, text }) => {
+                self.viewer = Some(Viewer::new(&title, &text));
+            }
+            Ok(actions::Outcome::Notice(text)) => self.notice = Some(text),
+            Ok(actions::Outcome::Save(prompt)) => self.save_prompt = Some(prompt),
+            Err(err) => self.notice = Some(err),
+        }
+    }
+
+    fn modal_open(&self) -> bool {
+        self.dialog.is_some()
+            || self.viewer.is_some()
+            || self.save_prompt.is_some()
+            || self.settings.is_some()
+            || self.open_detail.is_some()
+            || self.active_picker().is_some()
+    }
+
+    /// Left click on a chat block row, "ver mas" or button. True when handled.
+    fn on_chat_click(&mut self, column: u16, row: u16) -> bool {
+        if self.modal_open() {
+            return false;
+        }
+        let target = self
+            .chat_hits
+            .borrow()
+            .iter()
+            .rev()
+            .find(|h| {
+                column >= h.rect.x
+                    && column < h.rect.right()
+                    && row >= h.rect.y
+                    && row < h.rect.bottom()
+            })
+            .map(|h| h.target.clone());
+        match target {
+            Some(HitTarget::Toggle(key)) => {
+                self.blocks.toggle(&key);
+                self.blocks.focus = Some(key);
+            }
+            Some(HitTarget::More(key)) => self.blocks.toggle_full(&key),
+            Some(HitTarget::Action(key, action)) => {
+                self.blocks.focus = Some(key.clone());
+                self.run_block_action(&key, action);
+            }
+            None => return false,
+        }
+        self.focus = Focus::Chat;
+        true
     }
 
     /// Moves the input into the chat and hands it to the active conversation's
@@ -742,10 +1092,8 @@ impl App {
 
     /// Adds `text` to the chat of `meta` as a user message and hands it to its adapter.
     fn send_user_text(&mut self, meta: &SessionMeta, text: String) {
-        self.chat_mut(&meta.id).push(ChatMessage {
-            role: Role::User,
-            text: text.clone(),
-        });
+        self.chat_mut(&meta.id)
+            .push(ChatMessage::new(Role::User, text.clone()));
         self.scroll = 0;
         self.streaming.remove(&meta.id);
         self.closed.remove(&meta.id);
@@ -765,16 +1113,11 @@ impl App {
     pub fn seeded() -> Self {
         let mut app = Self::new();
         app.messages = vec![
-            ChatMessage {
-                role: Role::User,
-                text: "revisa el adaptador de Codex".into(),
-            },
-            ChatMessage {
-                role: Role::Agent,
-                text:
-                    "El evento ToolCall llega sin id, lo arreglo.\nListo: 2 tests nuevos en verde."
-                        .into(),
-            },
+            ChatMessage::new(Role::User, "revisa el adaptador de Codex"),
+            ChatMessage::new(
+                Role::Agent,
+                "El evento ToolCall llega sin id, lo arreglo.\nListo: 2 tests nuevos en verde.",
+            ),
         ];
         app.agents = AgentsPanel::seeded();
         let seeded: Vec<AgentInfo> = app.agents.agents.clone();
@@ -959,7 +1302,7 @@ mod tests {
         assert_eq!(app.messages.len(), 1);
         let last = app.messages.last().unwrap();
         assert_eq!(last.role, Role::User);
-        assert_eq!(last.text, "hola");
+        assert_eq!(last.text(), "hola");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1175,12 +1518,12 @@ mod tests {
         type_str(&mut app, "ping");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.messages[0].role, Role::User);
-        assert_eq!(app.messages[0].text, "ping");
+        assert_eq!(app.messages[0].text(), "ping");
 
         tick_until(&mut app, |a| a.agents.agents[0].output_tokens == 3);
         assert_eq!(app.messages.len(), 2, "chunks merge into one message");
         assert_eq!(app.messages[1].role, Role::Agent);
-        assert_eq!(app.messages[1].text, "hola mundo");
+        assert_eq!(app.messages[1].text(), "hola mundo");
         assert_eq!(app.agents.agents[0].input_tokens, 7);
         assert_eq!(app.details["s1"].reasoning, "pienso");
 
@@ -1199,7 +1542,7 @@ mod tests {
         type_str(&mut app, "otra");
         app.on_key(key(KeyCode::Enter));
         app.on_live("s1", LiveMsg::Event(AgentEvent::Text("c".into())));
-        let texts: Vec<&str> = app.messages.iter().map(|m| m.text.as_str()).collect();
+        let texts: Vec<String> = app.messages.iter().map(|m| m.text()).collect();
         assert_eq!(texts, vec!["ab", "otra", "c"]);
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1257,7 +1600,7 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.active.as_deref(), Some("old"));
         assert_eq!(app.messages.len(), 1);
-        assert_eq!(app.messages[0].text, "antes");
+        assert_eq!(app.messages[0].text(), "antes");
         assert_eq!(app.agents.agents[0].input_tokens, 2);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -1368,7 +1711,7 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert!(app.active_picker().is_none());
         assert_eq!(app.messages.last().unwrap().role, Role::User);
-        assert_eq!(app.messages.last().unwrap().text, "Base: SQLite");
+        assert_eq!(app.messages.last().unwrap().text(), "Base: SQLite");
         assert_eq!(app.agents.agents[0].status, Status::Running);
         let deadline = Instant::now() + Duration::from_secs(5);
         while sent.lock().unwrap().len() < 2 && Instant::now() < deadline {
@@ -1388,7 +1731,7 @@ mod tests {
         app.on_key(key(KeyCode::Char(' ')));
         app.on_key(key(KeyCode::Char('2')));
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.messages.last().unwrap().text, "Base: PG, SQLite");
+        assert_eq!(app.messages.last().unwrap().text(), "Base: PG, SQLite");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1684,5 +2027,400 @@ mod tests {
         assert!(reduced_motion_from_env(Some("1")));
         assert!(!reduced_motion_from_env(Some("0")));
         assert!(!reduced_motion_from_env(None));
+    }
+
+    // ---- feature 036: collapsible blocks ----------------------------------
+
+    use crate::actions::test_support::{FakeLauncher, temp_dir};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use serde_json::json;
+
+    const SCREEN_W: u16 = 120;
+    const SCREEN_H: u16 = 30;
+
+    struct Fx {
+        app: App,
+        root: PathBuf,
+        launcher: FakeLauncher,
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.root).ok();
+        }
+    }
+
+    fn fixture(tag: &str) -> Fx {
+        let root = temp_dir(tag);
+        let cwd = root.join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("a.txt"), "contenido actual\nsegunda").unwrap();
+        std::fs::write(root.join("fuera.txt"), "secreto").unwrap();
+        let meta = SessionMeta {
+            id: "s1".into(),
+            title: "t".into(),
+            agent: "claude-code".into(),
+            model: String::new(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            created_at: 1,
+        };
+        let mut app = App::with_store_root(root.join("store"));
+        SessionStore::new(root.join("store")).create(&meta).unwrap();
+        app.conversations.push(meta);
+        app.active = Some("s1".into());
+        let launcher = FakeLauncher::default();
+        app.launcher = Box::new(launcher.clone());
+        app.save_dir = Some(root.join("descargas"));
+        app.temp_dir = root.join("tmp");
+        Fx {
+            app,
+            root,
+            launcher,
+        }
+    }
+
+    fn live(app: &mut App, event: AgentEvent) {
+        app.on_live("s1", LiveMsg::Event(event));
+    }
+
+    fn call(id: &str, name: &str, args: serde_json::Value) -> AgentEvent {
+        AgentEvent::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            args,
+        }
+    }
+
+    fn result(id: &str, output: &str, is_error: bool) -> AgentEvent {
+        AgentEvent::ToolResult {
+            id: id.into(),
+            output: output.into(),
+            is_error,
+        }
+    }
+
+    /// Edit on a.txt, Bash, then text with a rust fence.
+    fn feed_scenario(app: &mut App) {
+        live(app, AgentEvent::Text("voy a editar".into()));
+        live(
+            app,
+            call(
+                "e1",
+                "Edit",
+                json!({"file_path":"a.txt","old_string":"x","new_string":"y\nz"}),
+            ),
+        );
+        live(app, call("b1", "Bash", json!({"command":"ls -la"})));
+        live(app, result("b1", "total 0", false));
+        live(app, result("e1", "ok", false));
+        live(
+            app,
+            AgentEvent::Text("mira:\n```rust\nfn a() {}\n```".into()),
+        );
+    }
+
+    fn screen(app: &App) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(SCREEN_W, SCREEN_H)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        (0..SCREEN_W).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    fn find_row(buf: &Buffer, needle: &str) -> Option<u16> {
+        (0..SCREEN_H).find(|y| row_text(buf, *y).contains(needle))
+    }
+
+    fn all_text(app: &App) -> String {
+        let buf = screen(app);
+        (0..SCREEN_H)
+            .map(|y| row_text(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn click(app: &mut App, x: u16, y: u16) {
+        app.on_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            Rect::new(0, 0, SCREEN_W, SCREEN_H),
+        );
+    }
+
+    fn keys_of(app: &App) -> Vec<String> {
+        blocks::items(&app.messages, "s1")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    #[test]
+    fn events_become_ordered_blocks_with_results_matched_by_id() {
+        let mut fx = fixture("ev");
+        feed_scenario(&mut fx.app);
+        assert_eq!(fx.app.messages.len(), 1, "one agent turn");
+        let blocks = &fx.app.messages[0].blocks;
+        assert_eq!(blocks.len(), 4);
+        assert!(matches!(&blocks[0], Block::Text(t) if t == "voy a editar"));
+        assert!(
+            matches!(&blocks[1], Block::Tool { id, result: Some((o, false)), .. } if id == "e1" && o == "ok")
+        );
+        assert!(
+            matches!(&blocks[2], Block::Tool { id, result: Some((o, _)), .. } if id == "b1" && o == "total 0")
+        );
+        assert!(matches!(&blocks[3], Block::Text(t) if t.contains("```rust")));
+        assert_eq!(keys_of(&fx.app).len(), 3, "edit, bash and the rust fence");
+    }
+
+    #[test]
+    fn blocks_render_collapsed_with_summary_rows() {
+        let mut fx = fixture("collapsed");
+        feed_scenario(&mut fx.app);
+        let text = all_text(&fx.app);
+        assert!(text.contains("a.txt"), "edit path in summary");
+        assert!(text.contains("ls -la"), "bash command in summary");
+        assert!(text.contains("rust") && text.contains("1 lineas"));
+        assert!(text.contains("+2") && text.contains("-1"), "line counts");
+        assert!(!text.contains("fn a()"), "code body hidden while collapsed");
+        assert!(!text.contains("total 0"), "result hidden while collapsed");
+        assert!(!text.contains("Guardar"));
+    }
+
+    #[test]
+    fn click_on_row_toggles_block_and_shows_buttons() {
+        let mut fx = fixture("click");
+        feed_scenario(&mut fx.app);
+        let buf = screen(&fx.app);
+        let y = find_row(&buf, "ls -la").expect("bash row");
+        click(&mut fx.app, 40, y);
+        let text = all_text(&fx.app);
+        assert!(text.contains("total 0"), "result visible once expanded");
+        assert!(text.contains("Copiar"));
+        assert!(!text.contains("Guardar"), "Bash has no file buttons");
+        assert_eq!(fx.app.focus, Focus::Chat);
+        click(&mut fx.app, 40, y);
+        assert!(
+            !all_text(&fx.app).contains("total 0"),
+            "second click collapses"
+        );
+    }
+
+    #[test]
+    fn edit_block_offers_all_buttons_and_click_runs_view() {
+        let mut fx = fixture("btn");
+        feed_scenario(&mut fx.app);
+        let buf = screen(&fx.app);
+        let y = find_row(&buf, "a.txt").unwrap();
+        click(&mut fx.app, 40, y);
+        let buf = screen(&fx.app);
+        let by = find_row(&buf, "Ver (v)").expect("button row");
+        let line = row_text(&buf, by);
+        for label in ["Ver", "Guardar", "Abrir", "Copiar"] {
+            assert!(line.contains(label), "{label} missing: {line}");
+        }
+        let byte = line.find("Ver (v)").unwrap();
+        let col = line[..byte].chars().count() as u16;
+        click(&mut fx.app, col, by);
+        let viewer = fx.app.viewer.as_ref().expect("viewer open");
+        assert_eq!(viewer.lines[0], "contenido actual");
+        assert!(all_text(&fx.app).contains("contenido actual"));
+        fx.app.on_key(key(KeyCode::Esc));
+        assert!(fx.app.viewer.is_none());
+    }
+
+    #[test]
+    fn keyboard_focus_enter_and_expand_all() {
+        let mut fx = fixture("kbd");
+        feed_scenario(&mut fx.app);
+        let keys = keys_of(&fx.app);
+        fx.app.on_key(key(KeyCode::Up));
+        assert_eq!(
+            fx.app.blocks.focus.as_deref(),
+            Some(keys[2].as_str()),
+            "Up starts at the last block"
+        );
+        fx.app.on_key(key(KeyCode::Up));
+        fx.app.on_key(with_mods(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(fx.app.blocks.focus.as_deref(), Some(keys[0].as_str()));
+        fx.app.on_key(key(KeyCode::Down));
+        assert_eq!(fx.app.blocks.focus.as_deref(), Some(keys[1].as_str()));
+        fx.app.on_key(key(KeyCode::Enter));
+        assert!(fx.app.blocks.is_expanded(&keys[1]));
+        assert!(
+            fx.app.messages.last().unwrap().role == Role::Agent,
+            "Enter did not send"
+        );
+        fx.app.on_key(key(KeyCode::Enter));
+        assert!(!fx.app.blocks.is_expanded(&keys[1]));
+        fx.app.on_key(key(KeyCode::Char('+')));
+        assert!(keys.iter().all(|k| fx.app.blocks.is_expanded(k)));
+        fx.app.on_key(key(KeyCode::Char('-')));
+        assert!(fx.app.blocks.expanded.is_empty());
+        fx.app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(fx.app.blocks.focus.as_deref(), Some(keys[2].as_str()));
+        fx.app.on_key(key(KeyCode::Esc));
+        assert!(fx.app.blocks.focus.is_none());
+        assert!(fx.app.input.is_empty());
+    }
+
+    #[test]
+    fn typing_is_not_swallowed_by_block_keys() {
+        let mut fx = fixture("typing");
+        feed_scenario(&mut fx.app);
+        type_str(&mut fx.app, "hola");
+        fx.app.on_key(key(KeyCode::Up));
+        assert!(fx.app.blocks.focus.is_none());
+        assert_eq!(fx.app.input, "hola");
+    }
+
+    #[test]
+    fn shortcuts_view_save_open_copy_with_fake_launcher() {
+        let mut fx = fixture("short");
+        feed_scenario(&mut fx.app);
+        let keys = keys_of(&fx.app);
+        // Edit block: expand, then v / g / o.
+        fx.app.on_key(key(KeyCode::Up));
+        fx.app.on_key(key(KeyCode::Up));
+        fx.app.on_key(key(KeyCode::Up));
+        fx.app.on_key(key(KeyCode::Enter));
+        fx.app.on_key(key(KeyCode::Char('v')));
+        assert!(fx.app.viewer.is_some(), "{:?}", fx.app.notice);
+        fx.app.on_key(key(KeyCode::Esc));
+
+        fx.app.on_key(key(KeyCode::Char('g')));
+        let prompt = fx.app.save_prompt.as_ref().expect("save prompt");
+        assert!(prompt.dir.ends_with("descargas"));
+        fx.app.on_key(key(KeyCode::Enter));
+        assert!(fx.app.save_prompt.is_none());
+        let saved = fx.root.join("descargas").join("a.txt");
+        assert_eq!(
+            std::fs::read_to_string(&saved).unwrap(),
+            "contenido actual\nsegunda"
+        );
+        assert!(fx.app.notice.as_deref().unwrap().contains("guardado"));
+        // Saving again must not overwrite silently.
+        fx.app.on_key(key(KeyCode::Char('g')));
+        fx.app.on_key(key(KeyCode::Enter));
+        assert!(fx.app.save_prompt.is_some(), "asks before overwriting");
+        fx.app.on_key(key(KeyCode::Enter));
+        assert!(fx.root.join("descargas").join("a (1).txt").exists());
+
+        fx.app.on_key(key(KeyCode::Char('o')));
+        let opened = fx.launcher.opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].ends_with("a.txt"));
+
+        // Code block: copy and open (written to the temp dir first).
+        fx.app.blocks.focus = Some(keys[2].clone());
+        fx.app.blocks.expanded.insert(keys[2].clone());
+        fx.app.on_key(key(KeyCode::Char('c')));
+        assert_eq!(fx.launcher.copied.lock().unwrap().as_slice(), ["fn a() {}"]);
+        fx.app.on_key(key(KeyCode::Char('o')));
+        let opened = fx.launcher.opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 2);
+        assert!(opened[1].starts_with(&fx.app.temp_dir));
+        assert_eq!(std::fs::read_to_string(&opened[1]).unwrap(), "fn a() {}");
+    }
+
+    #[test]
+    fn paths_outside_the_session_cwd_are_never_read_or_opened() {
+        let mut fx = fixture("outside");
+        live(
+            &mut fx.app,
+            call("r1", "Read", json!({"file_path":"../fuera.txt"})),
+        );
+        let key0 = keys_of(&fx.app)[0].clone();
+        fx.app.blocks.focus = Some(key0.clone());
+        fx.app.blocks.expanded.insert(key0);
+        let text = all_text(&fx.app);
+        assert!(!text.contains("Ver (v)"), "no buttons for an outside path");
+        fx.app.on_key(key(KeyCode::Char('v')));
+        assert!(fx.app.viewer.is_none());
+        fx.app.on_key(key(KeyCode::Char('o')));
+        assert!(fx.launcher.opened.lock().unwrap().is_empty());
+        assert!(fx.app.notice.is_some(), "error becomes a notice");
+
+        // The agent's own Write content may still be viewed, never the real file.
+        live(
+            &mut fx.app,
+            call(
+                "w1",
+                "Write",
+                json!({"file_path":"../fuera.txt","content":"mio"}),
+            ),
+        );
+        let k = keys_of(&fx.app)[1].clone();
+        fx.app.blocks.focus = Some(k.clone());
+        fx.app.blocks.expanded.insert(k);
+        fx.app.on_key(key(KeyCode::Char('v')));
+        assert_eq!(fx.app.viewer.as_ref().unwrap().lines, vec!["mio"]);
+    }
+
+    #[test]
+    fn expanded_body_is_capped_and_ver_mas_reveals_the_rest() {
+        let mut fx = fixture("cap");
+        let body = (0..40)
+            .map(|i| format!("fila{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        live(
+            &mut fx.app,
+            AgentEvent::Text(format!("```txt\n{body}\n```")),
+        );
+        let k = keys_of(&fx.app)[0].clone();
+        fx.app.blocks.toggle(&k);
+        let text = all_text(&fx.app);
+        assert!(text.contains("fila0") && text.contains("fila11"));
+        assert!(!text.contains("fila12"), "capped at 12 rows");
+        assert!(text.contains("ver mas"));
+        let buf = screen(&fx.app);
+        let y = find_row(&buf, "ver mas").unwrap();
+        click(&mut fx.app, 34, y);
+        assert!(fx.app.blocks.full.contains(&k));
+        fx.app.scroll = 0;
+        assert!(all_text(&fx.app).contains("fila39"));
+    }
+
+    #[test]
+    fn ascii_mode_renders_block_rows_without_unicode_glyphs() {
+        let mut fx = fixture("ascii");
+        feed_scenario(&mut fx.app);
+        let k = keys_of(&fx.app)[0].clone();
+        fx.app.blocks.toggle(&k);
+        crate::icons::with_ascii(true, || {
+            let buf = screen(&fx.app);
+            let y = find_row(&buf, "a.txt").unwrap();
+            let chat: String = (28..88).map(|x| buf[(x, y)].symbol()).collect();
+            assert!(chat.is_ascii(), "{chat:?}");
+            assert!(find_row(&buf, "Ver (v)").is_some());
+        });
+    }
+
+    #[test]
+    fn collapse_state_persists_across_conversation_switch() {
+        let mut fx = fixture("persist");
+        feed_scenario(&mut fx.app);
+        let k = keys_of(&fx.app)[0].clone();
+        fx.app.blocks.toggle(&k);
+        let other = SessionMeta {
+            id: "s2".into(),
+            title: "otra".into(),
+            agent: "codex".into(),
+            model: String::new(),
+            cwd: String::new(),
+            created_at: 2,
+        };
+        fx.app.conversations.push(other);
+        fx.app.activate("s2");
+        fx.app.activate("s1");
+        assert!(fx.app.blocks.is_expanded(&k));
     }
 }

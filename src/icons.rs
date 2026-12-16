@@ -50,13 +50,18 @@ pub enum Icon {
     Expanded,
     Dot,
     Question,
+    Code,
+    View,
+    Save,
+    Open,
+    Copy,
     Close,
     Power,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 37] = [
+    pub const ALL: [Icon; 42] = [
         Icon::Running,
         Icon::Idle,
         Icon::Error,
@@ -92,6 +97,11 @@ impl Icon {
         Icon::Expanded,
         Icon::Dot,
         Icon::Question,
+        Icon::Code,
+        Icon::View,
+        Icon::Save,
+        Icon::Open,
+        Icon::Copy,
         Icon::Close,
         Icon::Power,
     ];
@@ -134,6 +144,11 @@ impl Icon {
             Icon::Expanded => "▾",
             Icon::Dot => "·",
             Icon::Question => "¿",
+            Icon::Code => "≡",
+            Icon::View => "◉",
+            Icon::Save => "↓",
+            Icon::Open => "↗",
+            Icon::Copy => "▪",
             Icon::Close => "✕",
             Icon::Power => "⏻",
         }
@@ -177,6 +192,11 @@ impl Icon {
             Icon::Expanded => "v",
             Icon::Dot => ".",
             Icon::Question => "?",
+            Icon::Code => "{",
+            Icon::View => "o",
+            Icon::Save => "d",
+            Icon::Open => "^",
+            Icon::Copy => "c",
             Icon::Close => "x",
             Icon::Power => "o",
         }

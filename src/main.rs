@@ -1,6 +1,9 @@
 #[allow(dead_code)]
+mod actions;
+#[allow(dead_code)]
 mod agent;
 mod app;
+mod blocks;
 mod confirm;
 mod dialog;
 mod enrage;
@@ -28,6 +31,7 @@ mod theme;
 mod transition;
 mod ui;
 mod usage;
+mod viewer;
 
 use std::io::{self, Stdout};
 use std::time::Duration;

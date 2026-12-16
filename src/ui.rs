@@ -35,6 +35,7 @@ const EMPTY_CONVERSATIONS: &str = "Sin conversaciones";
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
+    app.chat_hits.borrow_mut().clear();
     frame.render_widget(Block::new().style(Style::new().bg(theme::CANVAS_BG)), area);
 
     let ([left, center, right], status_bar) = layout(area);
@@ -99,6 +100,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     if let Some(picker) = app.active_picker() {
         crate::picker::render(frame, area, picker);
+    }
+    if let Some(prompt) = &app.save_prompt {
+        crate::actions::render_save(frame, area, prompt);
+    }
+    if let Some(viewer) = &app.viewer {
+        crate::viewer::render(frame, area, viewer);
     }
     if let Some(transition) = &app.transition {
         crate::transition::render_overlay(frame, area, transition);
@@ -365,7 +372,7 @@ fn render_welcome(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 /// Label, icon and color that distinguish who wrote a message.
-fn role_style(role: Role, agent: &str) -> (String, Color) {
+pub(crate) fn role_style(role: Role, agent: &str) -> (String, Color) {
     match role {
         Role::User => (format!("{} usuario", icons::g(Icon::Prompt)), theme::ACCENT),
         Role::Agent => (
@@ -376,46 +383,37 @@ fn role_style(role: Role, agent: &str) -> (String, Color) {
 }
 
 fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
-    let width = area.width as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    let mut rows = 0usize;
-    let agent = app
-        .active
-        .as_deref()
-        .and_then(|id| app.conversations.iter().find(|c| c.id == id))
-        .map_or("agente", |meta| meta.agent.as_str());
-
-    for (index, message) in app.messages.iter().enumerate() {
-        if index > 0 {
-            lines.push(Line::default());
-            rows += 1;
-        }
-        let (label, color) = role_style(message.role, agent);
-        lines.push(Line::from(vec![
-            Span::styled(theme::selected_bar(), Style::new().fg(color)),
-            Span::styled(
-                format!(" {label}"),
-                Style::new().fg(color).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        rows += 1;
-        for segment in message.text.split('\n') {
-            rows += wrapped_rows(segment, width);
-            lines.push(Line::styled(segment, Style::new().fg(theme::TEXT)));
-        }
-    }
+    app.chat_view.set((area.width, area.height));
+    let layout = app.chat_layout(area.width as usize);
 
     // Offset from the bottom, clamped so the oldest message can still be reached
     // but scrolling past it does nothing.
+    let rows = layout.lines.len();
     let visible = area.height as usize;
     let max_scroll = rows.saturating_sub(visible);
     let from_bottom = (app.scroll as usize).min(max_scroll);
-    let top = u16::try_from(max_scroll - from_bottom).unwrap_or(u16::MAX);
+    let top = max_scroll - from_bottom;
+
+    let mut hits = app.chat_hits.borrow_mut();
+    for hit in &layout.hits {
+        if hit.row >= top && hit.row < top + visible {
+            hits.push(crate::app::ScreenHit {
+                rect: Rect::new(
+                    area.x + hit.x0,
+                    area.y + (hit.row - top) as u16,
+                    hit.x1
+                        .saturating_sub(hit.x0)
+                        .min(area.width.saturating_sub(hit.x0)),
+                    1,
+                ),
+                target: hit.target.clone(),
+            });
+        }
+    }
+    drop(hits);
 
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((top, 0)),
+        Paragraph::new(layout.lines).scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
         area,
     );
 }
@@ -612,10 +610,7 @@ mod tests {
     #[test]
     fn long_message_wraps_onto_multiple_rows() {
         let mut app = App::new();
-        app.messages = vec![ChatMessage {
-            role: Role::Agent,
-            text: LONG_TEXT.into(),
-        }];
+        app.messages = vec![ChatMessage::new(Role::Agent, LONG_TEXT)];
         let rows = chat_rows(&render(&app));
         let first = rows.iter().position(|row| row.contains("alfa")).unwrap();
         let last = rows.iter().position(|row| row.contains("tango")).unwrap();
@@ -676,10 +671,7 @@ mod tests {
     fn scroll_changes_visible_messages() {
         let mut app = App::new();
         app.messages = (0..30)
-            .map(|i| ChatMessage {
-                role: Role::User,
-                text: format!("msg {i:02}"),
-            })
+            .map(|i| ChatMessage::new(Role::User, format!("msg {i:02}")))
             .collect();
 
         let at_bottom = buffer_text(&render(&app));
