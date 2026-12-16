@@ -13,6 +13,8 @@ mod roles;
 #[allow(dead_code)]
 mod session;
 #[allow(dead_code)]
+mod stitch;
+#[allow(dead_code)]
 mod theme;
 mod ui;
 
