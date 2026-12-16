@@ -57,11 +57,12 @@ pub enum Icon {
     Copy,
     Close,
     Power,
+    Warning,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 42] = [
+    pub const ALL: [Icon; 43] = [
         Icon::Running,
         Icon::Idle,
         Icon::Error,
@@ -104,6 +105,7 @@ impl Icon {
         Icon::Copy,
         Icon::Close,
         Icon::Power,
+        Icon::Warning,
     ];
 
     /// Unicode glyph (width 1).
@@ -151,6 +153,7 @@ impl Icon {
             Icon::Copy => "▪",
             Icon::Close => "✕",
             Icon::Power => "⏻",
+            Icon::Warning => "⚠",
         }
     }
 
@@ -199,6 +202,7 @@ impl Icon {
             Icon::Copy => "c",
             Icon::Close => "x",
             Icon::Power => "o",
+            Icon::Warning => "!",
         }
     }
 

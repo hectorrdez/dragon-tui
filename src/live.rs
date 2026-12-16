@@ -18,6 +18,7 @@ use crate::agent::opencode::{self, OpencodeAdapter};
 use crate::agent::pi::PiAdapter;
 use crate::agent::strata::StrataAdapter;
 use crate::agent::which::resolve_exe;
+use crate::config::AppConfig;
 use crate::session::store::SessionMeta;
 
 /// Default Strata server address.
@@ -37,7 +38,16 @@ pub trait AdapterFactory: Send + Sync {
 }
 
 /// Factory of the real adapters, chosen by `SessionMeta::agent`.
-pub struct RealFactory;
+pub struct RealFactory {
+    /// Directory holding `config.json` (permission modes, extra args).
+    config_dir: PathBuf,
+}
+
+impl RealFactory {
+    pub fn new(config_dir: PathBuf) -> Self {
+        Self { config_dir }
+    }
+}
 
 fn resolved(name: &str) -> Result<String, String> {
     resolve_exe(name)
@@ -49,6 +59,11 @@ impl AdapterFactory for RealFactory {
     fn build(&self, meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String> {
         let cwd = (!meta.cwd.trim().is_empty()).then(|| PathBuf::from(meta.cwd.trim()));
         let model = meta.model.trim();
+        // Read on every build so Settings changes apply to new sessions and
+        // Enrage instances (which go through this same factory).
+        let launch = AppConfig::load(&self.config_dir)
+            .0
+            .launch_args(meta.agent.as_str());
         Ok(match meta.agent.as_str() {
             "strata" => {
                 let mut adapter = StrataAdapter::with_base_url(STRATA_BASE_URL);
@@ -60,14 +75,20 @@ impl AdapterFactory for RealFactory {
             "claude-code" => Box::new(
                 ClaudeCodeAdapter::new(cwd, None)
                     .with_program(resolved("claude")?)
-                    .with_model(model),
+                    .with_model(model)
+                    .with_extra_args(launch),
             ),
             "codex" => Box::new(
                 CodexAdapter::new(cwd)
                     .with_program(resolved("codex")?)
-                    .with_model(model),
+                    .with_model(model)
+                    .with_extra_args(launch),
             ),
-            "pi" => Box::new(PiAdapter::with_program(resolved("pi")?).with_model(model)),
+            "pi" => Box::new(
+                PiAdapter::with_program(resolved("pi")?)
+                    .with_model(model)
+                    .with_extra_args(launch),
+            ),
             "opencode" => {
                 let mut adapter = OpencodeAdapter::new(opencode::DEFAULT_BASE_URL);
                 if let Some((provider, name)) = model.split_once('/') {
@@ -105,8 +126,9 @@ impl Hub {
         }
     }
 
-    pub fn with_real_adapters() -> Self {
-        Self::new(Arc::new(RealFactory))
+    /// Real adapters reading `config.json` from `config_dir`.
+    pub fn with_real_adapters_in(config_dir: PathBuf) -> Self {
+        Self::new(Arc::new(RealFactory::new(config_dir)))
     }
 
     /// Queues `text` for the conversation, attaching its adapter on first use.
@@ -253,7 +275,7 @@ mod smoke_tests {
         let root = temp_dir(&meta.agent);
         let store = SessionStore::new(root.clone());
         store.create(&meta).expect("create session");
-        let mut hub = Hub::with_real_adapters();
+        let mut hub = Hub::with_real_adapters_in(SessionStore::default_root());
         hub.send(&meta, PROMPT.to_string()).expect("send");
 
         let mut events = Vec::new();

@@ -1,0 +1,321 @@
+//! App configuration (`config.json`): per-adapter permission mode and extra
+//! launch arguments. Loading is tolerant (never panics, bad data falls back to
+//! defaults) and saving is atomic (temp file + rename).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent::{claude_code, codex, opencode, pi, strata};
+
+pub const CONFIG_FILE: &str = "config.json";
+/// Env override of the permission mode of every adapter (tests, one-off runs).
+pub const ENV_PERMISSION_MODE: &str = "DRAGON_PERMISSION_MODE";
+
+/// Adapter ids as stored in `SessionMeta::agent`, in display order.
+pub const ADAPTER_IDS: [&str; 5] = ["strata", "claude-code", "codex", "pi", "opencode"];
+
+/// Normalized permission mode, mapped to real CLI flags per adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    AcceptEdits,
+    Plan,
+    /// No permission checks at all. Dangerous; the user opts in explicitly.
+    Yolo,
+    /// The CLI's own default (asks before acting). Also what unknown values
+    /// in the file deserialize to.
+    #[serde(other)]
+    #[default]
+    Default,
+}
+
+impl PermissionMode {
+    pub const ALL: [PermissionMode; 4] = [
+        PermissionMode::Default,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+        PermissionMode::Yolo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PermissionMode::Default => "Por defecto",
+            PermissionMode::AcceptEdits => "Aceptar ediciones",
+            PermissionMode::Plan => "Plan (solo lectura)",
+            PermissionMode::Yolo => "YOLO",
+        }
+    }
+
+    /// Parses the `DRAGON_PERMISSION_MODE` spelling.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "accept_edits" | "acceptedits" | "accept-edits" => Some(Self::AcceptEdits),
+            "plan" => Some(Self::Plan),
+            "yolo" => Some(Self::Yolo),
+            _ => None,
+        }
+    }
+}
+
+/// Launch flags of `mode` for adapter `id`. `None` = mode not supported there.
+pub fn permission_args(id: &str, mode: PermissionMode) -> Option<Vec<String>> {
+    match id {
+        "claude-code" => claude_code::permission_args(mode),
+        "codex" => codex::permission_args(mode),
+        "pi" => pi::permission_args(mode),
+        "opencode" => opencode::permission_args(mode),
+        "strata" => strata::permission_args(mode),
+        _ => None,
+    }
+}
+
+/// Modes the adapter supports, in cycling order. Unsupported ones are hidden.
+pub fn supported_modes(id: &str) -> Vec<PermissionMode> {
+    PermissionMode::ALL
+        .into_iter()
+        .filter(|mode| permission_args(id, *mode).is_some())
+        .collect()
+}
+
+/// Default mode of an adapter: always the CLI's own default (asks before
+/// acting). YOLO is never a shipped default; the user opts in from Ajustes.
+pub fn default_mode(_id: &str) -> PermissionMode {
+    PermissionMode::Default
+}
+
+/// Splits a free-text "Args extra" field into arguments (whitespace separated).
+pub fn split_extra_args(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_string).collect()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdapterConfig {
+    /// `None` = never chosen: the adapter's default applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub adapters: BTreeMap<String, AdapterConfig>,
+}
+
+impl AppConfig {
+    /// Reads `<dir>/config.json`. Missing file = defaults; unreadable or corrupt
+    /// = defaults plus a notice. Never panics.
+    pub fn load(dir: &Path) -> (Self, Option<String>) {
+        let path = dir.join(CONFIG_FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(err) => {
+                return (
+                    Self::default(),
+                    Some(format!("no se pudo leer {CONFIG_FILE}: {err}")),
+                );
+            }
+        };
+        match serde_json::from_str(&text) {
+            Ok(config) => (config, None),
+            Err(err) => (
+                Self::default(),
+                Some(format!(
+                    "{CONFIG_FILE} corrupto, usando valores por defecto: {err}"
+                )),
+            ),
+        }
+    }
+
+    /// Writes the config atomically: temp file in the same dir, then rename.
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!("{CONFIG_FILE}.tmp"));
+        let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, dir.join(CONFIG_FILE)).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+    }
+
+    /// Stored mode if it is still supported, else the adapter default.
+    pub fn mode(&self, id: &str) -> PermissionMode {
+        self.adapters
+            .get(id)
+            .and_then(|entry| entry.permission_mode)
+            .filter(|mode| permission_args(id, *mode).is_some())
+            .unwrap_or_else(|| default_mode(id))
+    }
+
+    pub fn extra_args(&self, id: &str) -> Vec<String> {
+        self.adapters
+            .get(id)
+            .map(|entry| entry.extra_args.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_mode(&mut self, id: &str, mode: PermissionMode) {
+        self.adapters
+            .entry(id.to_string())
+            .or_default()
+            .permission_mode = Some(mode);
+    }
+
+    pub fn set_extra_args(&mut self, id: &str, args: Vec<String>) {
+        self.adapters.entry(id.to_string()).or_default().extra_args = args;
+    }
+
+    /// Mode after the optional env override (`over` = value of the variable).
+    pub fn effective_mode(&self, id: &str, over: Option<&str>) -> PermissionMode {
+        match over.and_then(PermissionMode::parse) {
+            Some(mode) if permission_args(id, mode).is_some() => mode,
+            Some(_) => PermissionMode::Default,
+            None => self.mode(id),
+        }
+    }
+
+    /// Full launch flags (permission flags then extra args) with an explicit override.
+    pub fn launch_args_with(&self, id: &str, over: Option<&str>) -> Vec<String> {
+        let mode = self.effective_mode(id, over);
+        let mut args = permission_args(id, mode).unwrap_or_default();
+        args.extend(self.extra_args(id));
+        args
+    }
+
+    /// Full launch flags honoring `DRAGON_PERMISSION_MODE`.
+    pub fn launch_args(&self, id: &str) -> Vec<String> {
+        self.launch_args_with(id, std::env::var(ENV_PERMISSION_MODE).ok().as_deref())
+    }
+
+    /// True when the adapter would run without permission checks.
+    pub fn is_yolo(&self, id: &str) -> bool {
+        let over = std::env::var(ENV_PERMISSION_MODE).ok();
+        self.effective_mode(id, over.as_deref()) == PermissionMode::Yolo
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("dragon-cfg-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn serde_round_trip_and_persistence() {
+        let dir = temp_dir("rt");
+        let mut config = AppConfig::default();
+        config.set_mode("claude-code", PermissionMode::Plan);
+        config.set_extra_args("claude-code", vec!["--foo".into()]);
+        config.save(&dir).unwrap();
+        let (loaded, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        assert_eq!(loaded, config);
+        assert!(!dir.join("config.json.tmp").exists(), "temp renamed away");
+        // Overwriting works too.
+        config.set_mode("claude-code", PermissionMode::Yolo);
+        config.save(&dir).unwrap();
+        assert_eq!(
+            AppConfig::load(&dir).0.mode("claude-code"),
+            PermissionMode::Yolo
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_file_gives_defaults_without_notice() {
+        let (config, notice) = AppConfig::load(&temp_dir("none"));
+        assert_eq!(config, AppConfig::default());
+        assert_eq!(notice, None);
+    }
+
+    #[test]
+    fn corrupt_json_gives_defaults_and_notice() {
+        let dir = temp_dir("bad");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), "{ not json").unwrap();
+        let (config, notice) = AppConfig::load(&dir);
+        assert_eq!(config, AppConfig::default());
+        assert!(notice.unwrap().contains("corrupto"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_fields_and_unknown_mode_fall_back() {
+        let dir = temp_dir("partial");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(CONFIG_FILE),
+            r#"{"adapters":{"codex":{"extra_args":["-x"]},"claude-code":{"permission_mode":"bogus"}}}"#,
+        )
+        .unwrap();
+        let (config, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        assert_eq!(
+            config.mode("codex"),
+            PermissionMode::Default,
+            "absent = default"
+        );
+        assert_eq!(config.extra_args("codex"), ["-x"]);
+        assert_eq!(config.mode("claude-code"), PermissionMode::Default);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn defaults_are_safe_for_every_adapter() {
+        let config = AppConfig::default();
+        for id in ADAPTER_IDS {
+            assert_eq!(config.mode(id), PermissionMode::Default, "{id}");
+            assert_eq!(default_mode(id), PermissionMode::Default, "{id}");
+        }
+    }
+
+    #[test]
+    fn unsupported_modes_are_hidden_and_stored_ones_ignored() {
+        assert_eq!(supported_modes("pi"), [PermissionMode::Default]);
+        assert_eq!(supported_modes("strata"), [PermissionMode::Default]);
+        assert_eq!(supported_modes("claude-code").len(), 4);
+        let mut config = AppConfig::default();
+        config.set_mode("pi", PermissionMode::Plan);
+        assert_eq!(config.mode("pi"), PermissionMode::Default);
+    }
+
+    #[test]
+    fn launch_args_combine_permission_and_extra() {
+        let mut config = AppConfig::default();
+        config.set_mode("claude-code", PermissionMode::Yolo);
+        config.set_extra_args("claude-code", split_extra_args("--add-dir  ../x"));
+        assert_eq!(
+            config.launch_args_with("claude-code", None),
+            ["--dangerously-skip-permissions", "--add-dir", "../x"]
+        );
+    }
+
+    #[test]
+    fn env_override_wins_when_supported() {
+        let mut config = AppConfig::default();
+        config.set_mode("claude-code", PermissionMode::Yolo);
+        assert_eq!(
+            config.launch_args_with("claude-code", Some("plan")),
+            ["--permission-mode", "plan"]
+        );
+        assert!(config.launch_args_with("pi", Some("yolo")).is_empty());
+        assert_eq!(
+            config.effective_mode("claude-code", Some("nonsense")),
+            PermissionMode::Yolo
+        );
+    }
+}

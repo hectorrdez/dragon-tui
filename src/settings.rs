@@ -2,11 +2,12 @@
 //! Checks run on a background thread with its own tokio runtime, so the UI
 //! never waits on them. The result lands in a shared slot that `render` reads.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use futures::future::join_all;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -19,10 +20,12 @@ use tokio::time::timeout;
 
 use crate::agent::strata::DEFAULT_BASE_URL;
 use crate::agent::which::resolve_exe;
+use crate::config::{self, AppConfig, PermissionMode};
 use crate::icons::{self, Icon};
 use crate::theme;
 
-pub const KEY_HINTS: &str = " Up/Down elegir   Esc volver   q salir";
+pub const KEY_HINTS: &str =
+    " Up/Down elegir   Tab campo   Izq/Der/Enter cambiar   Esc volver   q salir";
 const TITLE: &str = "Ajustes - Adaptadores";
 const DETAIL_TITLE: &str = "Detalle";
 
@@ -51,15 +54,29 @@ pub struct AdapterStatus {
 /// Latest results, written by the background thread. `None` while checking.
 type Slot = Arc<Mutex<Option<Vec<AdapterStatus>>>>;
 
+/// Editable field of the selected adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Permission,
+    Args,
+}
+
 pub struct SettingsScreen {
     pub selected: usize,
+    pub field: Field,
     results: Slot,
+    config_dir: PathBuf,
+    pub config: AppConfig,
+    /// Config load/save problem shown in the detail pane.
+    pub notice: Option<String>,
+    /// Text being typed into "Args extra" (None = not editing).
+    editing: Option<String>,
 }
 
 impl SettingsScreen {
     /// Opens the screen and starts a background check of every adapter.
-    pub fn open() -> Self {
-        let screen = Self::pending();
+    pub fn open(config_dir: PathBuf) -> Self {
+        let screen = Self::pending(config_dir);
         let slot = Arc::clone(&screen.results);
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -76,10 +93,96 @@ impl SettingsScreen {
         screen
     }
 
-    fn pending() -> Self {
+    fn pending(config_dir: PathBuf) -> Self {
+        let (config, notice) = AppConfig::load(&config_dir);
         Self {
             selected: 0,
+            field: Field::Permission,
             results: Arc::new(Mutex::new(None)),
+            config_dir,
+            config,
+            notice,
+            editing: None,
+        }
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    fn adapter_id(&self) -> &'static str {
+        config::ADAPTER_IDS[self.selected]
+    }
+
+    /// Switches between the "Permisos" and "Args extra" rows.
+    pub fn toggle_field(&mut self) {
+        self.field = match self.field {
+            Field::Permission => Field::Args,
+            Field::Args => Field::Permission,
+        };
+    }
+
+    /// Moves the selected adapter's mode `step` positions among the modes it
+    /// supports (wrapping) and saves immediately.
+    pub fn cycle_mode(&mut self, step: isize) {
+        let id = self.adapter_id();
+        let modes = config::supported_modes(id);
+        if modes.len() < 2 {
+            return;
+        }
+        let current = modes
+            .iter()
+            .position(|m| *m == self.config.mode(id))
+            .unwrap_or(0) as isize;
+        let next = (current + step).rem_euclid(modes.len() as isize) as usize;
+        self.config.set_mode(id, modes[next]);
+        self.save();
+    }
+
+    fn save(&mut self) {
+        self.notice = self
+            .config
+            .save(&self.config_dir)
+            .err()
+            .map(|err| format!("no se pudo guardar {}: {err}", config::CONFIG_FILE));
+    }
+
+    /// Enter on a row: cycles the mode, or starts editing the extra args.
+    pub fn activate(&mut self) {
+        match self.field {
+            Field::Permission => self.cycle_mode(1),
+            Field::Args => {
+                let current = self.config.extra_args(self.adapter_id()).join(" ");
+                self.editing = Some(current);
+            }
+        }
+    }
+
+    /// Keys while editing "Args extra": Enter saves, Esc cancels.
+    pub fn edit_key(&mut self, key: KeyEvent) {
+        let Some(buffer) = self.editing.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Enter => {
+                let args = config::split_extra_args(buffer);
+                self.editing = None;
+                let id = self.adapter_id();
+                self.config.set_extra_args(id, args);
+                self.save();
+            }
+            KeyCode::Esc => self.editing = None,
+            KeyCode::Backspace => {
+                buffer.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                buffer.push(c);
+            }
+            _ => {}
         }
     }
 
@@ -228,6 +331,70 @@ fn badge_icon(status: Option<&AdapterStatus>) -> Icon {
     }
 }
 
+/// "Permisos" and "Args extra" rows of the selected adapter, plus notices.
+fn permission_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
+    let id = config::ADAPTER_IDS[screen.selected];
+    let focus = |field: Field| {
+        if screen.field == field {
+            Style::new().bg(theme::SURFACE_HIGH).fg(theme::TEXT)
+        } else {
+            Style::new().fg(theme::TEXT)
+        }
+    };
+    let modes = config::supported_modes(id);
+    let mode = screen.config.mode(id);
+    let mut mode_row = vec![
+        Span::styled("Permisos:   ", focus(Field::Permission)),
+        Span::styled(
+            if modes.len() > 1 {
+                format!("< {} >", mode.label())
+            } else {
+                format!("{} (sin otros modos)", mode.label())
+            },
+            focus(Field::Permission).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if mode == PermissionMode::Yolo {
+        mode_row.push(Span::raw(" "));
+        mode_row.push(theme::yolo_badge());
+    }
+    let args_text = match &screen.editing {
+        Some(buffer) => format!("{buffer}_"),
+        None => {
+            let args = screen.config.extra_args(id).join(" ");
+            if args.is_empty() {
+                "(vacio)".to_string()
+            } else {
+                args
+            }
+        }
+    };
+    let mut lines = vec![
+        Line::raw(""),
+        Line::from(mode_row),
+        Line::from(vec![
+            Span::styled("Args extra: ", focus(Field::Args)),
+            Span::styled(args_text, focus(Field::Args).add_modifier(Modifier::BOLD)),
+        ]),
+    ];
+    if mode == PermissionMode::Yolo {
+        lines.push(Line::styled(
+            format!(
+                "{} YOLO: el agente ejecuta todo sin pedir permiso.",
+                icons::g(Icon::Warning)
+            ),
+            Style::new().fg(theme::STATUS_ERROR),
+        ));
+    }
+    if let Some(notice) = &screen.notice {
+        lines.push(Line::styled(
+            notice.clone(),
+            Style::new().fg(theme::STATUS_ERROR),
+        ));
+    }
+    lines
+}
+
 pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
     let title = theme::panel_title(Icon::Settings, TITLE, Some(ADAPTER_NAMES.len()), true);
     let block = theme::panel_block(title, true);
@@ -272,7 +439,7 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
         .collect();
     frame.render_widget(Paragraph::new(rows), table);
 
-    let detail_lines = match statuses {
+    let mut detail_lines = match statuses {
         None => vec![Line::styled(
             "Comprobando adaptadores...",
             Style::new().fg(theme::TEXT_SECONDARY),
@@ -295,6 +462,7 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
             None => Vec::new(),
         },
     };
+    detail_lines.extend(permission_lines(screen));
     frame.render_widget(
         Paragraph::new(detail_lines)
             .wrap(Wrap { trim: true })
@@ -319,11 +487,26 @@ mod tests {
     const WIDTH: u16 = 100;
     const HEIGHT: u16 = 20;
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("dragon-settings-{tag}-{nanos}"))
+    }
+
+    fn pending() -> SettingsScreen {
+        SettingsScreen::pending(temp_dir("none"))
+    }
+
     fn seeded(selected: usize, statuses: Vec<AdapterStatus>) -> SettingsScreen {
-        SettingsScreen {
-            selected,
-            results: Arc::new(Mutex::new(Some(statuses))),
-        }
+        let screen = pending();
+        *screen.results.lock().unwrap() = Some(statuses);
+        SettingsScreen { selected, ..screen }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     fn sample_statuses() -> Vec<AdapterStatus> {
@@ -474,7 +657,7 @@ mod tests {
 
     #[test]
     fn render_while_checking_shows_all_adapter_names() {
-        let text = buffer_text(&render_screen(&SettingsScreen::pending()));
+        let text = buffer_text(&render_screen(&pending()));
         for name in ADAPTER_NAMES {
             assert!(text.contains(name), "missing {name}");
         }
@@ -517,7 +700,7 @@ mod tests {
 
     #[test]
     fn open_starts_pending_at_first_row() {
-        let screen = SettingsScreen::pending();
+        let screen = pending();
         assert_eq!(screen.selected, 0);
         assert!(screen.statuses().is_none());
     }
@@ -543,5 +726,79 @@ mod tests {
         let ascii = crate::icons::with_ascii(true, || buffer_text(&render_screen(&screen)));
         assert!(ascii.contains("v CONECTADO"));
         assert!(!ascii.contains("✔"));
+    }
+
+    #[test]
+    fn default_for_claude_is_safe_and_yolo_is_opt_in() {
+        let screen = seeded(1, sample_statuses());
+        let text = buffer_text(&render_screen(&screen));
+        assert!(text.contains("Permisos:"));
+        assert!(text.contains("Args extra:"));
+        assert!(text.contains("< Por defecto >"));
+        assert!(!text.contains("⚠ YOLO"));
+        assert!(!text.contains("sin pedir permiso"));
+    }
+
+    #[test]
+    fn unsupported_modes_are_hidden_for_pi() {
+        let mut screen = seeded(3, sample_statuses());
+        screen.cycle_mode(1);
+        let text = buffer_text(&render_screen(&screen));
+        assert!(text.contains("Por defecto (sin otros modos)"));
+        assert!(!text.contains("⚠ YOLO"));
+    }
+
+    #[test]
+    fn cycling_changes_mode_and_persists() {
+        let dir = temp_dir("cycle");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = 1;
+        assert_eq!(screen.config.mode("claude-code"), PermissionMode::Default);
+        screen.cycle_mode(-1); // Default wraps to Yolo
+        assert_eq!(screen.config.mode("claude-code"), PermissionMode::Yolo);
+        screen.cycle_mode(-1); // Plan
+        let (saved, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        assert_eq!(saved.mode("claude-code"), PermissionMode::Plan);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn editing_args_saves_on_enter_and_cancels_on_esc() {
+        let dir = temp_dir("args");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = 2;
+        screen.toggle_field();
+        assert_eq!(screen.field, Field::Args);
+        screen.activate();
+        assert!(screen.is_editing());
+        for c in "--foo bar".chars() {
+            screen.edit_key(key(KeyCode::Char(c)));
+        }
+        screen.edit_key(key(KeyCode::Enter));
+        assert!(!screen.is_editing());
+        assert_eq!(
+            AppConfig::load(&dir).0.extra_args("codex"),
+            ["--foo", "bar"]
+        );
+
+        screen.activate();
+        screen.edit_key(key(KeyCode::Char('x')));
+        screen.edit_key(key(KeyCode::Esc));
+        assert_eq!(
+            AppConfig::load(&dir).0.extra_args("codex"),
+            ["--foo", "bar"]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn corrupt_config_shows_notice() {
+        let dir = temp_dir("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::CONFIG_FILE), "nope").unwrap();
+        let screen = SettingsScreen::pending(dir.clone());
+        assert!(screen.notice.is_some());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -843,7 +843,9 @@ mod tests {
         assert!(!buffer_text(&render(&app)).contains(WELCOME_HINT));
 
         let mut app = App::new();
-        app.settings = Some(crate::settings::SettingsScreen::open());
+        app.settings = Some(crate::settings::SettingsScreen::open(
+            std::env::temp_dir().join("dragon-ui-settings-none"),
+        ));
         assert!(!buffer_text(&render(&app)).contains(WELCOME_HINT));
 
         let fx = crate::enrage::test_support::FakeHarness::new(

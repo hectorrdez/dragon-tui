@@ -7,6 +7,7 @@ use tokio::process::{Child, ChildStdin, Command};
 
 use super::adapter::{AgentAdapter, EventStream};
 use super::event::AgentEvent;
+use crate::config::PermissionMode;
 
 /// Adapter for the Pi coding agent running in RPC mode (`pi --mode rpc`).
 ///
@@ -18,16 +19,24 @@ pub struct PiAdapter {
     model: Option<String>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    extra_args: Vec<String>,
+}
+
+/// Pi has no permission flags (`pi --help`; its tools run unprompted), so only
+/// the default mode exists. Gap: no approve/plan mode to map.
+pub fn permission_args(mode: PermissionMode) -> Option<Vec<String>> {
+    (mode == PermissionMode::Default).then(Vec::new)
 }
 
 /// Arguments of the RPC process. Empty `model` keeps the CLI default.
-pub fn rpc_args(model: Option<&str>) -> Vec<String> {
+pub fn rpc_args(model: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut args: Vec<String> = ["--mode", "rpc", "--no-session"]
         .map(str::to_string)
         .to_vec();
     if let Some(model) = model {
         args.extend(["--model".to_string(), model.to_string()]);
     }
+    args.extend(extra.iter().cloned());
     args
 }
 
@@ -45,7 +54,14 @@ impl PiAdapter {
             model: None,
             child: None,
             stdin: None,
+            extra_args: Vec::new(),
         }
+    }
+
+    /// User args appended to the RPC process arguments.
+    pub fn with_extra_args(mut self, extra: Vec<String>) -> Self {
+        self.extra_args = extra;
+        self
     }
 
     /// Model pattern or id passed as `--model` (`provider/id` accepted). Blank
@@ -71,7 +87,7 @@ impl AgentAdapter for PiAdapter {
         }
 
         let mut child = Command::new(&self.program)
-            .args(rpc_args(self.model.as_deref()))
+            .args(rpc_args(self.model.as_deref(), &self.extra_args))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -240,14 +256,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_default_permission_mode_is_supported() {
+        assert_eq!(permission_args(PermissionMode::Default), Some(vec![]));
+        assert_eq!(permission_args(PermissionMode::Yolo), None);
+        assert_eq!(permission_args(PermissionMode::Plan), None);
+    }
+
+    #[test]
+    fn rpc_args_append_extra_after_model() {
+        assert_eq!(
+            rpc_args(Some("x/y"), &["--foo".to_string()]),
+            ["--mode", "rpc", "--no-session", "--model", "x/y", "--foo"]
+        );
+    }
+
+    #[test]
     fn rpc_args_without_model_keep_cli_default() {
-        assert_eq!(rpc_args(None), ["--mode", "rpc", "--no-session"]);
+        assert_eq!(rpc_args(None, &[]), ["--mode", "rpc", "--no-session"]);
     }
 
     #[test]
     fn rpc_args_pass_provider_model_pattern() {
         assert_eq!(
-            rpc_args(Some("openai/gpt-5.5")),
+            rpc_args(Some("openai/gpt-5.5"), &[]),
             ["--mode", "rpc", "--no-session", "--model", "openai/gpt-5.5"]
         );
     }

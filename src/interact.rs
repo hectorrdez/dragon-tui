@@ -206,8 +206,9 @@ impl Interact {
         }
     }
 
-    pub fn with_real_adapters() -> Self {
-        Self::new(Arc::new(LiveBridge(Arc::new(RealFactory))))
+    /// Real adapters reading `config.json` from `config_dir`.
+    pub fn with_real_adapters_in(config_dir: std::path::PathBuf) -> Self {
+        Self::new(Arc::new(LiveBridge(Arc::new(RealFactory::new(config_dir)))))
     }
 
     /// True while keys must reach `handle_key` untouched (typing or prompt open).

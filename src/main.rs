@@ -5,6 +5,7 @@ mod agent;
 mod app;
 mod art;
 mod blocks;
+mod config;
 mod confirm;
 mod dialog;
 mod enrage;

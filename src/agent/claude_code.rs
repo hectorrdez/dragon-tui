@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use super::adapter::{AgentAdapter, EventStream};
 use super::event::{AgentEvent, questions_from_args};
+use crate::config::PermissionMode;
 
 const CLAUDE_BIN: &str = "claude";
 
@@ -27,10 +28,28 @@ pub struct ClaudeCodeAdapter {
     session_id: Arc<Mutex<Option<String>>>,
     tx: Option<mpsc::UnboundedSender<AgentEvent>>,
     child: Option<Child>,
+    extra_args: Vec<String>,
+}
+
+/// Permission flags of `mode` (`claude --help`). `None` = unsupported.
+pub fn permission_args(mode: PermissionMode) -> Option<Vec<String>> {
+    let args: &[&str] = match mode {
+        PermissionMode::Default => &[],
+        PermissionMode::AcceptEdits => &["--permission-mode", "acceptEdits"],
+        PermissionMode::Plan => &["--permission-mode", "plan"],
+        PermissionMode::Yolo => &["--dangerously-skip-permissions"],
+    };
+    Some(args.iter().map(|a| a.to_string()).collect())
 }
 
 /// Arguments of one headless turn. Empty `model` keeps the CLI default.
-pub fn turn_args(message: &str, resume: Option<&str>, model: Option<&str>) -> Vec<String> {
+/// `extra` (permission flags + user args) goes last.
+pub fn turn_args(
+    message: &str,
+    resume: Option<&str>,
+    model: Option<&str>,
+    extra: &[String],
+) -> Vec<String> {
     let mut args: Vec<String> = ["-p", message, "--output-format", "stream-json", "--verbose"]
         .map(str::to_string)
         .to_vec();
@@ -40,6 +59,7 @@ pub fn turn_args(message: &str, resume: Option<&str>, model: Option<&str>) -> Ve
     if let Some(id) = resume {
         args.extend(["--resume".to_string(), id.to_string()]);
     }
+    args.extend(extra.iter().cloned());
     args
 }
 
@@ -52,7 +72,14 @@ impl ClaudeCodeAdapter {
             session_id: Arc::new(Mutex::new(session_id)),
             tx: None,
             child: None,
+            extra_args: Vec::new(),
         }
+    }
+
+    /// Permission flags and user args appended to every turn.
+    pub fn with_extra_args(mut self, extra: Vec<String>) -> Self {
+        self.extra_args = extra;
+        self
     }
 
     /// Uses a specific executable (e.g. a resolved `claude.cmd` shim).
@@ -102,7 +129,12 @@ impl AgentAdapter for ClaudeCodeAdapter {
         }
 
         let session = self.session_id();
-        let args = turn_args(&message, session.as_deref(), self.model.as_deref());
+        let args = turn_args(
+            &message,
+            session.as_deref(),
+            self.model.as_deref(),
+            &self.extra_args,
+        );
         let mut cmd = Command::new(&self.program);
         cmd.args(args);
         if let Some(cwd) = &self.cwd {
@@ -388,15 +420,40 @@ mod tests {
     #[test]
     fn turn_args_without_model_or_session_keep_cli_default() {
         assert_eq!(
-            turn_args("hola", None, None),
+            turn_args("hola", None, None, &[]),
             ["-p", "hola", "--output-format", "stream-json", "--verbose"]
         );
     }
 
     #[test]
+    fn permission_args_map_every_mode() {
+        let args = |m| permission_args(m).unwrap();
+        assert!(args(PermissionMode::Default).is_empty());
+        assert_eq!(
+            args(PermissionMode::AcceptEdits),
+            ["--permission-mode", "acceptEdits"]
+        );
+        assert_eq!(args(PermissionMode::Plan), ["--permission-mode", "plan"]);
+        assert_eq!(
+            args(PermissionMode::Yolo),
+            ["--dangerously-skip-permissions"]
+        );
+    }
+
+    #[test]
+    fn turn_args_append_extra_after_model_and_resume() {
+        let extra = permission_args(PermissionMode::Yolo).unwrap();
+        let args = turn_args("hola", Some("s1"), Some("opus"), &extra);
+        assert_eq!(args.last().unwrap(), "--dangerously-skip-permissions");
+        let model = args.iter().position(|a| a == "--model").unwrap();
+        let resume = args.iter().position(|a| a == "--resume").unwrap();
+        assert!(model < resume && resume < args.len() - 1);
+    }
+
+    #[test]
     fn turn_args_pass_model_before_resume() {
         assert_eq!(
-            turn_args("hola", Some("sess-1"), Some("opus")),
+            turn_args("hola", Some("sess-1"), Some("opus"), &[]),
             [
                 "-p",
                 "hola",

@@ -12,6 +12,12 @@ use tokio::sync::mpsc;
 
 use super::adapter::{AgentAdapter, EventStream};
 use super::event::AgentEvent;
+use crate::config::PermissionMode;
+
+/// Strata is a plain chat endpoint: no tools, so permissions do not apply.
+pub fn permission_args(mode: PermissionMode) -> Option<Vec<String>> {
+    (mode == PermissionMode::Default).then(Vec::new)
+}
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080";
 pub const DEFAULT_MODEL: &str = "strata";

@@ -67,6 +67,8 @@ pub struct AgentDetail {
     /// Index of the highlighted tool call. Always 0 when there are none.
     pub selected_tool: usize,
     pub subagents: Vec<SubagentNode>,
+    /// Runs without permission checks (shows the YOLO warning badge).
+    pub yolo: bool,
 }
 
 impl AgentDetail {
@@ -84,6 +86,7 @@ impl AgentDetail {
             tools: Vec::new(),
             selected_tool: 0,
             subagents: Vec::new(),
+            yolo: info.yolo,
         }
     }
 
@@ -336,14 +339,20 @@ fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let lines = vec![
-        Line::from(vec![
-            Span::styled(
-                detail.name.as_str(),
-                Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            theme::status_badge(detail.status),
-        ]),
+        Line::from(
+            vec![
+                Span::styled(
+                    detail.name.as_str(),
+                    Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                theme::status_badge(detail.status),
+            ]
+            .into_iter()
+            .chain(detail.yolo.then(|| Span::raw(" ")))
+            .chain(detail.yolo.then(theme::yolo_badge))
+            .collect::<Vec<_>>(),
+        ),
         Line::styled(
             detail.model.as_str(),
             Style::new().fg(theme::TEXT_SECONDARY),

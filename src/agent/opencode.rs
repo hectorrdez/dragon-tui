@@ -35,6 +35,14 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use super::adapter::{AgentAdapter, EventStream};
 use super::event::{AgentEvent, questions_from_args};
+use crate::config::PermissionMode;
+
+/// The adapter talks to an already running `opencode serve`, so launch flags
+/// never reach it. `opencode run --auto` exists but is not usable here: gap,
+/// permissions are configured in the server's own config.
+pub fn permission_args(mode: PermissionMode) -> Option<Vec<String>> {
+    (mode == PermissionMode::Default).then(Vec::new)
+}
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:4096";
 

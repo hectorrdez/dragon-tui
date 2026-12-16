@@ -9,6 +9,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::actions::{self, Action, Launcher, SavePrompt, SaveResult};
 use crate::agent::event::AgentEvent;
 use crate::blocks::{self, Block, BlockState, HitTarget};
+use crate::config::AppConfig;
 use crate::enrage::EnrageState;
 use crate::harness::watcher::{HarnessEvent, HarnessWatcher};
 use crate::interact::{self, Interact};
@@ -186,11 +187,13 @@ impl App {
 
     /// App that persists sessions under `store_root`, using the real adapters.
     pub fn with_store_root(store_root: PathBuf) -> Self {
-        Self::with_hub(store_root, Hub::with_real_adapters())
+        let hub = Hub::with_real_adapters_in(store_root.clone());
+        Self::with_hub(store_root, hub)
     }
 
     /// App with an injected live hub (tests pass fake adapters).
     pub fn with_hub(store_root: PathBuf, hub: Hub) -> Self {
+        let interact = Interact::with_real_adapters_in(store_root.clone());
         Self {
             should_quit: false,
             focus: Focus::Chat,
@@ -217,7 +220,7 @@ impl App {
             streaming: HashSet::new(),
             hub,
             pickers: HashMap::new(),
-            interact: Interact::with_real_adapters(),
+            interact,
             confirm: None,
             closed: HashSet::new(),
             usage_claude: crate::usage::UsageMonitor::start(
@@ -389,7 +392,8 @@ impl App {
         } else {
             meta.model.clone()
         };
-        let info = AgentInfo::new(&meta.id, &meta.title, &model, Status::Idle);
+        let mut info = AgentInfo::new(&meta.id, &meta.title, &model, Status::Idle);
+        info.yolo = AppConfig::load(&self.store_root).0.is_yolo(&meta.agent);
         self.details
             .insert(info.id.clone(), AgentDetail::new(&info));
         self.agents.agents.push(info);
@@ -646,7 +650,7 @@ impl App {
         }
 
         if key.code == KeyCode::F(2) {
-            self.settings = Some(SettingsScreen::open());
+            self.settings = Some(SettingsScreen::open(self.store_root.clone()));
             return;
         }
 
@@ -744,10 +748,22 @@ impl App {
         let Some(settings) = self.settings.as_mut() else {
             return;
         };
+        if settings.is_editing() {
+            settings.edit_key(key);
+            return;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::F(2) => self.settings = None,
             KeyCode::Up => settings.select_prev(),
             KeyCode::Down => settings.select_next(),
+            KeyCode::Tab => settings.toggle_field(),
+            KeyCode::Left if settings.field == crate::settings::Field::Permission => {
+                settings.cycle_mode(-1)
+            }
+            KeyCode::Right if settings.field == crate::settings::Field::Permission => {
+                settings.cycle_mode(1)
+            }
+            KeyCode::Enter => settings.activate(),
             KeyCode::Char('q')
                 if !key
                     .modifiers
@@ -1810,6 +1826,50 @@ mod tests {
         assert_eq!(app.settings.as_ref().unwrap().selected, 2);
         app.on_key(key(KeyCode::Up));
         assert_eq!(app.settings.as_ref().unwrap().selected, 1);
+    }
+
+    #[test]
+    fn settings_keyboard_cycles_permission_and_persists() {
+        let root = temp_store_root("settings-cycle");
+        let mut app = App::with_store_root(root.clone());
+        app.on_key(key(KeyCode::F(2)));
+        app.on_key(key(KeyCode::Down)); // Claude Code, default Default
+        app.on_key(key(KeyCode::Left)); // Default -> Yolo (wraps)
+        app.on_key(key(KeyCode::Left)); // Yolo -> Plan
+        assert_eq!(
+            AppConfig::load(&root).0.mode("claude-code"),
+            crate::config::PermissionMode::Plan
+        );
+        app.on_key(key(KeyCode::Enter)); // Plan -> Yolo
+        assert_eq!(
+            AppConfig::load(&root).0.mode("claude-code"),
+            crate::config::PermissionMode::Yolo
+        );
+        // Editing args swallows 'q' instead of quitting.
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn yolo_agent_gets_badge_when_loaded() {
+        let root = temp_store_root("yolo-badge");
+        let mut cfg = AppConfig::default();
+        cfg.set_mode("claude-code", crate::config::PermissionMode::Yolo);
+        cfg.save(&root).unwrap();
+        let mut app = App::with_store_root(root.clone());
+        app.ensure_agent(&SessionMeta {
+            id: "s1".into(),
+            title: "t".into(),
+            agent: "claude-code".into(),
+            model: String::new(),
+            cwd: String::new(),
+            created_at: 1,
+        });
+        assert!(app.agents.agents.iter().any(|a| a.yolo));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

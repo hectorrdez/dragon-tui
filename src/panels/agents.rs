@@ -31,6 +31,8 @@ pub struct AgentInfo {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
+    /// Runs without permission checks (shows the YOLO warning badge).
+    pub yolo: bool,
 }
 
 impl AgentInfo {
@@ -43,6 +45,7 @@ impl AgentInfo {
             input_tokens: 0,
             output_tokens: 0,
             cost_usd: 0.0,
+            yolo: false,
         }
     }
 }
@@ -319,15 +322,18 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
             ));
         }
         lines.push(Line::from(head).style(row_style));
-        lines.push(
-            Line::from(vec![
-                Span::raw(" "),
-                theme::status_badge(agent.status),
-                Span::styled(format!(" {} ", icons::g(Icon::Dot)), theme::dim()),
-                Span::styled(agent.model.as_str(), theme::dim()),
-            ])
-            .style(row_style),
-        );
+        let mut status_line = vec![Span::raw(" "), theme::status_badge(agent.status)];
+        if agent.yolo {
+            // Right after the status so narrow panels never truncate it.
+            status_line.push(Span::raw(" "));
+            status_line.push(theme::yolo_badge());
+        }
+        status_line.push(Span::styled(
+            format!(" {} ", icons::g(Icon::Dot)),
+            theme::dim(),
+        ));
+        status_line.push(Span::styled(agent.model.as_str(), theme::dim()));
+        lines.push(Line::from(status_line).style(row_style));
         lines.push(
             Line::from(Span::styled(
                 format!(" in {} out {}", agent.input_tokens, agent.output_tokens),
@@ -517,6 +523,16 @@ mod tests {
         assert!(text.contains("ERROR"));
         assert!(text.contains("in 1200 out 340"));
         assert!(text.contains("$0.0123"));
+    }
+
+    #[test]
+    fn render_shows_yolo_badge_only_for_yolo_agents() {
+        let mut yolo = AgentInfo::new("a", "uno", "claude", Status::Idle);
+        yolo.yolo = true;
+        let safe = AgentInfo::new("b", "dos", "codex", Status::Idle);
+        let text = render_text(&AgentsPanel::new(vec![yolo, safe]), true);
+        assert_eq!(text.matches("YOLO").count(), 1);
+        assert!(text.contains("⚠ YOLO"));
     }
 
     #[test]

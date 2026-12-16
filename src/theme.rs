@@ -107,6 +107,11 @@ pub fn labeled_badge(icon: Icon, label: &'static str, color: Color) -> Span<'sta
     )
 }
 
+/// Warning badge of an agent running without permission checks (`⚠ YOLO`).
+pub fn yolo_badge() -> Span<'static> {
+    labeled_badge(Icon::Warning, "YOLO", STATUS_ERROR)
+}
+
 /// Secondary, dimmed text.
 pub fn dim() -> Style {
     Style::new().fg(TEXT_SECONDARY)

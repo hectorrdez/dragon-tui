@@ -8,6 +8,7 @@ use tokio::process::{Child, Command};
 
 use super::adapter::{AgentAdapter, EventStream};
 use super::event::AgentEvent;
+use crate::config::PermissionMode;
 
 /// Adapter for the Codex CLI: runs `codex exec --json "<prompt>"` and maps
 /// its JSONL stdout to `AgentEvent`s.
@@ -20,14 +21,28 @@ pub struct CodexAdapter {
     model: Option<String>,
     prompt: Option<String>,
     child: Option<Child>,
+    extra_args: Vec<String>,
+}
+
+/// Permission flags of `mode` (`codex exec --help`; this version has no
+/// `--full-auto`, so auto-edit maps to the workspace-write sandbox).
+pub fn permission_args(mode: PermissionMode) -> Option<Vec<String>> {
+    let args: &[&str] = match mode {
+        PermissionMode::Default => &[],
+        PermissionMode::AcceptEdits => &["--sandbox", "workspace-write"],
+        PermissionMode::Plan => &["--sandbox", "read-only"],
+        PermissionMode::Yolo => &["--dangerously-bypass-approvals-and-sandbox"],
+    };
+    Some(args.iter().map(|a| a.to_string()).collect())
 }
 
 /// Arguments of one `codex exec` run. Empty `model` keeps the CLI default.
-pub fn exec_args(prompt: &str, model: Option<&str>) -> Vec<String> {
+pub fn exec_args(prompt: &str, model: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut args = vec!["exec".to_string(), "--json".to_string()];
     if let Some(model) = model {
         args.extend(["-m".to_string(), model.to_string()]);
     }
+    args.extend(extra.iter().cloned());
     args.push(prompt.to_string());
     args
 }
@@ -53,7 +68,14 @@ impl CodexAdapter {
             model: None,
             prompt: None,
             child: None,
+            extra_args: Vec::new(),
         }
+    }
+
+    /// Permission flags and user args placed before the prompt.
+    pub fn with_extra_args(mut self, extra: Vec<String>) -> Self {
+        self.extra_args = extra;
+        self
     }
 }
 
@@ -65,7 +87,7 @@ impl AgentAdapter for CodexAdapter {
             .take()
             .ok_or("codex: no prompt queued, call send() before start()")?;
 
-        let args = exec_args(&prompt, self.model.as_deref());
+        let args = exec_args(&prompt, self.model.as_deref(), &self.extra_args);
         let mut command = Command::new(&self.program);
         command
             .args(args)
@@ -216,14 +238,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn permission_args_map_every_mode() {
+        let args = |m| permission_args(m).unwrap();
+        assert!(args(PermissionMode::Default).is_empty());
+        assert_eq!(
+            args(PermissionMode::AcceptEdits),
+            ["--sandbox", "workspace-write"]
+        );
+        assert_eq!(args(PermissionMode::Plan), ["--sandbox", "read-only"]);
+        assert_eq!(
+            args(PermissionMode::Yolo),
+            ["--dangerously-bypass-approvals-and-sandbox"]
+        );
+    }
+
+    #[test]
+    fn exec_args_put_extra_after_model_and_before_prompt() {
+        let extra = vec!["--dangerously-bypass-approvals-and-sandbox".to_string()];
+        assert_eq!(
+            exec_args("hola", Some("gpt-5.5"), &extra),
+            [
+                "exec",
+                "--json",
+                "-m",
+                "gpt-5.5",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "hola"
+            ]
+        );
+    }
+
+    #[test]
     fn exec_args_without_model_keep_cli_default() {
-        assert_eq!(exec_args("hola", None), ["exec", "--json", "hola"]);
+        assert_eq!(exec_args("hola", None, &[]), ["exec", "--json", "hola"]);
     }
 
     #[test]
     fn exec_args_pass_model_as_short_flag_before_prompt() {
         assert_eq!(
-            exec_args("hola", Some("gpt-5.5")),
+            exec_args("hola", Some("gpt-5.5"), &[]),
             ["exec", "--json", "-m", "gpt-5.5", "hola"]
         );
     }
