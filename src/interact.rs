@@ -614,7 +614,7 @@ pub fn render_prompt(frame: &mut Frame, area: Rect, prompt: &SpawnPrompt) {
     );
     frame.render_widget(Clear, popup);
     let block = theme::panel_block(
-        theme::panel_title(Icon::Dragon, "Nueva instancia", None, true),
+        theme::panel_title(Icon::Logo, "Nueva instancia", None, true),
         true,
     );
     let inner = block.inner(popup);

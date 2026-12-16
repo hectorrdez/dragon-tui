@@ -439,7 +439,7 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &NewConversationDialog) {
 
     frame.render_widget(
         Paragraph::new(lines).block(theme::panel_block(
-            theme::panel_title(Icon::Dragon, DIALOG_TITLE, None, true),
+            theme::panel_title(Icon::Logo, DIALOG_TITLE, None, true),
             true,
         )),
         popup,
@@ -826,7 +826,7 @@ mod tests {
     #[test]
     fn modal_shows_title_icon_and_agent_icons() {
         let text = buffer_text(&render_buffer(&NewConversationDialog::new()));
-        assert!(text.contains("♨ Nueva conversacion"));
+        assert!(text.contains("Ѫ Nueva conversacion"));
         for kind in AgentKind::ALL {
             let expected = format!("{} {}", kind.icon().unicode(), kind.label());
             assert!(text.contains(&expected), "missing {expected}");

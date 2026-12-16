@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/dragon.svg" width="96" alt="dragon-tui"></p>
+
 # dragon-tui
 
 Una TUI para terminal que orquesta varios agentes de IA desde una sola pantalla.

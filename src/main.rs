@@ -3,6 +3,7 @@ mod actions;
 #[allow(dead_code)]
 mod agent;
 mod app;
+mod art;
 mod blocks;
 mod confirm;
 mod dialog;

@@ -23,6 +23,16 @@ pub const STATUS_ERROR: Color = Color::Rgb(0xef, 0x44, 0x44);
 /// Raised surface (Stitch `surface-container-high`): selected rows.
 pub const SURFACE_HIGH: Color = Color::Rgb(0x2e, 0x29, 0x27);
 
+/// Orange (t = 0) to red (t = 1) blend between the two accent colors.
+pub fn accent_gradient(t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let (Color::Rgb(r0, g0, b0), Color::Rgb(r1, g1, b1)) = (ACCENT, ACCENT_SECONDARY) else {
+        return ACCENT;
+    };
+    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Color::Rgb(mix(r0, r1), mix(g0, g1), mix(b0, b1))
+}
+
 /// Left accent bar drawn on the selected row.
 /// Same glyph as `Icon::Bar`; the UI draws it through `icons::g(Icon::Bar)`.
 pub const SELECTED_BAR: &str = "▌";

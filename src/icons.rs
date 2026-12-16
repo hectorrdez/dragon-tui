@@ -43,7 +43,7 @@ pub enum Icon {
     Settings,
     Folder,
     Enrage,
-    Dragon,
+    Logo,
     Prompt,
     Bar,
     Collapsed,
@@ -90,7 +90,7 @@ impl Icon {
         Icon::Settings,
         Icon::Folder,
         Icon::Enrage,
-        Icon::Dragon,
+        Icon::Logo,
         Icon::Prompt,
         Icon::Bar,
         Icon::Collapsed,
@@ -137,7 +137,7 @@ impl Icon {
             Icon::Settings => "⚙",
             Icon::Folder => "▤",
             Icon::Enrage => "ϟ",
-            Icon::Dragon => "♨",
+            Icon::Logo => "Ѫ",
             Icon::Prompt => "›",
             Icon::Bar => "▌",
             Icon::Collapsed => "▸",
@@ -185,7 +185,7 @@ impl Icon {
             Icon::Settings => "*",
             Icon::Folder => "/",
             Icon::Enrage => "!",
-            Icon::Dragon => "@",
+            Icon::Logo => "@",
             Icon::Prompt => ">",
             Icon::Bar => "|",
             Icon::Collapsed => ">",
@@ -226,7 +226,7 @@ pub fn agent_icon(name: &str) -> Icon {
     } else if lower == "pi" || lower.starts_with("pi-") || lower.starts_with("pi ") {
         Icon::Pi
     } else {
-        Icon::Dragon
+        Icon::Logo
     }
 }
 
@@ -303,13 +303,31 @@ mod tests {
     }
 
     #[test]
+    fn logo_is_width_one_with_ascii_fallback() {
+        assert_eq!(Icon::Logo.unicode().width(), 1);
+        assert_ne!(Icon::Logo.unicode(), "♨");
+        assert_eq!(Icon::Logo.ascii(), "@");
+        with_ascii(true, || assert_eq!(g(Icon::Logo), "@"));
+    }
+
+    #[test]
+    fn app_icon_is_a_valid_ico_with_four_sizes() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/dragon.ico"))
+            .expect("assets/dragon.ico");
+        assert_eq!(&bytes[..4], &[0, 0, 1, 0]);
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 4);
+        let sizes: Vec<u8> = (0..4).map(|n| bytes[6 + n * 16]).collect();
+        assert_eq!(sizes, [16, 32, 48, 0], "0 means 256");
+    }
+
+    #[test]
     fn agent_icon_matches_known_agents() {
         assert_eq!(agent_icon("claude-sonnet"), Icon::ClaudeCode);
         assert_eq!(agent_icon("codex-1"), Icon::Codex);
         assert_eq!(agent_icon("strata"), Icon::Strata);
         assert_eq!(agent_icon("opencode"), Icon::Opencode);
         assert_eq!(agent_icon("pi"), Icon::Pi);
-        assert_eq!(agent_icon("otro"), Icon::Dragon);
+        assert_eq!(agent_icon("otro"), Icon::Logo);
     }
 
     #[test]

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff5a1f"/>
+      <stop offset="1" stop-color="#e03a1e"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="52" fill="#0d0b0b"/>
+  <!-- neck spikes -->
+  <path d="M52 214 L30 190 L66 192 L50 164 L84 178 L78 148 L104 170 Z" fill="#e03a1e"/>
+  <!-- horns -->
+  <path d="M116 88 C96 60 62 44 28 46 C56 56 76 72 86 98 Z" fill="#ff5a1f"/>
+  <path d="M138 82 C128 54 108 34 82 24 C100 42 108 60 112 88 Z" fill="#e03a1e"/>
+  <!-- head and neck -->
+  <path d="M46 226 C52 180 62 140 90 108 C112 84 150 78 178 88 L222 104
+           C236 109 238 124 226 130 L206 134 L214 146 L196 144 L200 158
+           L180 152 C170 176 150 190 128 196 C112 204 104 218 112 232 Z"
+        fill="url(#g)"/>
+  <!-- jaw shadow / mouth -->
+  <path d="M120 150 C146 150 176 142 206 134 L200 146 L190 142 L186 154 L172 148 C150 160 134 160 120 150 Z" fill="#0d0b0b"/>
+  <!-- nostril -->
+  <ellipse cx="214" cy="112" rx="5" ry="3.5" fill="#0d0b0b" transform="rotate(20 214 112)"/>
+  <!-- brow + eye -->
+  <path d="M120 104 C138 94 160 96 176 108 C158 108 140 112 126 122 Z" fill="#0d0b0b"/>
+  <path d="M138 108 C150 104 162 107 168 113 C158 114 148 117 140 121 Z" fill="#ffd23f"/>
+  <ellipse cx="156" cy="112" rx="3" ry="5" fill="#0d0b0b" transform="rotate(20 156 112)"/>
+  <!-- cheek scale -->
+  <path d="M96 160 C110 150 126 156 128 170 C116 176 102 172 96 160 Z" fill="#e03a1e" opacity=".75"/>
+</svg>

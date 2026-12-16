@@ -154,7 +154,7 @@ fn render_status_bar(
     let right = Line::styled(
         format!(
             "{} dragon-tui v{} {} {agent_count} agentes ",
-            icons::g(Icon::Dragon),
+            icons::g(Icon::Logo),
             env!("CARGO_PKG_VERSION"),
             icons::g(Icon::Dot),
         ),
@@ -330,7 +330,7 @@ fn render_welcome(frame: &mut Frame, area: Rect, app: &App) {
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
-                format!("{} ", icons::g(Icon::Dragon)),
+                format!("{} ", icons::g(Icon::Logo)),
                 Style::new().fg(theme::ACCENT_SECONDARY),
             ),
             Span::styled(
@@ -360,6 +360,15 @@ fn render_welcome(frame: &mut Frame, area: Rect, app: &App) {
         lines.push(hint("E", &format!("modo {MODE_NAME}")));
     }
     lines.push(hint("q", "salir"));
+    if crate::art::full_art_fits(area.height, lines.len() + 1) {
+        let mut art: Vec<Line<'static>> = crate::art::art_lines()
+            .into_iter()
+            .map(|l| l.alignment(Alignment::Center))
+            .collect();
+        art.push(Line::default());
+        art.extend(lines);
+        lines = art;
+    }
 
     let card_height = (lines.len() as u16).min(area.height);
     let card = Rect::new(
@@ -715,6 +724,25 @@ mod tests {
         assert!(text.contains("cambiar foco"));
         assert!(text.contains(EMPTY_CONVERSATIONS));
         assert!(show_welcome(&App::new()));
+    }
+
+    fn render_height(app: &App, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn welcome_shows_full_art_when_tall_and_short_card_otherwise() {
+        crate::icons::with_ascii(false, || {
+            let tall = buffer_text(&render_height(&App::new(), 40));
+            assert!(tall.contains('█'), "full art on tall screens");
+            assert!(tall.contains("DRAGON TUI"));
+            let short = buffer_text(&render_height(&App::new(), 20));
+            assert!(!short.contains('█'), "short card has no art");
+            assert!(short.contains("DRAGON TUI"));
+            assert!(!short.contains('♨') && !tall.contains('♨'));
+        });
     }
 
     #[test]
