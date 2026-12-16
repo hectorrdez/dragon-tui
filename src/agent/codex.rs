@@ -1,0 +1,337 @@
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+
+use super::adapter::{AgentAdapter, EventStream};
+use super::event::AgentEvent;
+
+/// Adapter for the Codex CLI: runs `codex exec --json "<prompt>"` and maps
+/// its JSONL stdout to `AgentEvent`s.
+///
+/// `codex exec` is one-shot, so the prompt is queued with `send` and the
+/// process is spawned by `start`.
+pub struct CodexAdapter {
+    cwd: Option<PathBuf>,
+    prompt: Option<String>,
+    child: Option<Child>,
+}
+
+impl CodexAdapter {
+    pub fn new(cwd: Option<PathBuf>) -> Self {
+        Self {
+            cwd,
+            prompt: None,
+            child: None,
+        }
+    }
+}
+
+#[async_trait]
+impl AgentAdapter for CodexAdapter {
+    async fn start(&mut self) -> Result<EventStream, String> {
+        let prompt = self
+            .prompt
+            .take()
+            .ok_or("codex: no prompt queued, call send() before start()")?;
+
+        let mut command = Command::new("codex");
+        command
+            .arg("exec")
+            .arg("--json")
+            .arg(&prompt)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(cwd) = &self.cwd {
+            command.current_dir(cwd);
+        }
+
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("failed to spawn codex: {e}"))?;
+        let stdout = child.stdout.take().ok_or("codex: stdout was not piped")?;
+        self.child = Some(child);
+
+        let stream = async_stream::stream! {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                for event in map_line(&line) {
+                    yield event;
+                }
+            }
+        };
+        Ok(Box::pin(stream))
+    }
+
+    async fn send(&mut self, message: String) -> Result<(), String> {
+        if self.child.is_some() {
+            return Err("codex exec is one-shot: start a new adapter for another prompt".into());
+        }
+        self.prompt = Some(message);
+        Ok(())
+    }
+
+    async fn stop(&mut self) -> Result<(), String> {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            child
+                .wait()
+                .await
+                .map_err(|e| format!("failed to wait for codex: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Pure mapper: one JSONL line from `codex exec --json` to zero or more events.
+/// Malformed lines and unknown item types yield no events.
+pub fn map_line(line: &str) -> Vec<AgentEvent> {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+    match str_field(&value, "type") {
+        Some("item.completed") => value.get("item").map(map_item).unwrap_or_default(),
+        Some("turn.completed") => map_usage(&value),
+        _ => Vec::new(),
+    }
+}
+
+fn map_item(item: &Value) -> Vec<AgentEvent> {
+    let Some(id) = str_field(item, "id") else {
+        return Vec::new();
+    };
+    match str_field(item, "type") {
+        Some("reasoning") => str_field(item, "text")
+            .filter(|t| !t.is_empty())
+            .map(|t| vec![AgentEvent::Thinking(t.to_string())])
+            .unwrap_or_default(),
+        Some("agent_message") => str_field(item, "text")
+            .map(|t| vec![AgentEvent::Text(t.to_string())])
+            .unwrap_or_default(),
+        Some("command_execution") => {
+            let command = str_field(item, "command").unwrap_or_default();
+            let output = str_field(item, "aggregated_output")
+                .unwrap_or_default()
+                .to_string();
+            let exit_code = item.get("exit_code").and_then(Value::as_i64);
+            let is_error = exit_code.is_some_and(|code| code != 0)
+                || str_field(item, "status") == Some("failed");
+            vec![
+                AgentEvent::ToolCall {
+                    id: id.to_string(),
+                    name: "shell".to_string(),
+                    args: serde_json::json!({ "command": command }),
+                },
+                AgentEvent::ToolResult {
+                    id: id.to_string(),
+                    output,
+                    is_error,
+                },
+            ]
+        }
+        Some("mcp_tool_call") => {
+            let server = str_field(item, "server").unwrap_or_default();
+            let tool = str_field(item, "tool").unwrap_or_default();
+            let args = item.get("arguments").cloned().unwrap_or(Value::Null);
+            let (output, is_error) = match item.get("error").filter(|e| !e.is_null()) {
+                Some(error) => (value_text(error), true),
+                None => (
+                    item.get("result").map(value_text).unwrap_or_default(),
+                    str_field(item, "status") == Some("failed"),
+                ),
+            };
+            vec![
+                AgentEvent::ToolCall {
+                    id: id.to_string(),
+                    name: format!("{server}.{tool}"),
+                    args,
+                },
+                AgentEvent::ToolResult {
+                    id: id.to_string(),
+                    output,
+                    is_error,
+                },
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn map_usage(value: &Value) -> Vec<AgentEvent> {
+    let Some(usage) = value.get("usage") else {
+        return Vec::new();
+    };
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    vec![AgentEvent::Usage {
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+    }]
+}
+
+fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Trimmed copies of lines recorded from `codex exec --json "say hi"`
+    // (codex-cli 0.177.4), plus hand-written shapes marked below.
+    const THREAD_STARTED: &str =
+        r#"{"type":"thread.started","thread_id":"01a27e82-1570-7301-ad15-29a6f64ba478"}"#;
+    const TURN_STARTED: &str = r#"{"type":"turn.started"}"#;
+    const AGENT_MESSAGE: &str = r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Hi!","phase":"final_answer"}}"#;
+    const COMMAND_STARTED: &str = r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"powershell.exe -Command \"Get-Content x\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#;
+    const COMMAND_OK: &str = r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"powershell.exe -Command \"Get-Content x\"","aggregated_output":"name: caveman\r\n","exit_code":0,"status":"completed"}}"#;
+    const COMMAND_FAILED: &str = r#"{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"cargo test","aggregated_output":"error: test failed\n","exit_code":1,"status":"failed"}}"#;
+    const TURN_COMPLETED: &str = r#"{"type":"turn.completed","usage":{"input_tokens":54938,"cached_input_tokens":36896,"cache_write_input_tokens":0,"output_tokens":79,"reasoning_output_tokens":0}}"#;
+    // Hand-written: reasoning item shape not yet recorded.
+    const REASONING: &str = r#"{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"Plan the edit"}}"#;
+    // Hand-written: mcp tool call shape not yet recorded.
+    const MCP_OK: &str = r#"{"type":"item.completed","item":{"id":"item_4","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"q":"rust"},"result":"found 2","error":null,"status":"completed"}}"#;
+    const MCP_ERROR: &str = r#"{"type":"item.completed","item":{"id":"item_5","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"q":"rust"},"result":null,"error":"timeout","status":"failed"}}"#;
+
+    #[test]
+    fn thread_and_turn_start_emit_nothing() {
+        assert!(map_line(THREAD_STARTED).is_empty());
+        assert!(map_line(TURN_STARTED).is_empty());
+    }
+
+    #[test]
+    fn agent_message_maps_to_text() {
+        assert_eq!(
+            map_line(AGENT_MESSAGE),
+            vec![AgentEvent::Text("Hi!".into())]
+        );
+    }
+
+    #[test]
+    fn reasoning_maps_to_thinking() {
+        assert_eq!(
+            map_line(REASONING),
+            vec![AgentEvent::Thinking("Plan the edit".into())]
+        );
+    }
+
+    #[test]
+    fn command_started_is_ignored_until_completed() {
+        assert!(map_line(COMMAND_STARTED).is_empty());
+    }
+
+    #[test]
+    fn successful_command_maps_to_call_and_result() {
+        assert_eq!(
+            map_line(COMMAND_OK),
+            vec![
+                AgentEvent::ToolCall {
+                    id: "item_1".into(),
+                    name: "shell".into(),
+                    args: serde_json::json!({ "command": "powershell.exe -Command \"Get-Content x\"" }),
+                },
+                AgentEvent::ToolResult {
+                    id: "item_1".into(),
+                    output: "name: caveman\r\n".into(),
+                    is_error: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn non_zero_exit_is_tool_error() {
+        let events = map_line(COMMAND_FAILED);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1],
+            AgentEvent::ToolResult {
+                id: "item_3".into(),
+                output: "error: test failed\n".into(),
+                is_error: true,
+            }
+        );
+    }
+
+    #[test]
+    fn mcp_success_maps_to_call_and_result() {
+        assert_eq!(
+            map_line(MCP_OK),
+            vec![
+                AgentEvent::ToolCall {
+                    id: "item_4".into(),
+                    name: "docs.search".into(),
+                    args: serde_json::json!({ "q": "rust" }),
+                },
+                AgentEvent::ToolResult {
+                    id: "item_4".into(),
+                    output: "found 2".into(),
+                    is_error: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_error_maps_to_tool_error() {
+        let events = map_line(MCP_ERROR);
+        assert_eq!(
+            events[1],
+            AgentEvent::ToolResult {
+                id: "item_5".into(),
+                output: "timeout".into(),
+                is_error: true,
+            }
+        );
+    }
+
+    #[test]
+    fn turn_completed_maps_to_usage() {
+        assert_eq!(
+            map_line(TURN_COMPLETED),
+            vec![AgentEvent::Usage {
+                input_tokens: 54938,
+                output_tokens: 79,
+            }]
+        );
+    }
+
+    #[test]
+    fn malformed_and_unknown_lines_are_skipped() {
+        assert!(map_line("").is_empty());
+        assert!(map_line("{not json").is_empty());
+        assert!(map_line("Reading additional input from stdin...").is_empty());
+        assert!(map_line(r#"{"type":"item.completed"}"#).is_empty());
+        assert!(
+            map_line(r#"{"type":"item.completed","item":{"type":"agent_message","text":"no id"}}"#)
+                .is_empty()
+        );
+        assert!(map_line(r#"{"type":"turn.completed"}"#).is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_queues_prompt_and_stop_without_child_is_noop() {
+        let mut adapter = CodexAdapter::new(None);
+        adapter.send("say hi".into()).await.expect("queue prompt");
+        assert_eq!(adapter.prompt.as_deref(), Some("say hi"));
+        adapter.stop().await.expect("stop without child is a no-op");
+    }
+
+    #[tokio::test]
+    async fn start_without_prompt_fails_without_spawning() {
+        let mut adapter = CodexAdapter::new(None);
+        assert!(adapter.start().await.is_err());
+    }
+}
