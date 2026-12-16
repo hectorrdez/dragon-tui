@@ -15,6 +15,7 @@ mod icons;
 mod interact;
 mod live;
 mod models;
+mod orchestrator;
 #[allow(dead_code)]
 mod panels;
 mod picker;

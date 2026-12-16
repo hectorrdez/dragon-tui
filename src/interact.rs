@@ -26,6 +26,7 @@ use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
 use crate::icons::Icon;
 use crate::live::{self, RealFactory};
+use crate::orchestrator::{self, OrchState};
 use crate::panels::agents::AgentInfo;
 use crate::panels::detail::{self, AgentDetail};
 use crate::panels::roles::label;
@@ -139,6 +140,8 @@ impl SpawnPrompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatLine {
     pub user: bool,
+    /// App-generated note (command results), neither user nor agent.
+    pub system: bool,
     pub text: String,
 }
 
@@ -184,7 +187,11 @@ pub struct Interact {
     pub chats: HashMap<String, Vec<ChatLine>>,
     pub input: String,
     pub typing: bool,
+    /// Instance the typed line goes to while `typing`.
+    typing_for: Option<String>,
     pub prompt: Option<SpawnPrompt>,
+    /// Link with the orchestrator instance (feature 041).
+    pub orch: OrchState,
 }
 
 impl Interact {
@@ -202,8 +209,35 @@ impl Interact {
             chats: HashMap::new(),
             input: String::new(),
             typing: false,
+            typing_for: None,
             prompt: None,
+            orch: OrchState::default(),
         }
+    }
+
+    /// Instance that receives the line being typed.
+    pub fn typing_target(&self) -> Option<&str> {
+        self.typing_for.as_deref()
+    }
+
+    /// Id of the orchestrator instance, if there is one.
+    pub fn orchestrator_id(&self) -> Option<String> {
+        self.pool
+            .by_role(Role::Orquestador)
+            .first()
+            .map(|i| i.id.clone())
+    }
+
+    /// Adds an app note to the transcript of `id`.
+    pub fn system_line(&mut self, id: &str, text: &str) {
+        self.chats
+            .entry(id.to_string())
+            .or_default()
+            .push(ChatLine {
+                user: false,
+                system: true,
+                text: text.to_string(),
+            });
     }
 
     /// Real adapters reading `config.json` from `config_dir`.
@@ -280,6 +314,20 @@ impl Interact {
 
     /// Sends `text` to the adapter of `id` only.
     pub fn send(&mut self, id: &str, text: &str) -> Result<(), String> {
+        self.send_raw(id, text)?;
+        self.chats
+            .entry(id.to_string())
+            .or_default()
+            .push(ChatLine {
+                user: true,
+                system: false,
+                text: text.to_string(),
+            });
+        Ok(())
+    }
+
+    /// Sends `text` to `id` without adding it to the transcript.
+    pub(crate) fn send_raw(&mut self, id: &str, text: &str) -> Result<(), String> {
         if self.pool.get(id).is_none() {
             return Err(format!("no existe la instancia {id}"));
         }
@@ -287,15 +335,7 @@ impl Interact {
             return Err(format!("{id} esta detenido: r para reanudar"));
         }
         let handle = self.handle()?;
-        handle.block_on(self.pool.send(id, text.to_string()))?;
-        self.chats
-            .entry(id.to_string())
-            .or_default()
-            .push(ChatLine {
-                user: true,
-                text: text.to_string(),
-            });
-        Ok(())
+        handle.block_on(self.pool.send(id, text.to_string()))
     }
 
     /// Interrupts `id`: stops its adapter and its event forwarding.
@@ -321,7 +361,16 @@ impl Interact {
         if self.pool.is_launched(id) {
             return Err(format!("{id} ya esta activo"));
         }
-        self.launch(id).map_err(|e| format!("{id}: {e}"))
+        self.launch(id).map_err(|e| format!("{id}: {e}"))?;
+        if self
+            .pool
+            .get(id)
+            .is_some_and(|i| i.role == Role::Orquestador)
+        {
+            // A relaunched orchestrator has lost its context.
+            self.orch.intro_pending = true;
+        }
+        Ok(())
     }
 
     /// Closes `id`: stops it and removes it from the pool.
@@ -348,9 +397,10 @@ impl Interact {
             if let AgentEvent::Text(text) = event {
                 let chat = self.chats.entry(id.clone()).or_default();
                 match chat.last_mut() {
-                    Some(last) if !last.user => last.text.push_str(text),
+                    Some(last) if !last.user && !last.system => last.text.push_str(text),
                     _ => chat.push(ChatLine {
                         user: false,
+                        system: false,
                         text: text.clone(),
                     }),
                 }
@@ -360,13 +410,14 @@ impl Interact {
     }
 
     /// Pumps events and applies them to the Enrage role panels.
-    pub fn pump_into(&mut self, enrage: Option<&mut EnrageState>) {
+    pub fn pump_into(&mut self, mut enrage: Option<&mut EnrageState>) {
         let batch = self.pump();
-        if let Some(enrage) = enrage {
+        if let Some(enrage) = enrage.as_deref_mut() {
             for (id, event) in &batch {
                 enrage.apply_instance_event(id, event);
             }
         }
+        orchestrator::drive(self, enrage, &batch, std::time::Instant::now());
     }
 
     /// Handles a key while Enrage is active. `consumed` is false when the
@@ -385,7 +436,7 @@ impl Interact {
             };
         }
         if self.typing {
-            return self.typing_key(key, selected);
+            return self.typing_key(key, selected, enrage);
         }
         if ctrl {
             return match key.code {
@@ -424,16 +475,30 @@ impl Interact {
                 }
                 None => KeyOutcome::notice("sin instancia seleccionada"),
             },
-            KeyCode::Char('r') => match selected {
+            KeyCode::Char('o') => match self.orchestrator_id() {
+                Some(id) if enrage.focus_role(Role::Orquestador) => {
+                    self.typing = true;
+                    self.typing_for = Some(id);
+                    KeyOutcome::done()
+                }
+                _ => KeyOutcome::notice("no hay orquestador"),
+            },
+            KeyCode::Char('r') => match selected.or_else(|| self.stopped_orchestrator()) {
                 Some(id) => KeyOutcome::from(self.resume(&id)),
                 None => KeyOutcome::default(),
             },
             KeyCode::Char('a') => self.assign(enrage, selected),
             KeyCode::Enter if selected.is_some() => {
                 self.typing = true;
+                self.typing_for = selected;
                 KeyOutcome::done()
             }
             KeyCode::Esc => match selected {
+                Some(id) if self.orchestrator_id().as_deref() == Some(id.as_str()) => {
+                    // Esc on the orchestrator chat gives the focus back to the pipeline.
+                    enrage.focus = 0;
+                    KeyOutcome::done()
+                }
                 Some(id) if self.pool.is_launched(&id) => KeyOutcome::from(self.interrupt(&id)),
                 _ => KeyOutcome::default(),
             },
@@ -451,9 +516,27 @@ impl Interact {
         KeyOutcome::from(self.pool.assign_feature(&id, &feature))
     }
 
-    fn typing_key(&mut self, key: KeyEvent, selected: Option<String>) -> KeyOutcome {
+    /// The orchestrator when it exists but is not running.
+    fn stopped_orchestrator(&self) -> Option<String> {
+        self.orchestrator_id()
+            .filter(|id| !self.pool.is_launched(id))
+    }
+
+    fn typing_key(
+        &mut self,
+        key: KeyEvent,
+        selected: Option<String>,
+        enrage: &mut EnrageState,
+    ) -> KeyOutcome {
+        let selected = self.typing_for.clone().or(selected);
         match key.code {
-            KeyCode::Esc => self.typing = false,
+            KeyCode::Esc => {
+                self.typing = false;
+                self.typing_for = None;
+                if selected.is_some() && selected == self.orchestrator_id() {
+                    enrage.focus = 0;
+                }
+            }
             KeyCode::Backspace => {
                 self.input.pop();
             }
@@ -522,22 +605,30 @@ pub fn key_hints(interact: &Interact, selected: bool) -> String {
     } else if interact.typing {
         " Enter enviar   Esc dejar de escribir   Ctrl+X cerrar".to_string()
     } else if selected {
-        " Enter escribir   [ ] ciclar   n nueva   Esc/Ctrl+X cerrar   r reanudar   x eliminar   a asignar"
+        " Enter escribir   o orquestador   [ ] ciclar   n nueva   Esc/Ctrl+X cerrar   r reanudar   x eliminar   a asignar"
             .to_string()
     } else {
-        " Tab foco   n nueva instancia   Esc o E salir".to_string()
+        " Tab foco   o orquestador   n nueva instancia   Esc o E salir".to_string()
     }
 }
 
-/// Splits the Enrage main area: the Enrage view and, when an instance is
-/// selected, the session view on the right.
-pub fn split_main(main: Rect, session: bool) -> (Rect, Option<Rect>) {
-    if !session {
-        return (main, None);
-    }
+/// Splits the Enrage main area: the Enrage view on the left and, always, a
+/// right column for the orchestrator chat (and the selected session).
+pub fn split_main(main: Rect) -> (Rect, Rect) {
     let [left, right] =
-        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(main);
-    (left, Some(right))
+        Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(main);
+    (left, right)
+}
+
+/// Splits the right column: the orchestrator panel on top and, when another
+/// instance is selected, its session view below.
+pub fn split_right(right: Rect, session: bool) -> (Rect, Option<Rect>) {
+    if !session {
+        return (right, None);
+    }
+    let [top, bottom] =
+        Layout::vertical([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(right);
+    (top, Some(bottom))
 }
 
 /// Session view of instance `id`: agent detail on top, transcript and input below.

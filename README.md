@@ -248,11 +248,23 @@ Con el foco en el pipeline o en un panel de rol:
 | `n` | Abrir el formulario de nueva instancia (rol, tipo de agente, modelo). |
 | `Enter` | Con una instancia seleccionada, entrar en modo escritura. En el formulario de nueva instancia, crea la instancia. |
 | `Esc` | En modo escritura, salir de él. Con una instancia lanzada, interrumpirla. Si no, salir de Enrage. |
+| `o` | Enfocar el chat del orquestador y escribirle (`Esc` devuelve el foco al pipeline). |
 | `Ctrl+X` | Interrumpir la instancia seleccionada. |
-| `r` | Reanudar la instancia seleccionada tras una interrupción. |
+| `r` | Reanudar la instancia seleccionada tras una interrupción (o reintentar el orquestador si no arrancó). |
 | `x` | Cerrar la instancia seleccionada (se detiene y se quita del panel). |
 | `a` | Asignar la tarjeta seleccionada del pipeline a la instancia seleccionada. |
 | Clic izquierdo | Dar el foco al pipeline o a un panel de rol y seleccionar la instancia pulsada. |
+
+**Orquestador.** Al activar Enrage se crea y lanza solo la instancia Orquestador (agente y modelo de `enrage.orchestrator {agent, model}` en `config.json`; por defecto Claude Code `sonnet`, o el primer adaptador disponible). Su chat queda siempre visible a la derecha. Coordina a los demás con bloques de código cercados con la etiqueta `dragon`, un comando JSON por bloque, que la app ejecuta cuando el bloque está completo y solo si salen del propio orquestador:
+
+```
+{"cmd":"spawn","role":"programador","agent":"claude-code","model":"haiku"}
+{"cmd":"assign","instance":"programador-1","feature":"007"}
+{"cmd":"say","instance":"tester-1","text":"..."}
+{"cmd":"close","instance":"programador-1"}
+```
+
+Máximo 8 instancias; no puede cerrarse ni escribirse a sí mismo. Cada resultado (OK/ERR) se anota en su transcripción y se le devuelve como "resultados de comandos"; la app le envía además el estado (instancias y pipeline) al empezar y cuando cambia.
 
 En el formulario de nueva instancia: `Tab` / `Abajo` cambian de campo, `Shift+Tab` / `Arriba` vuelven, `Izquierda` / `Derecha` cambian el valor, `Backspace` borra el modelo, `Enter` crea y `Esc` cancela.
 

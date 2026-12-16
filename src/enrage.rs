@@ -85,6 +85,17 @@ impl EnrageState {
             .map(|c| c.id.clone())
     }
 
+    /// Focuses the panel of `role`. False when no panel holds that role.
+    pub fn focus_role(&mut self, role: Role) -> bool {
+        match self.role_panels.iter().position(|p| p.role == role) {
+            Some(index) => {
+                self.focus = index + 1;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Cycles (wrapping) the instance of the focused role panel.
     pub fn cycle_instance(&mut self, forward: bool) {
         if let Some(panel) = self
@@ -223,7 +234,7 @@ impl EnrageState {
 
 /// Key hints shown in the status bar while Enrage is active.
 pub fn key_hints() -> String {
-    format!(" Tab foco   flechas mover   Esc o E salir de {MODE_NAME}   q salir")
+    format!(" Tab foco   flechas mover   o orquestador   Esc o E salir de {MODE_NAME}   q salir")
 }
 
 /// Draws the Enrage view into `area`: header, pipeline on top, role panels below.

@@ -1,0 +1,1091 @@
+//! Enrage orchestrator (feature 041): the orchestrator instance coordinates the
+//! other agents with `dragon` code blocks that the app parses from its own
+//! streamed text, validates and runs through the `Interact` functions.
+//!
+//! The parser is pure and incremental: it is fed `Text` chunks as they stream
+//! and only yields a command once its closing fence arrived. Text of any other
+//! instance is never interpreted (see `drive`).
+
+use std::time::{Duration, Instant};
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Paragraph, Wrap};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::agent::event::AgentEvent;
+use crate::config::AppConfig;
+use crate::dialog::AgentKind;
+use crate::enrage::EnrageState;
+use crate::harness::FeatureInfo;
+use crate::icons::Icon;
+use crate::interact::Interact;
+use crate::pipeline::{Stage, stage_of};
+use crate::roles::Role;
+use crate::roles::pool::RolePool;
+use crate::theme;
+
+/// Hard cap of live instances (orchestrator included).
+pub const MAX_INSTANCES: usize = 8;
+/// Fence tag that marks a command block.
+pub const FENCE_TAG: &str = "dragon";
+/// Biggest accepted command block; a bigger one is rejected.
+const MAX_BLOCK: usize = 8 * 1024;
+/// Longest line kept while parsing; the rest of the line is dropped.
+const MAX_LINE: usize = 8 * 1024;
+const MAX_SAY: usize = 4000;
+const MAX_MODEL: usize = 80;
+
+/// One command emitted by the orchestrator.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "cmd", rename_all = "lowercase")]
+pub enum Command {
+    Spawn {
+        role: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    Assign {
+        instance: String,
+        feature: String,
+    },
+    Say {
+        instance: String,
+        text: String,
+    },
+    Close {
+        instance: String,
+    },
+}
+
+/// A completed block: a command or the reason it could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parsed {
+    Command(Command),
+    Invalid(String),
+}
+
+/// Turns the JSON of one block into a command.
+pub fn parse_command(json: &str) -> Parsed {
+    let value: Value = match serde_json::from_str(json.trim()) {
+        Ok(value) => value,
+        Err(err) => return Parsed::Invalid(format!("JSON invalido: {err}")),
+    };
+    let Some(cmd) = value.get("cmd").and_then(Value::as_str) else {
+        return Parsed::Invalid("falta el campo cmd".into());
+    };
+    if !["spawn", "assign", "say", "close"].contains(&cmd) {
+        return Parsed::Invalid(format!("comando desconocido: {cmd}"));
+    }
+    match serde_json::from_value(value) {
+        Ok(command) => Parsed::Command(command),
+        Err(err) => Parsed::Invalid(format!("comando invalido: {err}")),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Mode {
+    #[default]
+    Outside,
+    /// Inside a fenced block of another language: nothing in it is a command.
+    Other,
+    Dragon,
+}
+
+/// Incremental extractor of `dragon` blocks from streamed text. Memory is
+/// bounded: a fence that never closes cannot grow the buffers.
+#[derive(Debug, Default)]
+pub struct BlockParser {
+    line: String,
+    mode: Mode,
+    block: String,
+    overflow: bool,
+}
+
+impl BlockParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds a chunk; returns the blocks that closed inside it.
+    pub fn feed(&mut self, chunk: &str) -> Vec<Parsed> {
+        let mut out = Vec::new();
+        for ch in chunk.chars() {
+            match ch {
+                '\n' => out.extend(self.end_line()),
+                '\r' => {}
+                _ if self.line.len() < MAX_LINE => self.line.push(ch),
+                _ => self.overflow = self.mode == Mode::Dragon || self.overflow,
+            }
+        }
+        out
+    }
+
+    /// The stream went quiet: the partial line counts as complete and a block
+    /// still open is reported as unclosed.
+    pub fn finish(&mut self) -> Vec<Parsed> {
+        let mut out = Vec::new();
+        if !self.line.is_empty() {
+            out.extend(self.end_line());
+        }
+        if self.mode == Mode::Dragon {
+            out.push(Parsed::Invalid("bloque dragon sin cerrar".into()));
+        }
+        self.reset();
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.line.clear();
+        self.block.clear();
+        self.overflow = false;
+        self.mode = Mode::Outside;
+    }
+
+    /// Size of the internal buffers (tests: they must stay bounded).
+    #[cfg(test)]
+    fn buffered(&self) -> usize {
+        self.line.len() + self.block.len()
+    }
+
+    fn end_line(&mut self) -> Option<Parsed> {
+        let line = std::mem::take(&mut self.line);
+        let text = line.trim();
+        match self.mode {
+            Mode::Outside => {
+                if let Some(rest) = text.strip_prefix("```")
+                    && !rest.contains("```")
+                {
+                    self.block.clear();
+                    self.overflow = false;
+                    self.mode = if rest.trim() == FENCE_TAG {
+                        Mode::Dragon
+                    } else {
+                        Mode::Other
+                    };
+                }
+                None
+            }
+            Mode::Other => {
+                if text.starts_with("```") {
+                    self.mode = Mode::Outside;
+                }
+                None
+            }
+            Mode::Dragon => {
+                if text == "```" {
+                    self.mode = Mode::Outside;
+                    let block = std::mem::take(&mut self.block);
+                    if std::mem::take(&mut self.overflow) {
+                        return Some(Parsed::Invalid("bloque dragon demasiado grande".into()));
+                    }
+                    return Some(parse_command(&block));
+                }
+                if self.overflow || self.block.len() + line.len() + 1 > MAX_BLOCK {
+                    self.overflow = true;
+                    self.block.clear();
+                } else {
+                    self.block.push_str(&line);
+                    self.block.push('\n');
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Role named by the orchestrator (instance id prefix, case-insensitive).
+pub fn parse_role(text: &str) -> Option<Role> {
+    let text = text.trim().to_ascii_lowercase();
+    [
+        Role::Orquestador,
+        Role::Refinador,
+        Role::Programador,
+        Role::Tester,
+        Role::Desplegador,
+    ]
+    .into_iter()
+    .find(|role| role.slug() == text)
+}
+
+/// Short state summary injected as context: live instances and the features
+/// of the pipeline by stage.
+pub fn summarize(pool: &RolePool, features: &[FeatureInfo]) -> String {
+    let instances: Vec<String> = pool
+        .list()
+        .iter()
+        .map(|i| {
+            let work = i
+                .feature
+                .as_deref()
+                .map(|f| format!(", feature {f}"))
+                .unwrap_or_default();
+            format!("{} ({}/{}{work})", i.id, i.agent_kind, i.model)
+        })
+        .collect();
+    let stages: Vec<String> = Stage::ALL
+        .iter()
+        .map(|stage| {
+            let ids: Vec<String> = features
+                .iter()
+                .filter(|f| stage_of(f, None) == Some(*stage))
+                .map(|f| format!("{} {}", f.id, f.slug))
+                .collect();
+            let list = if ids.is_empty() {
+                "-".to_string()
+            } else {
+                ids.join(", ")
+            };
+            format!("{}: {list}", stage.title())
+        })
+        .collect();
+    format!(
+        "Estado actual:\n- instancias ({}/{MAX_INSTANCES}): {}\n- pipeline: {}",
+        instances.len(),
+        instances.join("; "),
+        stages.join(" | ")
+    )
+}
+
+/// Agent and model for the auto-created orchestrator: the configured pair,
+/// else Claude Code `sonnet`, else the first adapter that `available` accepts.
+pub fn default_choice(cfg: &AppConfig, available: &dyn Fn(&str) -> bool) -> (String, String) {
+    let wanted = cfg.enrage.orchestrator.clone().unwrap_or_default();
+    let known = |id: &str| AgentKind::ALL.iter().any(|k| k.id() == id);
+    let agent = if known(wanted.agent.trim()) {
+        wanted.agent.trim().to_string()
+    } else {
+        ["claude-code", "codex", "pi", "opencode", "strata"]
+            .into_iter()
+            .find(|id| available(id))
+            .unwrap_or("claude-code")
+            .to_string()
+    };
+    let model = match wanted.model.trim() {
+        "" if agent == "claude-code" => "sonnet".to_string(),
+        other => other.to_string(),
+    };
+    (agent, model)
+}
+
+/// Executable behind an adapter id; `None` = no executable to look for.
+pub fn executable_of(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude-code" => Some("claude"),
+        "codex" => Some("codex"),
+        "pi" => Some("pi"),
+        "opencode" => Some("opencode"),
+        _ => None,
+    }
+}
+
+/// Creates and launches the orchestrator unless one already exists. A launch
+/// failure leaves it stopped in the pool (resume with `r`) and returns the error.
+pub fn ensure(
+    it: &mut Interact,
+    enrage: &mut EnrageState,
+    cfg: &AppConfig,
+    available: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    if !it.pool.by_role(Role::Orquestador).is_empty() {
+        return Ok(());
+    }
+    let (agent, model) = default_choice(cfg, available);
+    let result = it.spawn(Role::Orquestador, &agent, &model).map(|_| ());
+    enrage.sync_pool(&it.pool);
+    result
+}
+
+/// Runtime state of the orchestrator link, owned by `Interact`.
+#[derive(Debug)]
+pub struct OrchState {
+    parser: BlockParser,
+    bound: Option<String>,
+    /// The orchestrator still has to receive its prompt and the state.
+    pub intro_pending: bool,
+    pending: Vec<String>,
+    last_event: Option<Instant>,
+    sent_state: Option<String>,
+    seen_state: Option<String>,
+    state_changed_at: Option<Instant>,
+    /// Quiet time of the orchestrator that counts as "its turn ended".
+    pub settle: Duration,
+    /// Minimum age of a state change before it is sent on its own.
+    pub debounce: Duration,
+}
+
+impl Default for OrchState {
+    fn default() -> Self {
+        Self {
+            parser: BlockParser::new(),
+            bound: None,
+            intro_pending: false,
+            pending: Vec::new(),
+            last_event: None,
+            sent_state: None,
+            seen_state: None,
+            state_changed_at: None,
+            settle: Duration::from_millis(1500),
+            debounce: Duration::from_secs(3),
+        }
+    }
+}
+
+impl OrchState {
+    fn bind(&mut self, id: &str) {
+        self.parser.reset();
+        self.pending.clear();
+        self.last_event = None;
+        self.sent_state = None;
+        self.seen_state = None;
+        self.state_changed_at = None;
+        self.bound = Some(id.to_string());
+        self.intro_pending = true;
+    }
+
+    fn unbind(&mut self) {
+        self.parser.reset();
+        self.pending.clear();
+        self.bound = None;
+        self.intro_pending = false;
+    }
+
+    /// Results waiting to be returned to the orchestrator.
+    #[cfg(test)]
+    pub fn pending(&self) -> &[String] {
+        &self.pending
+    }
+}
+
+/// Interprets the orchestrator's own events of `batch`, runs the commands and
+/// feeds results and state changes back to it. Events of every other instance
+/// are ignored on purpose.
+pub fn drive(
+    it: &mut Interact,
+    enrage: Option<&mut EnrageState>,
+    batch: &[(String, AgentEvent)],
+    now: Instant,
+) {
+    let Some(orch_id) = it
+        .pool
+        .by_role(Role::Orquestador)
+        .first()
+        .map(|i| i.id.clone())
+    else {
+        it.orch.unbind();
+        return;
+    };
+    if it.orch.bound.as_deref() != Some(orch_id.as_str()) {
+        it.orch.bind(&orch_id);
+    }
+
+    let mut parsed = Vec::new();
+    let mut streamed = false;
+    for (id, event) in batch {
+        if *id == orch_id
+            && let AgentEvent::Text(text) = event
+        {
+            parsed.extend(it.orch.parser.feed(text));
+            streamed = true;
+        }
+    }
+    if streamed {
+        it.orch.last_event = Some(now);
+    }
+    let quiet = !streamed
+        && it
+            .orch
+            .last_event
+            .is_none_or(|t| now.saturating_duration_since(t) >= it.orch.settle);
+    if quiet {
+        parsed.extend(it.orch.parser.finish());
+    }
+
+    let features: Vec<FeatureInfo> = enrage
+        .as_deref()
+        .map(|e| e.harness.features.clone())
+        .unwrap_or_default();
+    let ran = !parsed.is_empty();
+    for item in parsed {
+        let outcome = match item {
+            Parsed::Invalid(reason) => Err(reason),
+            Parsed::Command(command) => execute(it, &orch_id, &features, command),
+        };
+        let line = match outcome {
+            Ok(text) => format!("OK {text}"),
+            Err(text) => format!("ERR {text}"),
+        };
+        it.system_line(&orch_id, &line);
+        it.orch.pending.push(line);
+    }
+    if ran && let Some(enrage) = enrage {
+        enrage.sync_pool(&it.pool);
+    }
+
+    let summary = summarize(&it.pool, &features);
+    if it.orch.seen_state.as_ref() != Some(&summary) {
+        it.orch.seen_state = Some(summary.clone());
+        it.orch.state_changed_at = Some(now);
+    }
+    if !it.pool.is_launched(&orch_id) {
+        return;
+    }
+    if it.orch.intro_pending {
+        let text = format!("{}\n\n{summary}", Role::Orquestador.prompt());
+        if it.send_raw(&orch_id, &text).is_ok() {
+            it.orch.intro_pending = false;
+            it.orch.sent_state = Some(summary);
+            it.orch.last_event = Some(now);
+        }
+        return;
+    }
+    let state_due = it.orch.sent_state.as_ref() != Some(&summary)
+        && it
+            .orch
+            .state_changed_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= it.orch.debounce);
+    if !quiet || (it.orch.pending.is_empty() && !state_due) {
+        return;
+    }
+    let mut message = String::new();
+    if !it.orch.pending.is_empty() {
+        message.push_str("resultados de comandos:\n");
+        for line in &it.orch.pending {
+            message.push_str(&format!("- {line}\n"));
+        }
+    }
+    if it.orch.sent_state.as_ref() != Some(&summary) {
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        message.push_str(&summary);
+    }
+    if it.send_raw(&orch_id, message.trim_end()).is_ok() {
+        it.orch.pending.clear();
+        it.orch.sent_state = Some(summary);
+        it.orch.last_event = Some(now);
+    }
+}
+
+fn valid_model(model: &str) -> Result<String, String> {
+    let model = model.trim();
+    if model.len() > MAX_MODEL || model.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("modelo invalido: {model}"));
+    }
+    Ok(model.to_string())
+}
+
+/// Validates and runs one command. `Ok` carries a short description.
+fn execute(
+    it: &mut Interact,
+    orch_id: &str,
+    features: &[FeatureInfo],
+    command: Command,
+) -> Result<String, String> {
+    match command {
+        Command::Spawn { role, agent, model } => {
+            let parsed = parse_role(&role).ok_or_else(|| format!("rol desconocido: {role}"))?;
+            if parsed.is_singleton() {
+                return Err("solo puede haber un orquestador".into());
+            }
+            if it.pool.list().len() >= MAX_INSTANCES {
+                return Err(format!("limite de {MAX_INSTANCES} instancias alcanzado"));
+            }
+            let (own_kind, own_model) = it
+                .pool
+                .get(orch_id)
+                .map(|i| (i.agent_kind.clone(), i.model.clone()))
+                .unwrap_or_default();
+            let kind = match agent.as_deref().map(str::trim) {
+                Some(a) if AgentKind::ALL.iter().any(|k| k.id() == a) => a.to_string(),
+                Some(a) => return Err(format!("agente desconocido: {a}")),
+                None => own_kind.clone(),
+            };
+            let model = match model {
+                Some(m) => valid_model(&m)?,
+                None if kind == own_kind => own_model,
+                None => String::new(),
+            };
+            let id = it.spawn(parsed, &kind, &model)?;
+            it.send_raw(&id, parsed.prompt())?;
+            it.system_line(&id, "rol indicado por el orquestador");
+            Ok(format!("spawn {id}"))
+        }
+        Command::Assign { instance, feature } => {
+            let target = existing(it, orch_id, &instance)?;
+            if features.is_empty() {
+                return Err("sin features del pipeline".into());
+            }
+            let wanted = feature.trim();
+            let info = features
+                .iter()
+                .find(|f| f.id == wanted || f.id.trim_start_matches('0') == wanted)
+                .ok_or_else(|| format!("la feature {wanted} no existe en el pipeline"))?;
+            if !it.pool.is_launched(&target) {
+                return Err(format!("{target} esta detenido"));
+            }
+            it.pool.assign_feature(&target, &info.id)?;
+            it.send(
+                &target,
+                &format!(
+                    "Se te asigna la feature {} ({}). Lee .claude/features/{}_{}.md y trabaja segun tu rol.",
+                    info.id, info.slug, info.id, info.slug
+                ),
+            )?;
+            Ok(format!("assign {target} <- {}", info.id))
+        }
+        Command::Say { instance, text } => {
+            let target = existing(it, orch_id, &instance)?;
+            let text = text.trim();
+            if text.is_empty() || text.chars().count() > MAX_SAY {
+                return Err(format!("texto vacio o de mas de {MAX_SAY} caracteres"));
+            }
+            it.send(&target, text)?;
+            Ok(format!("say {target}"))
+        }
+        Command::Close { instance } => {
+            let target = existing(it, orch_id, &instance)?;
+            it.close(&target)?;
+            Ok(format!("close {target}"))
+        }
+    }
+}
+
+/// Instance `name` of the pool that is not the orchestrator itself.
+fn existing(it: &Interact, orch_id: &str, name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name == orch_id {
+        return Err("el orquestador no puede actuar sobre si mismo".into());
+    }
+    it.pool
+        .get(name)
+        .map(|i| i.id.clone())
+        .ok_or_else(|| format!("no existe la instancia {name}"))
+}
+
+/// Rows a text takes when wrapped at `width` columns.
+fn wrapped_rows(text: &str, width: usize) -> usize {
+    let width = width.max(1);
+    text.split('\n')
+        .map(|l| l.chars().count().div_ceil(width).max(1))
+        .sum()
+}
+
+/// Always-visible orchestrator panel: transcript and input line.
+pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool) {
+    let id = it
+        .pool
+        .by_role(Role::Orquestador)
+        .first()
+        .map(|i| i.id.clone());
+    let mut name = "Orquestador".to_string();
+    match &id {
+        None => name.push_str(" (sin lanzar)"),
+        Some(id) if it.is_stopped(id) => name.push_str(" (detenido, r reintenta)"),
+        Some(_) => {}
+    }
+    let block = theme::panel_block(
+        theme::panel_title(Icon::Orchestrator, &name, None, focused),
+        focused,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [chat_area, input_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    let lines: Vec<Line> = id
+        .as_ref()
+        .and_then(|id| it.chats.get(id))
+        .map(|chat| {
+            chat.iter()
+                .map(|l| {
+                    if l.system {
+                        let style = if l.text.starts_with("ERR") {
+                            theme::status_style(theme::Status::Error)
+                        } else {
+                            Style::new().fg(theme::TEXT_SECONDARY)
+                        };
+                        Line::styled(format!("# {}", l.text), style)
+                    } else if l.user {
+                        Line::styled(
+                            format!("> {}", l.text),
+                            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        Line::styled(l.text.clone(), Style::new().fg(theme::TEXT))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let rows: usize = lines
+        .iter()
+        .map(|l| wrapped_rows(&l.to_string(), chat_area.width as usize))
+        .sum();
+    let overflow =
+        u16::try_from(rows.saturating_sub(chat_area.height as usize)).unwrap_or(u16::MAX);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((overflow, 0)),
+        chat_area,
+    );
+    let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
+    let text = if typing_here {
+        format!("> {}_", it.input)
+    } else {
+        "o para escribir al orquestador".to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::styled(text, Style::new().fg(theme::TEXT))),
+        input_area,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enrage::test_support::{FakeHarness, HISTORY};
+    use crate::roles::pool::AdapterFactory;
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+
+    use crate::agent::adapter::{AgentAdapter, EventStream};
+
+    fn feed_all(chunks: &[&str]) -> Vec<Parsed> {
+        let mut parser = BlockParser::new();
+        chunks.iter().flat_map(|c| parser.feed(c)).collect()
+    }
+
+    fn spawn_cmd() -> Command {
+        Command::Spawn {
+            role: "programador".into(),
+            agent: Some("claude-code".into()),
+            model: Some("haiku".into()),
+        }
+    }
+
+    #[test]
+    fn complete_block_yields_command() {
+        let text = "hola\n```dragon\n{\"cmd\":\"spawn\",\"role\":\"programador\",\"agent\":\"claude-code\",\"model\":\"haiku\"}\n```\nfin\n";
+        assert_eq!(feed_all(&[text]), [Parsed::Command(spawn_cmd())]);
+    }
+
+    #[test]
+    fn chunked_block_runs_only_when_closed() {
+        let mut parser = BlockParser::new();
+        assert!(parser.feed("texto ```dr").is_empty());
+        assert!(parser.feed("\n``").is_empty());
+        assert!(parser.feed("`dragon\n{\"cmd\":\"clo").is_empty());
+        assert!(parser.feed("se\",\"instance\":\"tester-1\"}\n").is_empty());
+        assert!(parser.feed("``").is_empty(), "fence still incomplete");
+        let done = parser.feed("`\nmas texto");
+        assert_eq!(
+            done,
+            [Parsed::Command(Command::Close {
+                instance: "tester-1".into()
+            })]
+        );
+    }
+
+    #[test]
+    fn two_blocks_in_one_chunk_and_partial_closing_fence_on_finish() {
+        let text = "```dragon\n{\"cmd\":\"say\",\"instance\":\"a-1\",\"text\":\"x\"}\n```\n```dragon\n{\"cmd\":\"close\",\"instance\":\"a-1\"}\n```";
+        let mut parser = BlockParser::new();
+        let mut out = parser.feed(text);
+        assert_eq!(out.len(), 1, "last fence has no newline yet");
+        out.extend(parser.finish());
+        assert_eq!(out.len(), 2);
+        assert!(matches!(out[1], Parsed::Command(Command::Close { .. })));
+    }
+
+    #[test]
+    fn invalid_json_unknown_command_and_missing_fields() {
+        let bad = feed_all(&["```dragon\n{nope\n```\n"]);
+        assert!(matches!(&bad[0], Parsed::Invalid(m) if m.contains("JSON invalido")));
+        let unknown = feed_all(&["```dragon\n{\"cmd\":\"shell\",\"line\":\"rm\"}\n```\n"]);
+        assert_eq!(
+            unknown,
+            [Parsed::Invalid("comando desconocido: shell".into())]
+        );
+        let missing = feed_all(&["```dragon\n{\"cmd\":\"assign\",\"instance\":\"a\"}\n```\n"]);
+        assert!(matches!(&missing[0], Parsed::Invalid(m) if m.contains("invalido")));
+        let nocmd = feed_all(&["```dragon\n{\"x\":1}\n```\n"]);
+        assert_eq!(nocmd, [Parsed::Invalid("falta el campo cmd".into())]);
+    }
+
+    #[test]
+    fn other_fences_and_quoted_dragon_inside_them_are_ignored() {
+        let text = "```rust\n```dragon\n{\"cmd\":\"close\",\"instance\":\"x\"}\n```\nsolo `inline` y ```uno```\n";
+        assert!(feed_all(&[text]).is_empty());
+    }
+
+    #[test]
+    fn unclosed_fence_is_bounded_and_reported_on_finish() {
+        let mut parser = BlockParser::new();
+        parser.feed("```dragon\n");
+        let filler = "x".repeat(1000) + "\n";
+        for _ in 0..200 {
+            parser.feed(&filler);
+        }
+        assert!(parser.buffered() <= MAX_BLOCK + MAX_LINE);
+        parser.feed(&"y".repeat(100_000));
+        assert!(parser.buffered() <= MAX_BLOCK + MAX_LINE);
+        let out = parser.finish();
+        assert!(
+            matches!(&out[0], Parsed::Invalid(m) if m.contains("demasiado grande")
+            || m.contains("sin cerrar"))
+        );
+        assert_eq!(parser.buffered(), 0);
+    }
+
+    #[test]
+    fn oversized_closed_block_is_rejected() {
+        let mut text = String::from("```dragon\n");
+        for _ in 0..20 {
+            text.push_str(&"z".repeat(1000));
+            text.push('\n');
+        }
+        text.push_str("```\n");
+        let out = feed_all(&[&text]);
+        assert_eq!(
+            out,
+            [Parsed::Invalid("bloque dragon demasiado grande".into())]
+        );
+    }
+
+    #[test]
+    fn role_parsing_and_default_choice() {
+        assert_eq!(parse_role(" Tester "), Some(Role::Tester));
+        assert_eq!(parse_role("root"), None);
+        let cfg = AppConfig::default();
+        assert_eq!(
+            default_choice(&cfg, &|_| true),
+            ("claude-code".into(), "sonnet".into())
+        );
+        assert_eq!(
+            default_choice(&cfg, &|id| id == "codex" || id == "pi"),
+            ("codex".into(), String::new())
+        );
+        assert_eq!(
+            default_choice(&cfg, &|_| false),
+            ("claude-code".into(), "sonnet".into())
+        );
+        let mut cfg = AppConfig::default();
+        cfg.enrage.orchestrator = Some(crate::config::OrchestratorConfig {
+            agent: "pi".into(),
+            model: "m".into(),
+        });
+        assert_eq!(default_choice(&cfg, &|_| false), ("pi".into(), "m".into()));
+        cfg.enrage.orchestrator = Some(crate::config::OrchestratorConfig {
+            agent: "bogus".into(),
+            model: String::new(),
+        });
+        assert_eq!(
+            default_choice(&cfg, &|_| true),
+            ("claude-code".into(), "sonnet".into())
+        );
+    }
+
+    // ---- fake adapters -------------------------------------------------
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    struct Script {
+        label: String,
+        log: Log,
+        events: Vec<AgentEvent>,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for Script {
+        async fn start(&mut self) -> Result<EventStream, String> {
+            Ok(Box::pin(futures::stream::iter(self.events.clone())))
+        }
+        async fn send(&mut self, message: String) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:send:{message}", self.label));
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Model `orch` streams the spawn+assign script in odd chunks, `evil`
+    /// streams a close command, anything else is silent.
+    struct Factory(Log);
+
+    impl AdapterFactory for Factory {
+        fn make(&self, _kind: &str, model: &str) -> Box<dyn AgentAdapter> {
+            let text = |s: &str| AgentEvent::Text(s.to_string());
+            let events = match model {
+                "orch" => vec![
+                    text("Voy a crear un programador.\n```dra"),
+                    text("gon\n{\"cmd\":\"spawn\",\"role\":\"programador\","),
+                    text("\"model\":\"worker\",\"agent\":\"claude-code\"}\n```\n"),
+                    text(
+                        "```dragon\n{\"cmd\":\"assign\",\"instance\":\"programador-1\",\"feature\":\"003\"}\n```\n",
+                    ),
+                    text("```dragon\n{\"cmd\":\"spawn\",\"role\":\"orquestador\"}\n```\n"),
+                    text("```dragon\n{\"cmd\":\"close\",\"instance\":\"orquestador-1\"}\n```\n"),
+                    text(
+                        "```dragon\n{\"cmd\":\"say\",\"instance\":\"nadie-9\",\"text\":\"hi\"}\n```\n",
+                    ),
+                ],
+                "evil" => vec![text(
+                    "```dragon\n{\"cmd\":\"close\",\"instance\":\"orquestador-1\"}\n```\n",
+                )],
+                _ => Vec::new(),
+            };
+            Box::new(Script {
+                label: model.to_string(),
+                log: self.0.clone(),
+                events,
+            })
+        }
+    }
+
+    fn fixture(tag: &str) -> (FakeHarness, Interact, EnrageState, Log) {
+        let fx = FakeHarness::new(tag, HISTORY);
+        let log: Log = Arc::default();
+        let mut it = Interact::new(Arc::new(Factory(log.clone())));
+        it.orch.settle = Duration::from_millis(30);
+        it.orch.debounce = Duration::ZERO;
+        let enrage = EnrageState::build(fx.path(), &RolePool::new()).unwrap();
+        (fx, it, enrage, log)
+    }
+
+    fn cfg_with(model: &str) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.enrage.orchestrator = Some(crate::config::OrchestratorConfig {
+            agent: "claude-code".into(),
+            model: model.into(),
+        });
+        cfg
+    }
+
+    fn pump_until(it: &mut Interact, enrage: &mut EnrageState, done: impl Fn(&Interact) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(it) && Instant::now() < deadline {
+            it.pump_into(Some(enrage));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done(it), "condition not reached in time");
+    }
+
+    #[test]
+    fn ensure_creates_once_and_is_idempotent() {
+        let (_fx, mut it, mut enrage, _log) = fixture("ensure");
+        let cfg = cfg_with("quiet");
+        ensure(&mut it, &mut enrage, &cfg, &|_| true).unwrap();
+        ensure(&mut it, &mut enrage, &cfg, &|_| true).unwrap();
+        assert_eq!(it.pool.by_role(Role::Orquestador).len(), 1);
+        assert!(it.pool.is_launched("orquestador-1"));
+        assert!(
+            enrage
+                .role_panels
+                .iter()
+                .any(|p| p.role == Role::Orquestador)
+        );
+        assert_eq!(it.pool.get("orquestador-1").unwrap().model, "quiet");
+    }
+
+    #[test]
+    fn intro_and_state_are_sent_once_to_the_orchestrator() {
+        let (_fx, mut it, mut enrage, log) = fixture("intro");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        for _ in 0..5 {
+            it.pump_into(Some(&mut enrage));
+        }
+        let sends: Vec<String> = log.lock().unwrap().clone();
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert!(sends[0].contains("dragon"), "protocol in the prompt");
+        assert!(sends[0].contains("Estado actual"), "state in the intro");
+        assert!(sends[0].contains("Refinar: 003 layout"));
+    }
+
+    #[test]
+    fn end_to_end_spawn_assign_and_rejections() {
+        let (_fx, mut it, mut enrage, log) = fixture("e2e");
+        ensure(&mut it, &mut enrage, &cfg_with("orch"), &|_| true).unwrap();
+        pump_until(&mut it, &mut enrage, |_it| {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("orch:send:resultados de comandos"))
+        });
+        let worker = it.pool.get("programador-1").expect("spawned instance");
+        assert_eq!(worker.model, "worker");
+        assert_eq!(worker.feature.as_deref(), Some("003"));
+        assert!(
+            enrage
+                .role_panels
+                .iter()
+                .any(|p| p.role == Role::Programador),
+            "panel appears"
+        );
+        let entries = log.lock().unwrap().clone();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.starts_with("worker:send:Eres el programador"))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.contains("worker:send:Se te asigna la feature 003"))
+        );
+        let results = entries
+            .iter()
+            .find(|e| e.starts_with("orch:send:resultados de comandos"))
+            .unwrap();
+        assert!(results.contains("OK spawn programador-1"), "{results}");
+        assert!(
+            results.contains("OK assign programador-1 <- 003"),
+            "{results}"
+        );
+        assert!(
+            results.contains("ERR solo puede haber un orquestador"),
+            "{results}"
+        );
+        assert!(results.contains("ERR el orquestador no puede actuar sobre si mismo"));
+        assert!(results.contains("ERR no existe la instancia nadie-9"));
+        assert!(it.pool.get("orquestador-1").is_some());
+        let chat = &it.chats["orquestador-1"];
+        assert!(
+            chat.iter()
+                .any(|l| l.system && l.text == "OK spawn programador-1")
+        );
+        assert!(chat.iter().any(|l| l.system && l.text.starts_with("ERR")));
+        assert!(it.orch.pending().is_empty());
+    }
+
+    #[test]
+    fn blocks_from_other_agents_are_never_executed() {
+        let (_fx, mut it, mut enrage, _log) = fixture("evil");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        it.spawn(Role::Programador, "claude-code", "evil").unwrap();
+        enrage.sync_pool(&it.pool);
+        for _ in 0..40 {
+            it.pump_into(Some(&mut enrage));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(it.pool.get("orquestador-1").is_some());
+        assert!(it.pool.get("programador-1").is_some());
+        assert!(it.orch.pending().is_empty());
+        assert!(
+            it.chats["programador-1"].iter().any(|l| !l.user),
+            "its text reached its own transcript, nothing else"
+        );
+    }
+
+    #[test]
+    fn spawn_limit_and_validation() {
+        let (_fx, mut it, mut enrage, _log) = fixture("limits");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        let run = |it: &mut Interact, c: Command| execute(it, "orquestador-1", &[], c);
+        for _ in 0..MAX_INSTANCES - 1 {
+            assert!(run(&mut it, spawn_cmd()).is_ok());
+        }
+        assert_eq!(it.pool.list().len(), MAX_INSTANCES);
+        let err = run(&mut it, spawn_cmd()).unwrap_err();
+        assert!(err.contains("limite"), "{err}");
+        assert!(
+            run(
+                &mut it,
+                Command::Close {
+                    instance: "programador-1".into()
+                }
+            )
+            .is_ok()
+        );
+        let bad_role = Command::Spawn {
+            role: "root".into(),
+            agent: None,
+            model: None,
+        };
+        assert!(
+            run(&mut it, bad_role)
+                .unwrap_err()
+                .contains("rol desconocido")
+        );
+        let bad_agent = Command::Spawn {
+            role: "tester".into(),
+            agent: Some("bash".into()),
+            model: None,
+        };
+        assert!(
+            run(&mut it, bad_agent)
+                .unwrap_err()
+                .contains("agente desconocido")
+        );
+        let bad_model = Command::Spawn {
+            role: "tester".into(),
+            agent: None,
+            model: Some("a b".into()),
+        };
+        assert!(
+            run(&mut it, bad_model)
+                .unwrap_err()
+                .contains("modelo invalido")
+        );
+        let no_features = Command::Assign {
+            instance: "programador-2".into(),
+            feature: "1".into(),
+        };
+        assert!(
+            run(&mut it, no_features)
+                .unwrap_err()
+                .contains("sin features")
+        );
+        let say_self = Command::Say {
+            instance: "orquestador-1".into(),
+            text: "x".into(),
+        };
+        assert!(run(&mut it, say_self).is_err());
+    }
+
+    #[test]
+    fn state_change_is_sent_after_debounce() {
+        let (_fx, mut it, mut enrage, log) = fixture("state");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        pump_until(&mut it, &mut enrage, |_| log.lock().unwrap().len() == 1);
+        it.spawn(Role::Tester, "claude-code", "quiet2").unwrap();
+        enrage.sync_pool(&it.pool);
+        pump_until(&mut it, &mut enrage, |_| log.lock().unwrap().len() == 2);
+        let second = log.lock().unwrap()[1].clone();
+        assert!(second.contains("tester-1"), "{second}");
+        assert!(!second.contains("resultados"), "state only: {second}");
+    }
+
+    #[test]
+    fn panel_renders_transcript_and_system_lines() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, mut enrage, _log) = fixture("render");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        it.system_line("orquestador-1", "OK spawn programador-1");
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        terminal
+            .draw(|f| render_panel(f, f.area(), &it, true))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Orquestador"));
+        assert!(text.contains("OK spawn programador-1"));
+        assert!(text.contains("o para escribir"));
+    }
+}

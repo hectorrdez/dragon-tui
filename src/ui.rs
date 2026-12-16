@@ -9,6 +9,7 @@ use crate::art::ArtSize;
 use crate::enrage::{self, MODE_NAME};
 use crate::icons::{self, Icon};
 use crate::interact;
+use crate::orchestrator;
 use crate::panels::{agents, detail};
 use crate::settings;
 use crate::theme;
@@ -51,9 +52,14 @@ pub fn draw(frame: &mut Frame, app: &App) {
         DETAIL_KEY_HINTS.to_string()
     } else if let Some(enrage) = app.enrage.as_ref().filter(|_| app.enrage_active) {
         let selected = enrage.selected_instance_id();
-        let (view, session) = interact::split_main(main, selected.is_some());
+        let orch_id = app.interact.orchestrator_id();
+        let other = selected.as_ref().filter(|s| Some(*s) != orch_id.as_ref());
+        let (view, right) = interact::split_main(main);
         enrage::render(frame, view, enrage);
-        if let (Some(id), Some(area)) = (&selected, session) {
+        let (orch_area, session) = interact::split_right(right, other.is_some());
+        let orch_focused = selected.is_some() && selected == orch_id;
+        orchestrator::render_panel(frame, orch_area, &app.interact, orch_focused);
+        if let (Some(id), Some(area)) = (other, session) {
             interact::render_session(frame, area, &app.interact, id);
         }
         if let Some(prompt) = &app.interact.prompt {

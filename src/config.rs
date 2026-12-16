@@ -102,10 +102,27 @@ pub struct AdapterConfig {
     pub extra_args: Vec<String>,
 }
 
+/// Agent and model of the Enrage orchestrator. Empty field = pick a default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrchestratorConfig {
+    pub agent: String,
+    pub model: String,
+}
+
+/// `enrage` section of `config.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnrageConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<OrchestratorConfig>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub adapters: BTreeMap<String, AdapterConfig>,
+    pub enrage: EnrageConfig,
 }
 
 impl AppConfig {
@@ -271,6 +288,24 @@ mod tests {
         );
         assert_eq!(config.extra_args("codex"), ["-x"]);
         assert_eq!(config.mode("claude-code"), PermissionMode::Default);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn enrage_orchestrator_is_optional_and_round_trips() {
+        let dir = temp_dir("orch");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), r#"{"adapters":{}}"#).unwrap();
+        let (config, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        assert_eq!(config.enrage.orchestrator, None);
+        fs::write(
+            dir.join(CONFIG_FILE),
+            r#"{"enrage":{"orchestrator":{"agent":"codex"}}}"#,
+        )
+        .unwrap();
+        let orch = AppConfig::load(&dir).0.enrage.orchestrator.unwrap();
+        assert_eq!((orch.agent.as_str(), orch.model.as_str()), ("codex", ""));
         fs::remove_dir_all(&dir).ok();
     }
 

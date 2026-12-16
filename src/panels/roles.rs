@@ -348,7 +348,12 @@ fn tabs_line(panel: &RolePanel) -> Line<'static> {
         } else {
             Style::new().fg(theme::TEXT_SECONDARY)
         };
-        spans.push(Span::styled(format!(" {} ", instance.id), style));
+        let mark = if panel.role == Role::Orquestador {
+            "* "
+        } else {
+            ""
+        };
+        spans.push(Span::styled(format!(" {mark}{} ", instance.id), style));
         spans.push(Span::raw(" "));
     }
     Line::from(spans)

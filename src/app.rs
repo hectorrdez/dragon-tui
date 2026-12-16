@@ -483,12 +483,33 @@ impl App {
             return;
         }
         self.enrage_active = !self.enrage_active;
+        if self.enrage_active {
+            self.ensure_orchestrator();
+        }
         let direction = if self.enrage_active {
             Direction::Enter
         } else {
             Direction::Exit
         };
         self.start_transition(direction);
+    }
+
+    /// Creates and launches the orchestrator when Enrage has none (idempotent).
+    /// A launch failure becomes a notice; `r` retries it.
+    fn ensure_orchestrator(&mut self) {
+        let Some(state) = self.enrage.as_mut() else {
+            return;
+        };
+        let config = crate::config::AppConfig::load(&self.store_root).0;
+        let available = |id: &str| {
+            crate::orchestrator::executable_of(id)
+                .is_none_or(|exe| crate::agent::which::resolve_exe(exe).is_some())
+        };
+        if let Err(err) =
+            crate::orchestrator::ensure(&mut self.interact, state, &config, &available)
+        {
+            self.notice = Some(format!("orquestador: {err}"));
+        }
     }
 
     /// Keys while Enrage is active: Esc leaves, Tab/BackTab move the focus,
@@ -837,7 +858,7 @@ impl App {
         let Some(state) = self.enrage.as_mut() else {
             return;
         };
-        let (view, _) = interact::split_main(main, state.selected_instance_id().is_some());
+        let (view, _) = interact::split_main(main);
         state.click(view, mouse.column, mouse.row);
     }
 
@@ -1159,7 +1180,6 @@ impl Default for App {
 mod tests {
     use super::*;
     use crate::enrage::test_support::{FakeHarness, HISTORY};
-    use crate::roles::pool::RolePool;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::from(code)
@@ -1909,8 +1929,21 @@ mod tests {
         assert!(app.should_quit);
     }
 
+    struct NullFactory;
+
+    impl crate::roles::pool::AdapterFactory for NullFactory {
+        fn make(&self, _kind: &str, _model: &str) -> Box<dyn crate::agent::adapter::AgentAdapter> {
+            Box::new(crate::agent::adapter::FakeAdapter::new(Vec::new()))
+        }
+    }
+
+    fn fake_interact() -> Interact {
+        Interact::new(std::sync::Arc::new(NullFactory))
+    }
+
     fn enrage_app(tag: &str, harness: &FakeHarness) -> App {
         let mut app = App::with_store_root(temp_store_root(tag));
+        app.interact = fake_interact();
         app.attach_harness(harness.path());
         app
     }
@@ -1985,13 +2018,14 @@ mod tests {
     #[test]
     fn enrage_routes_keys_and_swallows_typing() {
         let fx = FakeHarness::new("route", HISTORY);
-        let mut pool = RolePool::new();
-        pool.spawn(crate::roles::Role::Programador, "claude", "haiku")
-            .unwrap();
-        pool.spawn(crate::roles::Role::Programador, "claude", "haiku")
-            .unwrap();
         let mut app = App::with_store_root(temp_store_root("route"));
-        app.enrage = EnrageState::build(fx.path(), &pool);
+        app.interact = fake_interact();
+        for _ in 0..2 {
+            app.interact
+                .spawn(crate::roles::Role::Programador, "claude", "haiku")
+                .unwrap();
+        }
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
         app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
         assert!(app.enrage_active);
         finish_transition(&mut app);
@@ -2007,6 +2041,7 @@ mod tests {
         let panel = &app.enrage.as_ref().unwrap().role_panels[0];
         assert_eq!(panel.selected_id(), Some("programador-2"));
 
+        app.on_key(key(KeyCode::Tab)); // orchestrator panel
         app.on_key(key(KeyCode::Tab)); // wraps back to the pipeline
         assert_eq!(app.enrage.as_ref().unwrap().focus, 0);
         assert!(!app.should_quit);
@@ -2028,6 +2063,74 @@ mod tests {
         app.on_key(key(KeyCode::Char('e')));
         assert!(app.enrage_active, "typing e must not leave Enrage");
         assert_eq!(app.interact.input, "e");
+    }
+
+    #[test]
+    fn entering_enrage_creates_orchestrator_once_and_o_esc_work() {
+        let fx = FakeHarness::new("orch-keys", HISTORY);
+        let mut app = enrage_app("orch-keys", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert_eq!(
+            app.interact
+                .pool
+                .by_role(crate::roles::Role::Orquestador)
+                .len(),
+            1
+        );
+        app.on_key(key(KeyCode::Esc)); // leaves Enrage
+        assert!(!app.enrage_active);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert_eq!(
+            app.interact
+                .pool
+                .by_role(crate::roles::Role::Orquestador)
+                .len(),
+            1
+        );
+        assert_eq!(app.enrage.as_ref().unwrap().focus, 0);
+
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.interact.typing);
+        assert_eq!(
+            app.enrage
+                .as_ref()
+                .unwrap()
+                .selected_instance_id()
+                .as_deref(),
+            Some("orquestador-1")
+        );
+        type_str(&mut app, "hola");
+        assert_eq!(app.interact.input, "hola");
+        app.on_key(key(KeyCode::Esc));
+        assert!(!app.interact.typing);
+        assert_eq!(
+            app.enrage.as_ref().unwrap().focus,
+            0,
+            "Esc returns to the pipeline"
+        );
+        assert!(app.enrage_active);
+    }
+
+    #[test]
+    fn orchestrator_panel_is_visible_in_enrage() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let fx = FakeHarness::new("orch-ui", HISTORY);
+        let mut app = enrage_app("orch-ui", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("o para escribir al orquestador"));
     }
 
     #[test]
