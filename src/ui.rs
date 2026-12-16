@@ -5,11 +5,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::{App, Focus, Role};
-use crate::theme::{self, Status};
+use crate::panels::agents;
+use crate::theme;
 
 const TITLE_CONVERSATIONS: &str = " Conversaciones ";
 const TITLE_CHAT: &str = " Chat ";
-const TITLE_AGENTS: &str = " Agentes ";
 
 /// Key hints shown on the bottom bar.
 const KEY_HINTS: &str = " Tab foco   Enter enviar   q salir";
@@ -24,31 +24,31 @@ const FAKE_CONVERSATIONS: [&str; 3] = [
     "Plan de adaptadores",
 ];
 
-const FAKE_AGENTS: [(&str, Status); 3] = [
-    ("claude-1", Status::Running),
-    ("codex-1", Status::Idle),
-    ("strata-1", Status::Error),
-];
-
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     frame.render_widget(Block::new().style(Style::new().bg(theme::CANVAS_BG)), area);
 
+    let ([left, center, right], status_bar) = layout(area);
+
+    render_conversations(frame, left, app.focus == Focus::Conversations);
+    render_chat(frame, center, app, app.focus == Focus::Chat);
+    agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
+    render_status_bar(frame, status_bar);
+}
+
+/// Splits the screen into the three panel columns and the bottom status bar.
+pub fn layout(screen: Rect) -> ([Rect; 3], Rect) {
     let [main, status_bar] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(screen);
 
     // Column widths from DESIGN.md: conversations ~22%, chat ~53%, agents ~25%.
-    let [left, center, right] = Layout::horizontal([
+    let columns = Layout::horizontal([
         Constraint::Percentage(22),
         Constraint::Percentage(53),
         Constraint::Percentage(25),
     ])
     .areas(main);
-
-    render_conversations(frame, left, app.focus == Focus::Conversations);
-    render_chat(frame, center, app, app.focus == Focus::Chat);
-    render_agents(frame, right, app.focus == Focus::Agents);
-    render_status_bar(frame, status_bar);
+    (columns, status_bar)
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect) {
@@ -189,28 +189,6 @@ fn wrapped_rows(text: &str, width: usize) -> usize {
         rows += segment_rows;
     }
     rows
-}
-
-fn render_agents(frame: &mut Frame, area: Rect, focused: bool) {
-    let mut lines: Vec<Line> = FAKE_AGENTS
-        .iter()
-        .map(|(name, status)| {
-            Line::from(vec![
-                Span::styled(*name, Style::new().fg(theme::TEXT)),
-                Span::raw(" "),
-                theme::status_badge(*status),
-            ])
-        })
-        .collect();
-    lines.push(Line::default());
-    lines.push(Line::styled(
-        "Tab: cambiar foco",
-        Style::new().fg(theme::TEXT_SECONDARY),
-    ));
-    frame.render_widget(
-        Paragraph::new(lines).block(theme::panel_block(TITLE_AGENTS, focused)),
-        area,
-    );
 }
 
 #[cfg(test)]

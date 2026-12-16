@@ -1,4 +1,8 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+
+use crate::panels::agents::AgentsPanel;
+use crate::ui;
 
 /// Lines moved by one PageUp / PageDown press.
 pub const PAGE_LINES: u16 = 5;
@@ -49,6 +53,7 @@ pub struct App {
     pub input: String,
     /// Lines scrolled up from the newest message (0 = bottom).
     pub scroll: u16,
+    pub agents: AgentsPanel,
 }
 
 impl App {
@@ -70,6 +75,7 @@ impl App {
             ],
             input: String::new(),
             scroll: 0,
+            agents: AgentsPanel::seeded(),
         }
     }
 
@@ -96,8 +102,25 @@ impl App {
 
         if self.focus == Focus::Chat {
             self.on_chat_key(key);
+        } else if self.focus == Focus::Agents && self.agents.handle_key(key.code) {
+            // Selection moved; handled by the panel.
         } else if key.code == KeyCode::Char('q') && !ctrl && !alt {
             self.should_quit = true;
+        }
+    }
+
+    /// Left click inside the Agents panel selects the row under the cursor and
+    /// focuses the panel. `screen` is the full terminal area.
+    pub fn on_mouse(&mut self, mouse: MouseEvent, screen: Rect) {
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return;
+        }
+        let (columns, _) = ui::layout(screen);
+        if self
+            .agents
+            .handle_click(columns[2], mouse.column, mouse.row)
+        {
+            self.focus = Focus::Agents;
         }
     }
 
@@ -311,6 +334,49 @@ mod tests {
         app.on_key(key(KeyCode::PageDown));
         app.on_key(key(KeyCode::PageDown));
         assert_eq!(app.scroll, 0, "scroll never goes below the bottom");
+    }
+
+    #[test]
+    fn arrows_move_agent_selection_when_agents_focused() {
+        let mut app = App::new();
+        app.on_key(key(KeyCode::Tab)); // Chat -> Agents
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.agents.selected, 2, "clamped at last agent");
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.agents.selected, 1);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn left_click_in_agents_panel_selects_row() {
+        let screen = Rect::new(0, 0, 100, 20);
+        let mut app = App::new();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 80,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(click, screen);
+        assert_eq!(app.agents.selected, 1);
+        assert_eq!(app.focus, Focus::Agents);
+    }
+
+    #[test]
+    fn click_outside_agents_panel_is_ignored() {
+        let screen = Rect::new(0, 0, 100, 20);
+        let mut app = App::new();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(click, screen);
+        assert_eq!(app.agents.selected, 0);
+        assert_eq!(app.focus, Focus::Chat);
     }
 
     #[test]
