@@ -1,6 +1,8 @@
 #[allow(dead_code)]
 mod agent;
 mod app;
+#[allow(dead_code)]
+mod session;
 
 use std::io::{self, Stdout};
 use std::time::Duration;

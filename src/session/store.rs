@@ -1,0 +1,202 @@
+use std::cmp::Reverse;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent::event::AgentEvent;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub id: String,
+    pub title: String,
+    pub agent: String,
+    pub model: String,
+    pub cwd: String,
+    pub created_at: u64,
+}
+
+pub struct SessionStore {
+    root: PathBuf,
+}
+
+impl SessionStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn default_root() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("dragon-tui");
+        }
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".into());
+        PathBuf::from(home).join(".dragon-tui")
+    }
+
+    fn ensure_root(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.root)
+    }
+
+    fn path(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.jsonl"))
+    }
+
+    pub fn create(&self, meta: &SessionMeta) -> io::Result<()> {
+        self.ensure_root()?;
+        let mut file = File::create(self.path(&meta.id))?;
+        writeln!(file, "{}", serde_json::to_string(meta)?)?;
+        Ok(())
+    }
+
+    pub fn append(&self, id: &str, event: &AgentEvent) -> io::Result<()> {
+        self.ensure_root()?;
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.path(id))?;
+        writeln!(file, "{}", serde_json::to_string(event)?)?;
+        Ok(())
+    }
+
+    pub fn load(&self, id: &str) -> io::Result<(SessionMeta, Vec<AgentEvent>)> {
+        let file = File::open(self.path(id))?;
+        let mut lines = BufReader::new(file).lines();
+        let first = lines
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty session file"))??;
+        let meta: SessionMeta = serde_json::from_str(&first)?;
+        let mut events = Vec::new();
+        for line in lines {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            events.push(serde_json::from_str(&line)?);
+        }
+        Ok((meta, events))
+    }
+
+    pub fn list(&self) -> io::Result<Vec<SessionMeta>> {
+        self.ensure_root()?;
+        let mut metas = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let file = File::open(&path)?;
+            if let Some(Ok(line)) = BufReader::new(file).lines().next()
+                && let Ok(meta) = serde_json::from_str::<SessionMeta>(&line)
+            {
+                metas.push(meta);
+            }
+        }
+        metas.sort_by_key(|m| Reverse(m.created_at));
+        Ok(metas)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(id: &str, created_at: u64) -> SessionMeta {
+        SessionMeta {
+            id: id.into(),
+            title: format!("sesion {id}"),
+            agent: "strata".into(),
+            model: "coder".into(),
+            cwd: "/tmp".into(),
+            created_at,
+        }
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dragon-tui-test-{}-{tag}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    #[test]
+    fn round_trip() {
+        let root = temp_root("round-trip");
+        let store = SessionStore::new(root.clone());
+        let m = meta("s1", 100);
+
+        store.create(&m).expect("create");
+        store
+            .append("s1", &AgentEvent::Text("hola".into()))
+            .expect("append");
+        store
+            .append("s1", &AgentEvent::Thinking("mmm".into()))
+            .expect("append");
+
+        let (loaded, events) = store.load("s1").expect("load");
+        assert_eq!(loaded, m);
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::Text("hola".into()),
+                AgentEvent::Thinking("mmm".into())
+            ]
+        );
+
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn list_sorted_desc_by_created_at() {
+        let root = temp_root("list");
+        let store = SessionStore::new(root.clone());
+
+        store.create(&meta("a", 10)).expect("create a");
+        store.create(&meta("b", 30)).expect("create b");
+        store.create(&meta("c", 20)).expect("create c");
+
+        let metas = store.list().expect("list");
+        let ids: Vec<&str> = metas.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "a"]);
+
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn append_is_incremental() {
+        let root = temp_root("incremental");
+        let store = SessionStore::new(root.clone());
+
+        store.create(&meta("s1", 100)).expect("create");
+        let path = root.join("s1.jsonl");
+        let size_after_create = fs::metadata(&path).expect("stat").len();
+
+        store
+            .append("s1", &AgentEvent::Text("uno".into()))
+            .expect("append 1");
+        let size_after_first = fs::metadata(&path).expect("stat").len();
+        assert!(size_after_first > size_after_create);
+
+        store
+            .append("s1", &AgentEvent::Text("dos".into()))
+            .expect("append 2");
+        let size_after_second = fs::metadata(&path).expect("stat").len();
+        assert!(size_after_second > size_after_first);
+
+        let content = fs::read_to_string(&path).expect("read");
+        assert_eq!(content.lines().count(), 3);
+
+        let (_, events) = store.load("s1").expect("load");
+        assert_eq!(events.len(), 2);
+
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+}
