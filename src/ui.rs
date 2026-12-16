@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::{App, Focus, Role};
 use crate::panels::{agents, detail};
+use crate::settings;
 use crate::theme;
 
 const TITLE_CONVERSATIONS: &str = " Conversaciones ";
@@ -24,18 +25,22 @@ pub fn draw(frame: &mut Frame, app: &App) {
     frame.render_widget(Block::new().style(Style::new().bg(theme::CANVAS_BG)), area);
 
     let ([left, center, right], status_bar) = layout(area);
+    // Settings and the agent detail view take the whole main area (all three columns).
+    let main = Rect::new(left.x, left.y, right.right() - left.x, left.height);
 
-    if let Some(agent) = app.open_detail_view() {
-        // The detail view takes the whole main area (all three columns).
-        let main = Rect::new(left.x, left.y, right.right() - left.x, left.height);
+    let hints = if let Some(settings) = &app.settings {
+        settings::render(frame, main, settings);
+        settings::KEY_HINTS
+    } else if let Some(agent) = app.open_detail_view() {
         detail::render(frame, main, agent);
-        render_status_bar(frame, status_bar, DETAIL_KEY_HINTS);
+        DETAIL_KEY_HINTS
     } else {
         render_conversations(frame, left, app, app.focus == Focus::Conversations);
         render_chat(frame, center, app, app.focus == Focus::Chat);
         agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
-        render_status_bar(frame, status_bar, KEY_HINTS);
-    }
+        KEY_HINTS
+    };
+    render_status_bar(frame, status_bar, hints);
 
     if let Some(dialog) = &app.dialog {
         crate::dialog::render(frame, area, dialog);

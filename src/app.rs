@@ -12,6 +12,8 @@ use crate::ui;
 use crate::dialog::{DialogResult, NewConversationDialog};
 use crate::session::store::{SessionMeta, SessionStore};
 
+use crate::settings::SettingsScreen;
+
 /// Lines moved by one PageUp / PageDown press.
 pub const PAGE_LINES: u16 = 5;
 
@@ -73,6 +75,8 @@ pub struct App {
     pub details: HashMap<String, AgentDetail>,
     /// Id of the agent whose detail view is open, if any.
     pub open_detail: Option<String>,
+    /// Ajustes screen, open while `Some`. It takes over keys and the main area.
+    pub settings: Option<SettingsScreen>,
 }
 
 impl App {
@@ -107,6 +111,7 @@ impl App {
             agents: AgentsPanel::seeded(),
             details: HashMap::new(),
             open_detail: None,
+            settings: None,
         };
         // Seed each mock agent's detail buffer through the same path real events use.
         let seeded: Vec<AgentInfo> = app.agents.agents.clone();
@@ -170,8 +175,18 @@ impl App {
             return;
         }
 
+        if self.settings.is_some() {
+            self.on_settings_key(key);
+            return;
+        }
+
         if self.open_detail.is_some() {
             self.on_detail_key(key.code);
+            return;
+        }
+
+        if key.code == KeyCode::F(2) {
+            self.settings = Some(SettingsScreen::open());
             return;
         }
 
@@ -202,6 +217,26 @@ impl App {
             // Selection moved; handled by the panel.
         } else if key.code == KeyCode::Char('q') && !ctrl && !alt {
             self.should_quit = true;
+        }
+    }
+
+    /// Keys while the settings screen is open: Esc or F2 closes it, Up/Down select.
+    fn on_settings_key(&mut self, key: KeyEvent) {
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::F(2) => self.settings = None,
+            KeyCode::Up => settings.select_prev(),
+            KeyCode::Down => settings.select_next(),
+            KeyCode::Char('q')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.should_quit = true
+            }
+            _ => {}
         }
     }
 
@@ -588,5 +623,44 @@ mod tests {
         type_str(&mut app, "x");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn f2_opens_and_esc_closes_settings() {
+        let mut app = App::new();
+        assert!(app.settings.is_none());
+        app.on_key(key(KeyCode::F(2)));
+        assert!(app.settings.is_some());
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.settings.is_none());
+    }
+
+    #[test]
+    fn f2_toggles_settings_closed() {
+        let mut app = App::new();
+        app.on_key(key(KeyCode::F(2)));
+        app.on_key(key(KeyCode::F(2)));
+        assert!(app.settings.is_none());
+    }
+
+    #[test]
+    fn settings_swallow_typing_and_navigate_with_arrows() {
+        let mut app = App::new();
+        app.on_key(key(KeyCode::F(2)));
+        type_str(&mut app, "abc");
+        assert_eq!(app.input, "", "keys must not reach the chat input");
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.settings.as_ref().unwrap().selected, 2);
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.settings.as_ref().unwrap().selected, 1);
+    }
+
+    #[test]
+    fn q_quits_from_settings() {
+        let mut app = App::new();
+        app.on_key(key(KeyCode::F(2)));
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
     }
 }

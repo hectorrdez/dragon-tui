@@ -12,6 +12,7 @@ mod pipeline;
 mod roles;
 #[allow(dead_code)]
 mod session;
+mod settings;
 #[allow(dead_code)]
 mod stitch;
 #[allow(dead_code)]

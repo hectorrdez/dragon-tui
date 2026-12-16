@@ -61,6 +61,11 @@ pub fn status_badge(status: Status) -> Span<'static> {
     )
 }
 
+/// Bold, colored badge with an arbitrary label (e.g. `CONECTADO`).
+pub fn labeled_badge(label: &'static str, color: Color) -> Span<'static> {
+    Span::styled(label, Style::new().fg(color).add_modifier(Modifier::BOLD))
+}
+
 /// Border color: accent when focused, muted otherwise.
 pub fn border_color(focused: bool) -> Color {
     if focused { ACCENT } else { BORDER_UNFOCUSED }

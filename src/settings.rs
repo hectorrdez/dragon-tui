@@ -1,0 +1,514 @@
+//! Ajustes > Adaptadores: install/connection status of each agent adapter.
+//! Checks run on a background thread with its own tokio runtime, so the UI
+//! never waits on them. The result lands in a shared slot that `render` reads.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::future::join_all;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+use reqwest::StatusCode;
+use tokio::process::Command;
+use tokio::time::timeout;
+
+use crate::agent::strata::DEFAULT_BASE_URL;
+use crate::agent::which::resolve_exe;
+use crate::theme::{self, SELECTED_BAR};
+
+pub const KEY_HINTS: &str = " Up/Down elegir   Esc volver   q salir";
+const TITLE: &str = " Ajustes - Adaptadores ";
+const DETAIL_TITLE: &str = " Detalle ";
+
+/// Display order. Index 0 is Strata (HTTP); the rest are CLIs, see `CLI_BINARIES`.
+pub const ADAPTER_NAMES: [&str; 5] = ["Strata", "Claude Code", "Codex", "Pi", "Opencode"];
+/// Executable names for `ADAPTER_NAMES[1..]`, in the same order.
+const CLI_BINARIES: [&str; 4] = ["claude", "codex", "pi", "opencode"];
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const CLI_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdapterState {
+    Connected,
+    Missing,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterStatus {
+    pub name: &'static str,
+    pub state: AdapterState,
+    pub detail: String,
+}
+
+/// Latest results, written by the background thread. `None` while checking.
+type Slot = Arc<Mutex<Option<Vec<AdapterStatus>>>>;
+
+pub struct SettingsScreen {
+    pub selected: usize,
+    results: Slot,
+}
+
+impl SettingsScreen {
+    /// Opens the screen and starts a background check of every adapter.
+    pub fn open() -> Self {
+        let screen = Self::pending();
+        let slot = Arc::clone(&screen.results);
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let statuses = runtime.block_on(check_all());
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(statuses);
+            }
+        });
+        screen
+    }
+
+    fn pending() -> Self {
+        Self {
+            selected: 0,
+            results: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn select_next(&mut self) {
+        self.selected = (self.selected + 1).min(ADAPTER_NAMES.len() - 1);
+    }
+
+    pub fn select_prev(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    fn statuses(&self) -> Option<Vec<AdapterStatus>> {
+        self.results.lock().ok().and_then(|guard| guard.clone())
+    }
+}
+
+/// Checks every adapter against the default Strata address.
+pub async fn check_all() -> Vec<AdapterStatus> {
+    check_all_with_base(DEFAULT_BASE_URL).await
+}
+
+/// Same as `check_all`, with the Strata base URL injectable for tests.
+pub async fn check_all_with_base(strata_base: &str) -> Vec<AdapterStatus> {
+    let strata = check_strata(strata_base);
+    let clis = join_all(
+        ADAPTER_NAMES[1..]
+            .iter()
+            .zip(CLI_BINARIES)
+            .map(|(name, bin)| check_cli(name, bin)),
+    );
+    let (strata, clis) = tokio::join!(strata, clis);
+    std::iter::once(strata).chain(clis).collect()
+}
+
+/// Strata is an HTTP server: GET `/health`, falling back to `/v1/models` on 404.
+pub async fn check_strata(base_url: &str) -> AdapterStatus {
+    let name = ADAPTER_NAMES[0];
+    let base = base_url.trim_end_matches('/');
+    let client = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
+        Ok(client) => client,
+        Err(err) => return error(name, err.to_string()),
+    };
+
+    let mut url = format!("{base}/health");
+    let mut result = client.get(&url).send().await.map(|resp| resp.status());
+    if matches!(&result, Ok(status) if *status == StatusCode::NOT_FOUND) {
+        url = format!("{base}/v1/models");
+        result = client.get(&url).send().await.map(|resp| resp.status());
+    }
+
+    match result {
+        Ok(status) if status.is_success() => AdapterStatus {
+            name,
+            state: AdapterState::Connected,
+            detail: format!("GET {url} -> {status}"),
+        },
+        Ok(status) => error(name, format!("GET {url} -> {status}")),
+        // Refused and timed-out connects both mean nothing is serving: Missing.
+        Err(err) if err.is_connect() || err.is_timeout() => AdapterStatus {
+            name,
+            state: AdapterState::Missing,
+            detail: format!("no hay servidor en {base}"),
+        },
+        Err(err) => error(name, err.to_string()),
+    }
+}
+
+async fn check_cli(name: &'static str, bin: &str) -> AdapterStatus {
+    match resolve_exe(bin) {
+        None => AdapterStatus {
+            name,
+            state: AdapterState::Missing,
+            detail: format!("'{bin}' no esta en PATH"),
+        },
+        Some(path) => {
+            let probe = version_of(&path).await;
+            cli_status(name, &path, probe)
+        }
+    }
+}
+
+/// Maps the outcome of `<cli> --version` to a status. Pure.
+fn cli_status(name: &'static str, path: &Path, probe: Result<String, String>) -> AdapterStatus {
+    match probe {
+        Ok(version) => AdapterStatus {
+            name,
+            state: AdapterState::Connected,
+            detail: format!("{version} ({})", path.display()),
+        },
+        Err(reason) => AdapterStatus {
+            name,
+            state: AdapterState::Error(reason.clone()),
+            detail: format!("{}: {reason}", path.display()),
+        },
+    }
+}
+
+async fn version_of(path: &Path) -> Result<String, String> {
+    let mut command = Command::new(path);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = timeout(CLI_TIMEOUT, command.output())
+        .await
+        .map_err(|_| format!("sin respuesta en {}s", CLI_TIMEOUT.as_secs()))?
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(format!("salida {}", output.status));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("version desconocida");
+    Ok(line.to_string())
+}
+
+fn error(name: &'static str, reason: String) -> AdapterStatus {
+    AdapterStatus {
+        name,
+        state: AdapterState::Error(reason.clone()),
+        detail: reason,
+    }
+}
+
+/// Badge label and color for a row. `None` means the check is still running.
+fn badge_of(status: Option<&AdapterStatus>) -> (&'static str, Color) {
+    match status.map(|s| &s.state) {
+        None => ("COMPROBANDO", theme::TEXT_SECONDARY),
+        Some(AdapterState::Connected) => ("CONECTADO", theme::STATUS_RUNNING),
+        Some(AdapterState::Missing) => ("AUSENTE", theme::STATUS_IDLE),
+        Some(AdapterState::Error(_)) => ("ERROR", theme::STATUS_ERROR),
+    }
+}
+
+pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
+    let block = theme::panel_block(TITLE, true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let [table, detail] = Layout::vertical([
+        Constraint::Length(ADAPTER_NAMES.len() as u16 + 1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+
+    let statuses = screen.statuses();
+    let rows: Vec<Line> = ADAPTER_NAMES
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let selected = index == screen.selected;
+            let bar = if selected {
+                Span::styled(SELECTED_BAR, theme::selected_bar_style())
+            } else {
+                Span::raw(" ")
+            };
+            let name_style = if selected {
+                theme::selected_row_style()
+            } else {
+                Style::new().fg(theme::TEXT)
+            };
+            let (label, color) = badge_of(statuses.as_ref().and_then(|list| list.get(index)));
+            Line::from(vec![
+                bar,
+                Span::styled(format!(" {name:<12}"), name_style),
+                Span::raw(" "),
+                theme::labeled_badge(label, color),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), table);
+
+    let detail_lines = match statuses {
+        None => vec![Line::styled(
+            "Comprobando adaptadores...",
+            Style::new().fg(theme::TEXT_SECONDARY),
+        )],
+        Some(list) => match list.get(screen.selected) {
+            Some(status) => {
+                let (label, color) = badge_of(Some(status));
+                vec![
+                    Line::from(vec![
+                        Span::styled(
+                            ADAPTER_NAMES[screen.selected],
+                            Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(" "),
+                        theme::labeled_badge(label, color),
+                    ]),
+                    Line::styled(status.detail.clone(), Style::new().fg(theme::TEXT)),
+                ]
+            }
+            None => Vec::new(),
+        },
+    };
+    frame.render_widget(
+        Paragraph::new(detail_lines)
+            .wrap(Wrap { trim: true })
+            .block(theme::panel_block(DETAIL_TITLE, false)),
+        detail,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const WIDTH: u16 = 100;
+    const HEIGHT: u16 = 20;
+
+    fn seeded(selected: usize, statuses: Vec<AdapterStatus>) -> SettingsScreen {
+        SettingsScreen {
+            selected,
+            results: Arc::new(Mutex::new(Some(statuses))),
+        }
+    }
+
+    fn sample_statuses() -> Vec<AdapterStatus> {
+        vec![
+            AdapterStatus {
+                name: "Strata",
+                state: AdapterState::Connected,
+                detail: "GET /health -> 200 OK".into(),
+            },
+            AdapterStatus {
+                name: "Claude Code",
+                state: AdapterState::Missing,
+                detail: "'claude' no esta en PATH".into(),
+            },
+            AdapterStatus {
+                name: "Codex",
+                state: AdapterState::Error("salida 1".into()),
+                detail: "C:/bin/codex.cmd: salida 1".into(),
+            },
+            AdapterStatus {
+                name: "Pi",
+                state: AdapterState::Missing,
+                detail: "'pi' no esta en PATH".into(),
+            },
+            AdapterStatus {
+                name: "Opencode",
+                state: AdapterState::Connected,
+                detail: "1.4.2 (C:/bin/opencode.exe)".into(),
+            },
+        ]
+    }
+
+    fn render_screen(screen: &SettingsScreen) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), screen))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_text(buffer: &Buffer) -> String {
+        buffer.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    /// Serves fixed status lines per request path. Unknown paths get 404.
+    async fn spawn_stub(routes: &'static [(&'static str, &'static str)]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let status = routes
+                        .iter()
+                        .find(|(route, _)| *route == path)
+                        .map(|(_, status)| *status)
+                        .unwrap_or("404 Not Found");
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn strata_health_ok_is_connected() {
+        let base = spawn_stub(&[("/health", "200 OK")]).await;
+        let status = check_strata(&base).await;
+        assert_eq!(status.name, "Strata");
+        assert_eq!(status.state, AdapterState::Connected);
+        assert!(status.detail.contains("/health"));
+    }
+
+    #[tokio::test]
+    async fn strata_falls_back_to_models_when_health_is_404() {
+        let base = spawn_stub(&[("/v1/models", "200 OK")]).await;
+        let status = check_strata(&base).await;
+        assert_eq!(status.state, AdapterState::Connected);
+        assert!(status.detail.contains("/v1/models"));
+    }
+
+    #[tokio::test]
+    async fn strata_server_error_is_error_state() {
+        let base = spawn_stub(&[("/health", "503 Service Unavailable")]).await;
+        let status = check_strata(&base).await;
+        assert!(matches!(status.state, AdapterState::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn strata_connection_refused_is_missing() {
+        // Bind then drop, so the port is free and nothing listens on it.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let status = check_strata(&format!("http://{addr}")).await;
+        assert_eq!(status.state, AdapterState::Missing);
+    }
+
+    #[test]
+    fn cli_probe_success_is_connected_with_version() {
+        let path = PathBuf::from("C:/bin/claude.cmd");
+        let status = cli_status("Claude Code", &path, Ok("claude 2.1.0".into()));
+        assert_eq!(status.state, AdapterState::Connected);
+        assert!(status.detail.starts_with("claude 2.1.0"));
+    }
+
+    #[test]
+    fn cli_probe_failure_is_error_state() {
+        let path = PathBuf::from("C:/bin/codex.cmd");
+        let status = cli_status("Codex", &path, Err("salida 2".into()));
+        assert_eq!(status.state, AdapterState::Error("salida 2".into()));
+    }
+
+    #[test]
+    fn badge_maps_each_state_to_its_color() {
+        let connected = AdapterStatus {
+            name: "Pi",
+            state: AdapterState::Connected,
+            detail: String::new(),
+        };
+        let missing = AdapterStatus {
+            state: AdapterState::Missing,
+            ..connected.clone()
+        };
+        let error = AdapterStatus {
+            state: AdapterState::Error("x".into()),
+            ..connected.clone()
+        };
+        assert_eq!(
+            badge_of(Some(&connected)),
+            ("CONECTADO", theme::STATUS_RUNNING)
+        );
+        assert_eq!(badge_of(Some(&missing)), ("AUSENTE", theme::STATUS_IDLE));
+        assert_eq!(badge_of(Some(&error)), ("ERROR", theme::STATUS_ERROR));
+        assert_eq!(badge_of(None), ("COMPROBANDO", theme::TEXT_SECONDARY));
+    }
+
+    #[test]
+    fn render_while_checking_shows_all_adapter_names() {
+        let text = buffer_text(&render_screen(&SettingsScreen::pending()));
+        for name in ADAPTER_NAMES {
+            assert!(text.contains(name), "missing {name}");
+        }
+        assert!(text.contains("Comprobando adaptadores"));
+    }
+
+    #[test]
+    fn render_shows_all_five_adapters_and_selected_detail() {
+        let screen = seeded(2, sample_statuses());
+        let text = buffer_text(&render_screen(&screen));
+        for name in ADAPTER_NAMES {
+            assert!(text.contains(name), "missing {name}");
+        }
+        assert!(text.contains("CONECTADO"));
+        assert!(text.contains("AUSENTE"));
+        assert!(text.contains("ERROR"));
+        assert!(text.contains("C:/bin/codex.cmd: salida 1"));
+        assert!(
+            !text.contains("GET /health -> 200 OK"),
+            "only the selected detail shows"
+        );
+    }
+
+    #[test]
+    fn selection_moves_detail_pane_and_clamps() {
+        let mut screen = seeded(0, sample_statuses());
+        assert!(buffer_text(&render_screen(&screen)).contains("GET /health -> 200 OK"));
+
+        screen.select_prev();
+        assert_eq!(screen.selected, 0, "cannot go above the first adapter");
+
+        for _ in 0..10 {
+            screen.select_next();
+        }
+        assert_eq!(screen.selected, ADAPTER_NAMES.len() - 1);
+        let text = buffer_text(&render_screen(&screen));
+        assert!(text.contains("1.4.2 (C:/bin/opencode.exe)"));
+        assert!(!text.contains("GET /health -> 200 OK"));
+    }
+
+    #[test]
+    fn open_starts_pending_at_first_row() {
+        let screen = SettingsScreen::pending();
+        assert_eq!(screen.selected, 0);
+        assert!(screen.statuses().is_none());
+    }
+
+    #[test]
+    fn check_all_order_matches_display_order() {
+        assert_eq!(
+            ADAPTER_NAMES,
+            ["Strata", "Claude Code", "Codex", "Pi", "Opencode"]
+        );
+        assert_eq!(CLI_BINARIES.len(), ADAPTER_NAMES.len() - 1);
+    }
+}
