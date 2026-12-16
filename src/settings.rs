@@ -20,8 +20,10 @@ use tokio::time::timeout;
 
 use crate::agent::strata::DEFAULT_BASE_URL;
 use crate::agent::which::resolve_exe;
-use crate::config::{self, AppConfig, PermissionMode};
+use crate::config::{self, AppConfig, OrchestratorConfig, PermissionMode};
+use crate::dialog::AgentKind;
 use crate::icons::{self, Icon};
+use crate::models::{self, ModelCache};
 use crate::theme;
 
 pub const KEY_HINTS: &str =
@@ -33,6 +35,10 @@ const DETAIL_TITLE: &str = "Detalle";
 pub const ADAPTER_NAMES: [&str; 5] = ["Strata", "Claude Code", "Codex", "Pi", "Opencode"];
 /// Executable names for `ADAPTER_NAMES[1..]`, in the same order.
 const CLI_BINARIES: [&str; 4] = ["claude", "codex", "pi", "opencode"];
+/// Row of the Enrage orchestrator, after the adapters (feature 043).
+pub const ORCH_ROW: usize = ADAPTER_NAMES.len();
+const ROW_COUNT: usize = ADAPTER_NAMES.len() + 1;
+const ORCH_NAME: &str = "Orquestador";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const CLI_TIMEOUT: Duration = Duration::from_secs(3);
@@ -54,12 +60,21 @@ pub struct AdapterStatus {
 /// Latest results, written by the background thread. `None` while checking.
 type Slot = Arc<Mutex<Option<Vec<AdapterStatus>>>>;
 
-/// Editable field of the selected adapter.
+/// Editable field of the selected row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
+    /// Orchestrator row only: agent kind ("" = automatic).
+    Agent,
+    /// Orchestrator row only: model ("" = agent default, "Otro..." = type it).
+    Model,
     Permission,
     Args,
 }
+
+/// Model choice that opens the text input of the orchestrator model.
+const OTHER_MODEL: &str = "Otro...";
+const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
+const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
 
 pub struct SettingsScreen {
     pub selected: usize,
@@ -69,8 +84,11 @@ pub struct SettingsScreen {
     pub config: AppConfig,
     /// Config load/save problem shown in the detail pane.
     pub notice: Option<String>,
-    /// Text being typed into "Args extra" (None = not editing).
+    /// Text being typed (None = not editing) and the field it goes to.
     editing: Option<String>,
+    editing_field: Field,
+    /// Model lists (feature 032), shared with the rest of the session.
+    models: ModelCache,
 }
 
 impl SettingsScreen {
@@ -103,6 +121,8 @@ impl SettingsScreen {
             config,
             notice,
             editing: None,
+            editing_field: Field::Args,
+            models: models::shared(),
         }
     }
 
@@ -110,21 +130,52 @@ impl SettingsScreen {
         self.editing.is_some()
     }
 
+    fn on_orchestrator(&self) -> bool {
+        self.selected == ORCH_ROW
+    }
+
+    /// Adapter id of an adapter row (not valid on the orchestrator row).
     fn adapter_id(&self) -> &'static str {
         config::ADAPTER_IDS[self.selected]
     }
 
-    /// Switches between the "Permisos" and "Args extra" rows.
+    fn row_fields(&self) -> &'static [Field] {
+        if self.on_orchestrator() {
+            &ORCH_FIELDS
+        } else {
+            &ADAPTER_FIELDS
+        }
+    }
+
+    /// Moves focus to the next field of the selected row (Tab).
     pub fn toggle_field(&mut self) {
-        self.field = match self.field {
-            Field::Permission => Field::Args,
-            Field::Args => Field::Permission,
-        };
+        let fields = self.row_fields();
+        let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
+        self.field = fields[(at + 1) % fields.len()];
+    }
+
+    /// True when Left/Right change the focused value.
+    pub fn arrows_cycle(&self) -> bool {
+        matches!(self.field, Field::Permission | Field::Agent | Field::Model)
+    }
+
+    /// Left/Right (`step` -1/+1) on the focused value.
+    pub fn step(&mut self, step: isize) {
+        match self.field {
+            Field::Permission => self.cycle_mode(step),
+            Field::Agent => self.cycle_agent(step),
+            Field::Model => self.cycle_model(step),
+            Field::Args => {}
+        }
     }
 
     /// Moves the selected adapter's mode `step` positions among the modes it
     /// supports (wrapping) and saves immediately.
     pub fn cycle_mode(&mut self, step: isize) {
+        if self.on_orchestrator() {
+            self.cycle_orch_mode(step);
+            return;
+        }
         let id = self.adapter_id();
         let modes = config::supported_modes(id);
         if modes.len() < 2 {
@@ -139,6 +190,97 @@ impl SettingsScreen {
         self.save();
     }
 
+    fn orch(&self) -> OrchestratorConfig {
+        self.config.enrage.orchestrator.clone().unwrap_or_default()
+    }
+
+    fn orch_mut(&mut self) -> &mut OrchestratorConfig {
+        self.config
+            .enrage
+            .orchestrator
+            .get_or_insert_with(OrchestratorConfig::default)
+    }
+
+    /// Agent the orchestrator modes are listed for ("" = claude-code).
+    fn orch_agent_id(&self) -> String {
+        match self.orch().agent.as_str() {
+            "" => "claude-code".to_string(),
+            id => id.to_string(),
+        }
+    }
+
+    /// Agent cycle: automatic (""), then every known agent. Changing the agent
+    /// resets model and permission mode to that agent's defaults.
+    fn cycle_agent(&mut self, step: isize) {
+        let mut items = vec![String::new()];
+        items.extend(AgentKind::ALL.iter().map(|k| k.id().to_string()));
+        let current = self.orch().agent;
+        let at = items.iter().position(|i| *i == current).unwrap_or(0) as isize;
+        let next = items[(at + step).rem_euclid(items.len() as isize) as usize].clone();
+        if next != current {
+            let orch = self.orch_mut();
+            orch.agent = next;
+            orch.model.clear();
+            orch.permission_mode = None;
+        }
+        self.save();
+    }
+
+    /// Model cycle: default (""), the agent's models, then "Otro..." to type one.
+    fn cycle_model(&mut self, step: isize) {
+        let kind = AgentKind::ALL
+            .into_iter()
+            .find(|k| k.id() == self.orch_agent_id())
+            .unwrap_or(AgentKind::ClaudeCode);
+        self.models.request(kind);
+        let listed = self
+            .models
+            .ready(kind)
+            .unwrap_or_else(|| models::default_models(kind));
+        let mut items = vec![String::new()];
+        items.extend(listed);
+        items.push(OTHER_MODEL.to_string());
+
+        let model = self.orch().model;
+        let at = items
+            .iter()
+            .position(|i| *i == model)
+            .unwrap_or(items.len() - 1) as isize;
+        let next = items[(at + step).rem_euclid(items.len() as isize) as usize].clone();
+        if next == OTHER_MODEL {
+            self.editing = Some(if items.contains(&model) {
+                String::new()
+            } else {
+                model
+            });
+            self.editing_field = Field::Model;
+            return;
+        }
+        self.orch_mut().model = next;
+        self.save();
+    }
+
+    /// Orchestrator permission choices: adapter default (None), then the
+    /// modes the agent supports.
+    fn orch_mode_items(&self) -> Vec<Option<PermissionMode>> {
+        std::iter::once(None)
+            .chain(
+                config::supported_modes(&self.orch_agent_id())
+                    .into_iter()
+                    .map(Some),
+            )
+            .collect()
+    }
+
+    fn cycle_orch_mode(&mut self, step: isize) {
+        let items = self.orch_mode_items();
+        let current = self.orch().permission_mode;
+        let at = items.iter().position(|m| *m == current).unwrap_or(0) as isize;
+        let next = items[(at + step).rem_euclid(items.len() as isize) as usize];
+        self.orch_mut().permission_mode = next;
+        self.save();
+    }
+
     fn save(&mut self) {
         self.notice = self
             .config
@@ -147,29 +289,31 @@ impl SettingsScreen {
             .map(|err| format!("no se pudo guardar {}: {err}", config::CONFIG_FILE));
     }
 
-    /// Enter on a row: cycles the mode, or starts editing the extra args.
+    /// Enter on a row: cycles the value, or starts editing text.
     pub fn activate(&mut self) {
         match self.field {
-            Field::Permission => self.cycle_mode(1),
+            Field::Permission | Field::Agent | Field::Model => self.step(1),
             Field::Args => {
-                let current = self.config.extra_args(self.adapter_id()).join(" ");
-                self.editing = Some(current);
+                let current = if self.on_orchestrator() {
+                    self.orch().extra_args
+                } else {
+                    self.config.extra_args(self.adapter_id())
+                };
+                self.editing = Some(current.join(" "));
+                self.editing_field = Field::Args;
             }
         }
     }
 
-    /// Keys while editing "Args extra": Enter saves, Esc cancels.
+    /// Keys while typing: Enter saves, Esc cancels.
     pub fn edit_key(&mut self, key: KeyEvent) {
         let Some(buffer) = self.editing.as_mut() else {
             return;
         };
         match key.code {
             KeyCode::Enter => {
-                let args = config::split_extra_args(buffer);
-                self.editing = None;
-                let id = self.adapter_id();
-                self.config.set_extra_args(id, args);
-                self.save();
+                let text = self.editing.take().unwrap_or_default();
+                self.commit_edit(&text);
             }
             KeyCode::Esc => self.editing = None,
             KeyCode::Backspace => {
@@ -186,12 +330,36 @@ impl SettingsScreen {
         }
     }
 
+    fn commit_edit(&mut self, text: &str) {
+        match self.editing_field {
+            Field::Model => self.orch_mut().model = text.trim().to_string(),
+            _ if self.on_orchestrator() => {
+                self.orch_mut().extra_args = config::split_extra_args(text)
+            }
+            _ => {
+                let id = self.adapter_id();
+                self.config
+                    .set_extra_args(id, config::split_extra_args(text));
+            }
+        }
+        self.save();
+    }
+
     pub fn select_next(&mut self) {
-        self.selected = (self.selected + 1).min(ADAPTER_NAMES.len() - 1);
+        self.selected = (self.selected + 1).min(ORCH_ROW);
+        self.sync_field();
     }
 
     pub fn select_prev(&mut self) {
         self.selected = self.selected.saturating_sub(1);
+        self.sync_field();
+    }
+
+    /// Keeps the focused field valid for the newly selected row.
+    fn sync_field(&mut self) {
+        if !self.row_fields().contains(&self.field) {
+            self.field = Field::Permission;
+        }
     }
 
     fn statuses(&self) -> Option<Vec<AdapterStatus>> {
@@ -331,53 +499,63 @@ fn badge_icon(status: Option<&AdapterStatus>) -> Icon {
     }
 }
 
-/// "Permisos" and "Args extra" rows of the selected adapter, plus notices.
-fn permission_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
-    let id = config::ADAPTER_IDS[screen.selected];
-    let focus = |field: Field| {
-        if screen.field == field {
-            Style::new().bg(theme::SURFACE_HIGH).fg(theme::TEXT)
-        } else {
-            Style::new().fg(theme::TEXT)
-        }
-    };
-    let modes = config::supported_modes(id);
-    let mode = screen.config.mode(id);
-    let mut mode_row = vec![
-        Span::styled("Permisos:   ", focus(Field::Permission)),
-        Span::styled(
-            if modes.len() > 1 {
-                format!("< {} >", mode.label())
-            } else {
-                format!("{} (sin otros modos)", mode.label())
-            },
-            focus(Field::Permission).add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if mode == PermissionMode::Yolo {
-        mode_row.push(Span::raw(" "));
-        mode_row.push(theme::yolo_badge());
+fn field_style(screen: &SettingsScreen, field: Field) -> Style {
+    if screen.field == field {
+        Style::new().bg(theme::SURFACE_HIGH).fg(theme::TEXT)
+    } else {
+        Style::new().fg(theme::TEXT)
     }
-    let args_text = match &screen.editing {
-        Some(buffer) => format!("{buffer}_"),
-        None => {
-            let args = screen.config.extra_args(id).join(" ");
-            if args.is_empty() {
-                "(vacio)".to_string()
-            } else {
-                args
-            }
-        }
-    };
-    let mut lines = vec![
-        Line::raw(""),
-        Line::from(mode_row),
-        Line::from(vec![
-            Span::styled("Args extra: ", focus(Field::Args)),
-            Span::styled(args_text, focus(Field::Args).add_modifier(Modifier::BOLD)),
-        ]),
+}
+
+/// Value shown for `field`: the typed text while it is being edited.
+fn shown(screen: &SettingsScreen, field: Field, plain: String) -> String {
+    match &screen.editing {
+        Some(buffer) if screen.editing_field == field => format!("{buffer}_"),
+        _ => plain,
+    }
+}
+
+/// One "label: value" row; `badge` adds the YOLO badge after the value.
+fn value_line(
+    screen: &SettingsScreen,
+    field: Field,
+    label: &str,
+    value: String,
+    badge: bool,
+) -> Line<'static> {
+    let style = field_style(screen, field);
+    let mut spans = vec![
+        Span::styled(label.to_string(), style),
+        Span::styled(value, style.add_modifier(Modifier::BOLD)),
     ];
-    if mode == PermissionMode::Yolo {
+    if badge {
+        spans.push(Span::raw(" "));
+        spans.push(theme::yolo_badge());
+    }
+    Line::from(spans)
+}
+
+fn args_text(args: Vec<String>) -> String {
+    if args.is_empty() {
+        "(vacio)".to_string()
+    } else {
+        args.join(" ")
+    }
+}
+
+/// Mode value text: cycling hint when there is more than one choice.
+fn mode_text(label: &str, choices: usize) -> String {
+    if choices > 1 {
+        format!("< {label} >")
+    } else {
+        format!("{label} (sin otros modos)")
+    }
+}
+
+/// YOLO warning (when `yolo`) and the config notice, shared by both rows.
+fn warnings(screen: &SettingsScreen, yolo: bool) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if yolo {
         lines.push(Line::styled(
             format!(
                 "{} YOLO: el agente ejecuta todo sin pedir permiso.",
@@ -395,23 +573,108 @@ fn permission_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
     lines
 }
 
+/// "Permisos" and "Args extra" rows of the selected adapter, plus notices.
+fn adapter_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
+    let id = config::ADAPTER_IDS[screen.selected];
+    let mode = screen.config.mode(id);
+    let choices = config::supported_modes(id).len();
+    let args = shown(screen, Field::Args, args_text(screen.config.extra_args(id)));
+    let mut lines = vec![
+        Line::raw(""),
+        value_line(
+            screen,
+            Field::Permission,
+            "Permisos:   ",
+            mode_text(mode.label(), choices),
+            mode == PermissionMode::Yolo,
+        ),
+        value_line(screen, Field::Args, "Args extra: ", args, false),
+    ];
+    lines.extend(warnings(screen, mode == PermissionMode::Yolo));
+    lines
+}
+
+/// Orchestrator rows (feature 043): agent, model, permissions, extra args.
+fn orchestrator_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
+    let orch = screen.orch();
+    let agent = if orch.agent.is_empty() {
+        "(automatico)".to_string()
+    } else {
+        orch.agent.clone()
+    };
+    let model = if orch.model.is_empty() {
+        "(por defecto)".to_string()
+    } else {
+        orch.model.clone()
+    };
+    let choices = screen.orch_mode_items().len();
+    let mode = match orch.permission_mode {
+        Some(mode) => mode.label(),
+        None => "(del agente)",
+    };
+    let yolo = orch.permission_mode == Some(PermissionMode::Yolo);
+    let args = shown(screen, Field::Args, args_text(orch.extra_args.clone()));
+    let mut lines = vec![
+        Line::raw(""),
+        value_line(
+            screen,
+            Field::Agent,
+            "Agente:     ",
+            format!("< {agent} >"),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::Model,
+            "Modelo:     ",
+            shown(screen, Field::Model, format!("< {model} >")),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::Permission,
+            "Permisos:   ",
+            mode_text(mode, choices),
+            yolo,
+        ),
+        value_line(screen, Field::Args, "Args extra: ", args, false),
+        Line::styled(
+            "Aplica al relanzar el orquestador (r sobre el detenido).",
+            Style::new().fg(theme::TEXT_SECONDARY),
+        ),
+    ];
+    lines.extend(warnings(screen, yolo));
+    lines
+}
+
+/// Summary shown in the orchestrator row of the list.
+fn orchestrator_summary(screen: &SettingsScreen) -> String {
+    let orch = screen.orch();
+    let agent = if orch.agent.is_empty() {
+        "automatico"
+    } else {
+        orch.agent.as_str()
+    };
+    if orch.model.is_empty() {
+        agent.to_string()
+    } else {
+        format!("{agent} · {}", orch.model)
+    }
+}
+
 pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
     let title = theme::panel_title(Icon::Settings, TITLE, Some(ADAPTER_NAMES.len()), true);
     let block = theme::panel_block(title, true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let [table, detail] = Layout::vertical([
-        Constraint::Length(ADAPTER_NAMES.len() as u16 + 1),
-        Constraint::Min(0),
-    ])
-    .areas(inner);
+    let [table, detail] =
+        Layout::vertical([Constraint::Length(ROW_COUNT as u16 + 1), Constraint::Min(0)])
+            .areas(inner);
 
     let statuses = screen.statuses();
-    let rows: Vec<Line> = ADAPTER_NAMES
-        .iter()
-        .enumerate()
-        .map(|(index, name)| {
+    let rows: Vec<Line> = (0..ROW_COUNT)
+        .map(|index| {
             let selected = index == screen.selected;
             let (bar, name_style, row_style) = if selected {
                 (
@@ -422,8 +685,17 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
             } else {
                 (Span::raw(" "), Style::new().fg(theme::TEXT), Style::new())
             };
-            let status = statuses.as_ref().and_then(|list| list.get(index));
-            let (label, color) = badge_of(status);
+            let name = ADAPTER_NAMES.get(index).copied().unwrap_or(ORCH_NAME);
+            let badge = if index == ORCH_ROW {
+                Span::styled(
+                    orchestrator_summary(screen),
+                    Style::new().fg(theme::TEXT_SECONDARY),
+                )
+            } else {
+                let status = statuses.as_ref().and_then(|list| list.get(index));
+                let (label, color) = badge_of(status);
+                theme::labeled_badge(badge_icon(status), label, color)
+            };
             Line::from(vec![
                 bar,
                 Span::styled(
@@ -432,37 +704,48 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
                 ),
                 Span::styled(format!("{name:<12}"), name_style),
                 Span::raw(" "),
-                theme::labeled_badge(badge_icon(status), label, color),
+                badge,
             ])
             .style(row_style)
         })
         .collect();
     frame.render_widget(Paragraph::new(rows), table);
 
-    let mut detail_lines = match statuses {
-        None => vec![Line::styled(
-            "Comprobando adaptadores...",
-            Style::new().fg(theme::TEXT_SECONDARY),
-        )],
-        Some(list) => match list.get(screen.selected) {
-            Some(status) => {
-                let (label, color) = badge_of(Some(status));
-                vec![
-                    Line::from(vec![
-                        Span::styled(
-                            ADAPTER_NAMES[screen.selected],
-                            Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(" "),
-                        theme::labeled_badge(badge_icon(Some(status)), label, color),
-                    ]),
-                    Line::styled(status.detail.clone(), Style::new().fg(theme::TEXT)),
-                ]
-            }
-            None => Vec::new(),
-        },
+    let (mut detail_lines, extra) = if screen.on_orchestrator() {
+        (
+            vec![Line::styled(
+                "Orquestador de Enrage: agente, modelo y permisos del que coordina.",
+                Style::new().fg(theme::TEXT),
+            )],
+            orchestrator_lines(screen),
+        )
+    } else {
+        let lines = match statuses {
+            None => vec![Line::styled(
+                "Comprobando adaptadores...",
+                Style::new().fg(theme::TEXT_SECONDARY),
+            )],
+            Some(list) => match list.get(screen.selected) {
+                Some(status) => {
+                    let (label, color) = badge_of(Some(status));
+                    vec![
+                        Line::from(vec![
+                            Span::styled(
+                                ADAPTER_NAMES[screen.selected],
+                                Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(" "),
+                            theme::labeled_badge(badge_icon(Some(status)), label, color),
+                        ]),
+                        Line::styled(status.detail.clone(), Style::new().fg(theme::TEXT)),
+                    ]
+                }
+                None => Vec::new(),
+            },
+        };
+        (lines, adapter_lines(screen))
     };
-    detail_lines.extend(permission_lines(screen));
+    detail_lines.extend(extra);
     frame.render_widget(
         Paragraph::new(detail_lines)
             .wrap(Wrap { trim: true })
@@ -692,6 +975,12 @@ mod tests {
         for _ in 0..10 {
             screen.select_next();
         }
+        assert_eq!(screen.selected, ORCH_ROW, "orchestrator is the last row");
+        let text = buffer_text(&render_screen(&screen));
+        assert!(text.contains("Orquestador de Enrage"));
+        assert!(!text.contains("GET /health -> 200 OK"));
+
+        screen.select_prev();
         assert_eq!(screen.selected, ADAPTER_NAMES.len() - 1);
         let text = buffer_text(&render_screen(&screen));
         assert!(text.contains("1.4.2 (C:/bin/opencode.exe)"));
@@ -761,6 +1050,107 @@ mod tests {
         assert_eq!(notice, None);
         assert_eq!(saved.mode("claude-code"), PermissionMode::Plan);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn orch(screen: &SettingsScreen) -> OrchestratorConfig {
+        screen
+            .config
+            .enrage
+            .orchestrator
+            .clone()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn orchestrator_row_tab_cycles_its_four_fields() {
+        let mut screen = SettingsScreen::pending(temp_dir("orch-tab"));
+        screen.selected = ORCH_ROW;
+        screen.field = Field::Permission;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            screen.toggle_field();
+            seen.push(screen.field);
+        }
+        assert_eq!(
+            seen,
+            [Field::Args, Field::Agent, Field::Model, Field::Permission]
+        );
+    }
+
+    #[test]
+    fn orchestrator_agent_change_resets_model_and_mode() {
+        let dir = temp_dir("orch-agent");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = ORCH_ROW;
+        screen.field = Field::Agent;
+        screen.step(1); // automatic -> first known agent
+        let first = AgentKind::ALL[0].id();
+        assert_eq!(orch(&screen).agent, first);
+
+        let custom = screen.config.enrage.orchestrator.as_mut().unwrap();
+        custom.model = "x".into();
+        custom.permission_mode = Some(PermissionMode::Yolo);
+
+        screen.field = Field::Agent;
+        screen.step(1);
+        let after = orch(&screen);
+        assert_ne!(after.agent, first, "agent moved on");
+        assert_eq!(after.model, "", "model back to the agent default");
+        assert_eq!(
+            after.permission_mode, None,
+            "mode back to the agent default"
+        );
+
+        let (saved, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        assert_eq!(saved.enrage.orchestrator, screen.config.enrage.orchestrator);
+    }
+
+    #[test]
+    fn orchestrator_mode_cycles_adapter_default_then_supported_modes() {
+        let dir = temp_dir("orch-mode");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = ORCH_ROW;
+        screen.config.enrage.orchestrator = Some(OrchestratorConfig {
+            agent: "claude-code".into(),
+            ..Default::default()
+        });
+        screen.field = Field::Permission;
+        screen.step(-1); // None wraps to the last choice
+        assert_eq!(orch(&screen).permission_mode, Some(PermissionMode::Yolo));
+        screen.step(1); // Yolo -> back to the adapter default
+        assert_eq!(orch(&screen).permission_mode, None);
+        let (saved, _) = AppConfig::load(&dir);
+        assert_eq!(saved.enrage.orchestrator.unwrap().permission_mode, None);
+    }
+
+    #[test]
+    fn orchestrator_model_can_be_typed_and_args_edited() {
+        let dir = temp_dir("orch-text");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = ORCH_ROW;
+        screen.config.enrage.orchestrator = Some(OrchestratorConfig {
+            agent: "claude-code".into(),
+            ..Default::default()
+        });
+        screen.field = Field::Model;
+        screen.step(-1); // default wraps to "Otro..." -> typing
+        assert!(screen.is_editing());
+        for c in "mi-modelo".chars() {
+            screen.edit_key(key(KeyCode::Char(c)));
+        }
+        screen.edit_key(key(KeyCode::Enter));
+        assert_eq!(orch(&screen).model, "mi-modelo");
+
+        screen.field = Field::Args;
+        screen.activate();
+        for c in "--foo  bar".chars() {
+            screen.edit_key(key(KeyCode::Char(c)));
+        }
+        screen.edit_key(key(KeyCode::Enter));
+        assert_eq!(orch(&screen).extra_args, ["--foo", "bar"]);
+        let (saved, _) = AppConfig::load(&dir);
+        assert_eq!(saved.enrage.orchestrator, screen.config.enrage.orchestrator);
     }
 
     #[test]

@@ -11,21 +11,21 @@ use std::time::{Duration, Instant};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::event::AgentEvent;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, PermissionMode};
 use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
 use crate::harness::FeatureInfo;
 use crate::icons::Icon;
 use crate::interact::Interact;
 use crate::pipeline::{Stage, stage_of};
-use crate::roles::Role;
 use crate::roles::pool::RolePool;
+use crate::roles::{Role, RoleInstance};
 use crate::theme;
 
 /// Hard cap of live instances (orchestrator included).
@@ -273,6 +273,12 @@ pub fn default_choice(cfg: &AppConfig, available: &dyn Fn(&str) -> bool) -> (Str
     (agent, model)
 }
 
+/// Agent and model of a relaunch: the configured pair when it names a known
+/// agent, else the agent the orchestrator already had (`current`).
+pub fn relaunch_choice(cfg: &AppConfig, current: &str) -> (String, String) {
+    default_choice(cfg, &|id: &str| id == current)
+}
+
 /// Executable behind an adapter id; `None` = no executable to look for.
 pub fn executable_of(agent: &str) -> Option<&'static str> {
     match agent {
@@ -296,7 +302,10 @@ pub fn ensure(
         return Ok(());
     }
     let (agent, model) = default_choice(cfg, available);
-    let result = it.spawn(Role::Orquestador, &agent, &model).map(|_| ());
+    let launch = cfg.enrage.orchestrator.as_ref().map(|o| o.launch());
+    let result = it
+        .spawn_with(Role::Orquestador, &agent, &model, launch)
+        .map(|_| ());
     enrage.sync_pool(&it.pool);
     result
 }
@@ -577,6 +586,14 @@ fn wrapped_rows(text: &str, width: usize) -> usize {
 }
 
 /// Always-visible orchestrator panel: transcript and input line.
+/// True when the orchestrator is running with its permission checks off
+/// (its own launch override, feature 043; reuses the YOLO badge of 040).
+fn orchestrator_runs_yolo(it: &Interact, inst: &RoleInstance) -> bool {
+    it.pool.is_launched(&inst.id)
+        && inst.launch.as_ref().and_then(|l| l.permission_mode) == Some(PermissionMode::Yolo)
+        && crate::config::permission_args(&inst.agent_kind, PermissionMode::Yolo).is_some()
+}
+
 pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool) {
     let id = it
         .pool
@@ -584,15 +601,26 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
         .first()
         .map(|i| i.id.clone());
     let mut name = "Orquestador".to_string();
+    let instance = it.pool.by_role(Role::Orquestador).first().copied();
+    if let Some(inst) = instance {
+        let model = if inst.model.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", inst.model)
+        };
+        name.push_str(&format!(" · {}{model}", inst.agent_kind));
+    }
     match &id {
         None => name.push_str(" (sin lanzar)"),
         Some(id) if it.is_stopped(id) => name.push_str(" (detenido, r reintenta)"),
         Some(_) => {}
     }
-    let block = theme::panel_block(
-        theme::panel_title(Icon::Orchestrator, &name, None, focused),
-        focused,
-    );
+    let mut title = theme::panel_title(Icon::Orchestrator, &name, None, focused);
+    if instance.is_some_and(|inst| orchestrator_runs_yolo(it, inst)) {
+        title.spans.push(Span::raw(" "));
+        title.spans.push(theme::yolo_badge());
+    }
+    let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [chat_area, input_area] =
@@ -650,6 +678,7 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::LaunchOverride;
     use crate::enrage::test_support::{FakeHarness, HISTORY};
     use crate::roles::pool::AdapterFactory;
     use async_trait::async_trait;
@@ -780,11 +809,13 @@ mod tests {
         cfg.enrage.orchestrator = Some(crate::config::OrchestratorConfig {
             agent: "pi".into(),
             model: "m".into(),
+            ..Default::default()
         });
         assert_eq!(default_choice(&cfg, &|_| false), ("pi".into(), "m".into()));
         cfg.enrage.orchestrator = Some(crate::config::OrchestratorConfig {
             agent: "bogus".into(),
             model: String::new(),
+            ..Default::default()
         });
         assert_eq!(
             default_choice(&cfg, &|_| true),
@@ -868,6 +899,7 @@ mod tests {
         cfg.enrage.orchestrator = Some(crate::config::OrchestratorConfig {
             agent: "claude-code".into(),
             model: model.into(),
+            ..Default::default()
         });
         cfg
     }
@@ -1087,5 +1119,101 @@ mod tests {
         assert!(text.contains("Orquestador"));
         assert!(text.contains("OK spawn programador-1"));
         assert!(text.contains("o para escribir"));
+    }
+
+    type Made = Arc<Mutex<Vec<(String, String, Option<LaunchOverride>)>>>;
+
+    /// Records what the pool asks for at every launch.
+    struct MadeFactory(Made);
+
+    impl AdapterFactory for MadeFactory {
+        fn make(&self, kind: &str, model: &str) -> Box<dyn AgentAdapter> {
+            self.make_with(kind, model, None)
+        }
+        fn make_with(
+            &self,
+            kind: &str,
+            model: &str,
+            launch: Option<&LaunchOverride>,
+        ) -> Box<dyn AgentAdapter> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((kind.into(), model.into(), launch.cloned()));
+            Box::new(crate::agent::adapter::FakeAdapter::new(Vec::new()))
+        }
+    }
+
+    #[test]
+    fn ensure_launches_the_orchestrator_with_its_config() {
+        let fx = FakeHarness::new("orch-ensure-cfg", HISTORY);
+        let made: Made = Arc::default();
+        let mut it = Interact::new(Arc::new(MadeFactory(made.clone())));
+        let mut enrage = EnrageState::build(fx.path(), &RolePool::new()).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.enrage.orchestrator = Some(crate::config::OrchestratorConfig {
+            agent: "claude-code".into(),
+            model: "opus".into(),
+            permission_mode: Some(crate::config::PermissionMode::Yolo),
+            extra_args: vec!["--x".into()],
+        });
+        ensure(&mut it, &mut enrage, &cfg, &|_| true).unwrap();
+        let seen = made.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![(
+                "claude-code".to_string(),
+                "opus".to_string(),
+                Some(LaunchOverride {
+                    permission_mode: Some(crate::config::PermissionMode::Yolo),
+                    extra_args: vec!["--x".to_string()],
+                }),
+            )]
+        );
+    }
+
+    #[test]
+    fn panel_shows_agent_model_and_yolo_badge_only_while_running() {
+        use crate::config::PermissionMode;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let fx = FakeHarness::new("orch-panel-yolo", HISTORY);
+        let made: Made = Arc::default();
+        let mut it = Interact::new(Arc::new(MadeFactory(made)));
+        let _enrage = EnrageState::build(fx.path(), &RolePool::new()).unwrap();
+        let id = it
+            .spawn_with(
+                Role::Orquestador,
+                "claude-code",
+                "opus",
+                Some(LaunchOverride {
+                    permission_mode: Some(PermissionMode::Yolo),
+                    extra_args: Vec::new(),
+                }),
+            )
+            .unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
+        let text = |terminal: &mut Terminal<TestBackend>, it: &Interact| {
+            terminal
+                .draw(|f| render_panel(f, f.area(), it, true))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let running = text(&mut terminal, &it);
+        assert!(running.contains("opus"), "agent and model in the title");
+        assert!(running.contains("YOLO"), "badge while running yolo");
+
+        it.interrupt(&id).unwrap();
+        assert!(
+            !text(&mut terminal, &it).contains("YOLO"),
+            "no badge stopped"
+        );
     }
 }

@@ -1,12 +1,23 @@
 use std::collections::HashMap;
 
 use crate::agent::adapter::{AgentAdapter, EventStream};
+use crate::config::LaunchOverride;
 
 use super::{Role, RoleInstance};
 
 /// Builds the adapter for an instance. Kept as a trait so tests can inject a FakeAdapter.
 pub trait AdapterFactory: Send + Sync {
     fn make(&self, agent_kind: &str, model: &str) -> Box<dyn AgentAdapter>;
+
+    /// `make` with launch overrides. Default ignores them, so fakes stay valid.
+    fn make_with(
+        &self,
+        agent_kind: &str,
+        model: &str,
+        _launch: Option<&LaunchOverride>,
+    ) -> Box<dyn AgentAdapter> {
+        self.make(agent_kind, model)
+    }
 }
 
 /// Pure state for role instances plus the adapter handles of launched ones.
@@ -44,10 +55,34 @@ impl RolePool {
             role,
             agent_kind: agent_kind.to_string(),
             model: model.to_string(),
+            launch: None,
             feature: None,
             session_id: None,
         });
         Ok(id)
+    }
+
+    /// Changes agent, model and launch overrides of an instance that is not
+    /// running, so its next launch uses them (orchestrator config on relaunch).
+    pub fn set_launch(
+        &mut self,
+        id: &str,
+        agent_kind: &str,
+        model: &str,
+        launch: Option<LaunchOverride>,
+    ) -> Result<(), String> {
+        if self.is_launched(id) {
+            return Err(format!("{id} ya esta activo"));
+        }
+        let instance = self
+            .instances
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| format!("no existe la instancia {id}"))?;
+        instance.agent_kind = agent_kind.to_string();
+        instance.model = model.to_string();
+        instance.launch = launch;
+        Ok(())
     }
 
     pub fn list(&self) -> &[RoleInstance] {
@@ -142,7 +177,11 @@ impl RolePool {
         let instance = self
             .get(id)
             .ok_or_else(|| format!("no existe la instancia {id}"))?;
-        let mut adapter = factory.make(&instance.agent_kind, &instance.model);
+        let mut adapter = factory.make_with(
+            &instance.agent_kind,
+            &instance.model,
+            instance.launch.as_ref(),
+        );
         let stream = adapter.start().await?;
         self.adapters.insert(id.to_string(), adapter);
         Ok(stream)

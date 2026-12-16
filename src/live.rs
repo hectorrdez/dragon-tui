@@ -18,7 +18,7 @@ use crate::agent::opencode::{self, OpencodeAdapter};
 use crate::agent::pi::PiAdapter;
 use crate::agent::strata::StrataAdapter;
 use crate::agent::which::resolve_exe;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ENV_PERMISSION_MODE, LaunchOverride};
 use crate::session::store::SessionMeta;
 
 /// Default Strata server address.
@@ -35,6 +35,16 @@ pub enum LiveMsg {
 /// the network or spawn processes.
 pub trait AdapterFactory: Send + Sync {
     fn build(&self, meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String>;
+
+    /// Like `build`, with per-launch overrides (the orchestrator's own mode and
+    /// extra args). Default ignores the override.
+    fn build_with(
+        &self,
+        meta: &SessionMeta,
+        _launch: Option<&LaunchOverride>,
+    ) -> Result<Box<dyn AgentAdapter>, String> {
+        self.build(meta)
+    }
 }
 
 /// Factory of the real adapters, chosen by `SessionMeta::agent`.
@@ -57,13 +67,23 @@ fn resolved(name: &str) -> Result<String, String> {
 
 impl AdapterFactory for RealFactory {
     fn build(&self, meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String> {
+        self.build_with(meta, None)
+    }
+
+    fn build_with(
+        &self,
+        meta: &SessionMeta,
+        override_launch: Option<&LaunchOverride>,
+    ) -> Result<Box<dyn AgentAdapter>, String> {
         let cwd = (!meta.cwd.trim().is_empty()).then(|| PathBuf::from(meta.cwd.trim()));
         let model = meta.model.trim();
         // Read on every build so Settings changes apply to new sessions and
         // Enrage instances (which go through this same factory).
-        let launch = AppConfig::load(&self.config_dir)
-            .0
-            .launch_args(meta.agent.as_str());
+        let launch = AppConfig::load(&self.config_dir).0.launch_args_for(
+            meta.agent.as_str(),
+            std::env::var(ENV_PERMISSION_MODE).ok().as_deref(),
+            override_launch,
+        );
         Ok(match meta.agent.as_str() {
             "strata" => {
                 let mut adapter = StrataAdapter::with_base_url(STRATA_BASE_URL);

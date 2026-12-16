@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::adapter::{AgentAdapter, EventStream};
 use crate::agent::event::AgentEvent;
+use crate::config::{AppConfig, LaunchOverride};
 use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
 use crate::icons::Icon;
@@ -64,6 +65,15 @@ struct LiveBridge(Arc<dyn live::AdapterFactory>);
 
 impl AdapterFactory for LiveBridge {
     fn make(&self, agent_kind: &str, model: &str) -> Box<dyn AgentAdapter> {
+        self.make_with(agent_kind, model, None)
+    }
+
+    fn make_with(
+        &self,
+        agent_kind: &str,
+        model: &str,
+        launch: Option<&LaunchOverride>,
+    ) -> Box<dyn AgentAdapter> {
         let meta = SessionMeta {
             id: String::new(),
             title: String::new(),
@@ -72,7 +82,7 @@ impl AdapterFactory for LiveBridge {
             cwd: String::new(),
             created_at: 0,
         };
-        match self.0.build(&meta) {
+        match self.0.build_with(&meta, launch) {
             Ok(adapter) => adapter,
             Err(err) => Box::new(FailedAdapter(err)),
         }
@@ -192,6 +202,9 @@ pub struct Interact {
     pub prompt: Option<SpawnPrompt>,
     /// Link with the orchestrator instance (feature 041).
     pub orch: OrchState,
+    /// Directory of `config.json`, read fresh when the orchestrator relaunches
+    /// (feature 043). `None` = no config (tests): instances keep their values.
+    config_dir: Option<std::path::PathBuf>,
 }
 
 impl Interact {
@@ -212,6 +225,7 @@ impl Interact {
             typing_for: None,
             prompt: None,
             orch: OrchState::default(),
+            config_dir: None,
         }
     }
 
@@ -242,7 +256,11 @@ impl Interact {
 
     /// Real adapters reading `config.json` from `config_dir`.
     pub fn with_real_adapters_in(config_dir: std::path::PathBuf) -> Self {
-        Self::new(Arc::new(LiveBridge(Arc::new(RealFactory::new(config_dir)))))
+        let mut it = Self::new(Arc::new(LiveBridge(Arc::new(RealFactory::new(
+            config_dir.clone(),
+        )))));
+        it.config_dir = Some(config_dir);
+        it
     }
 
     /// True while keys must reach `handle_key` untouched (typing or prompt open).
@@ -273,7 +291,21 @@ impl Interact {
     /// singleton rule comes back as an `Err`. A launch failure keeps the
     /// instance (stopped) so it can be resumed.
     pub fn spawn(&mut self, role: Role, kind: &str, model: &str) -> Result<String, String> {
+        self.spawn_with(role, kind, model, None)
+    }
+
+    /// `spawn` with launch overrides (the orchestrator's config, feature 043).
+    pub fn spawn_with(
+        &mut self,
+        role: Role,
+        kind: &str,
+        model: &str,
+        launch: Option<LaunchOverride>,
+    ) -> Result<String, String> {
         let id = self.pool.spawn(role, kind, model)?;
+        if launch.is_some() {
+            self.pool.set_launch(&id, kind, model, launch)?;
+        }
         let info = AgentInfo::new(&id, &id, model, Status::Idle);
         self.details.insert(id.clone(), AgentDetail::new(&info));
         self.chats.entry(id.clone()).or_default();
@@ -361,16 +393,36 @@ impl Interact {
         if self.pool.is_launched(id) {
             return Err(format!("{id} ya esta activo"));
         }
-        self.launch(id).map_err(|e| format!("{id}: {e}"))?;
-        if self
+        let is_orchestrator = self
             .pool
             .get(id)
-            .is_some_and(|i| i.role == Role::Orquestador)
-        {
+            .is_some_and(|i| i.role == Role::Orquestador);
+        if is_orchestrator {
+            self.refresh_orchestrator_config(id)?;
+        }
+        self.launch(id).map_err(|e| format!("{id}: {e}"))?;
+        if is_orchestrator {
             // A relaunched orchestrator has lost its context.
             self.orch.intro_pending = true;
         }
         Ok(())
+    }
+
+    /// Applies the current `config.json` to a stopped orchestrator before it
+    /// is relaunched (agent, model and launch overrides). No-op without a config dir.
+    fn refresh_orchestrator_config(&mut self, id: &str) -> Result<(), String> {
+        let Some(dir) = self.config_dir.clone() else {
+            return Ok(());
+        };
+        let cfg = AppConfig::load(&dir).0;
+        let current = self
+            .pool
+            .get(id)
+            .map(|i| i.agent_kind.clone())
+            .unwrap_or_default();
+        let (agent, model) = orchestrator::relaunch_choice(&cfg, &current);
+        let launch = cfg.enrage.orchestrator.as_ref().map(|o| o.launch());
+        self.pool.set_launch(id, &agent, &model, launch)
     }
 
     /// Closes `id`: stops it and removes it from the pool.
@@ -731,6 +783,7 @@ pub fn render_prompt(frame: &mut Frame, area: Rect, prompt: &SpawnPrompt) {
 mod tests {
     use super::*;
     use crate::enrage::test_support::{FakeHarness, HISTORY};
+    use std::fs;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -1016,5 +1069,67 @@ mod tests {
             .collect();
         assert!(text.contains("Sesion programador-1"));
         assert!(text.contains("Nueva instancia"));
+    }
+
+    type Seen = Arc<Mutex<Vec<(String, String, Option<LaunchOverride>)>>>;
+
+    /// Records every launch: agent, model and the orchestrator overrides.
+    struct SeenFactory(Seen);
+
+    impl AdapterFactory for SeenFactory {
+        fn make(&self, kind: &str, model: &str) -> Box<dyn AgentAdapter> {
+            self.make_with(kind, model, None)
+        }
+        fn make_with(
+            &self,
+            kind: &str,
+            model: &str,
+            launch: Option<&LaunchOverride>,
+        ) -> Box<dyn AgentAdapter> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((kind.into(), model.into(), launch.cloned()));
+            Box::new(RecAdapter {
+                label: model.to_string(),
+                log: Arc::default(),
+            })
+        }
+    }
+
+    #[test]
+    fn orchestrator_relaunch_applies_the_fresh_config() {
+        let dir = std::env::temp_dir().join(format!("dragon-orch-relaunch-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(crate::config::CONFIG_FILE),
+            r#"{"enrage":{"orchestrator":{"agent":"codex","model":"gpt-5.5","permission_mode":"plan","extra_args":["-x"]}}}"#,
+        )
+        .unwrap();
+        let seen: Seen = Arc::default();
+        let mut it = Interact::new(Arc::new(SeenFactory(seen.clone())));
+        it.config_dir = Some(dir.clone());
+        let id = it
+            .spawn(Role::Orquestador, "claude-code", "sonnet")
+            .unwrap();
+        assert_eq!(seen.lock().unwrap()[0].0, "claude-code");
+        it.interrupt(&id).unwrap();
+
+        // The config changed while it was stopped: the next launch uses it.
+        it.resume(&id).unwrap();
+        let last = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            last,
+            (
+                "codex".to_string(),
+                "gpt-5.5".to_string(),
+                Some(LaunchOverride {
+                    permission_mode: Some(crate::config::PermissionMode::Plan),
+                    extra_args: vec!["-x".to_string()],
+                }),
+            )
+        );
+        assert_eq!(it.pool.get(&id).unwrap().agent_kind, "codex");
+        fs::remove_dir_all(&dir).ok();
     }
 }

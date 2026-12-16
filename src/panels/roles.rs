@@ -482,6 +482,7 @@ mod tests {
             role,
             agent_kind: "claude".into(),
             model: "haiku".into(),
+            launch: None,
             feature: None,
             session_id: None,
         }

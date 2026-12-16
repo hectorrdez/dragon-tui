@@ -103,11 +103,33 @@ pub struct AdapterConfig {
 }
 
 /// Agent and model of the Enrage orchestrator. Empty field = pick a default.
+/// Permission mode and extra args are overrides of the adapter's own values:
+/// `None` / empty = the adapter default applies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrchestratorConfig {
     pub agent: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    pub extra_args: Vec<String>,
+}
+
+/// Per-launch overrides on top of the adapter config (used by the orchestrator).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOverride {
+    pub permission_mode: Option<PermissionMode>,
+    pub extra_args: Vec<String>,
+}
+
+impl OrchestratorConfig {
+    /// The orchestrator's own launch overrides.
+    pub fn launch(&self) -> LaunchOverride {
+        LaunchOverride {
+            permission_mode: self.permission_mode,
+            extra_args: self.extra_args.clone(),
+        }
+    }
 }
 
 /// `enrage` section of `config.json`.
@@ -189,32 +211,56 @@ impl AppConfig {
         self.adapters.entry(id.to_string()).or_default().extra_args = args;
     }
 
-    /// Mode after the optional env override (`over` = value of the variable).
-    pub fn effective_mode(&self, id: &str, over: Option<&str>) -> PermissionMode {
-        match over.and_then(PermissionMode::parse) {
-            Some(mode) if permission_args(id, mode).is_some() => mode,
+    /// Mode of a launch: env override first, then the launch override's mode
+    /// (ignored as Default when the adapter does not support it), then the
+    /// adapter's own stored mode.
+    pub fn effective_mode_for(
+        &self,
+        id: &str,
+        over: Option<&str>,
+        launch: Option<&LaunchOverride>,
+    ) -> PermissionMode {
+        let supported = |mode: PermissionMode| permission_args(id, mode).is_some();
+        if let Some(mode) = over.and_then(PermissionMode::parse) {
+            return if supported(mode) {
+                mode
+            } else {
+                PermissionMode::Default
+            };
+        }
+        match launch.and_then(|l| l.permission_mode) {
+            Some(mode) if supported(mode) => mode,
             Some(_) => PermissionMode::Default,
             None => self.mode(id),
         }
     }
 
-    /// Full launch flags (permission flags then extra args) with an explicit override.
-    pub fn launch_args_with(&self, id: &str, over: Option<&str>) -> Vec<String> {
-        let mode = self.effective_mode(id, over);
+    /// Full launch flags for `id` with the env override and a launch override.
+    /// The launch override's extra args replace the adapter's when non-empty.
+    pub fn launch_args_for(
+        &self,
+        id: &str,
+        over: Option<&str>,
+        launch: Option<&LaunchOverride>,
+    ) -> Vec<String> {
+        let mode = self.effective_mode_for(id, over, launch);
         let mut args = permission_args(id, mode).unwrap_or_default();
-        args.extend(self.extra_args(id));
+        match launch {
+            Some(l) if !l.extra_args.is_empty() => args.extend(l.extra_args.clone()),
+            _ => args.extend(self.extra_args(id)),
+        }
         args
-    }
-
-    /// Full launch flags honoring `DRAGON_PERMISSION_MODE`.
-    pub fn launch_args(&self, id: &str) -> Vec<String> {
-        self.launch_args_with(id, std::env::var(ENV_PERMISSION_MODE).ok().as_deref())
     }
 
     /// True when the adapter would run without permission checks.
     pub fn is_yolo(&self, id: &str) -> bool {
+        self.is_yolo_for(id, None)
+    }
+
+    /// True when a launch with `launch` would run without permission checks.
+    pub fn is_yolo_for(&self, id: &str, launch: Option<&LaunchOverride>) -> bool {
         let over = std::env::var(ENV_PERMISSION_MODE).ok();
-        self.effective_mode(id, over.as_deref()) == PermissionMode::Yolo
+        self.effective_mode_for(id, over.as_deref(), launch) == PermissionMode::Yolo
     }
 }
 
@@ -334,7 +380,7 @@ mod tests {
         config.set_mode("claude-code", PermissionMode::Yolo);
         config.set_extra_args("claude-code", split_extra_args("--add-dir  ../x"));
         assert_eq!(
-            config.launch_args_with("claude-code", None),
+            config.launch_args_for("claude-code", None, None),
             ["--dangerously-skip-permissions", "--add-dir", "../x"]
         );
     }
@@ -344,13 +390,96 @@ mod tests {
         let mut config = AppConfig::default();
         config.set_mode("claude-code", PermissionMode::Yolo);
         assert_eq!(
-            config.launch_args_with("claude-code", Some("plan")),
+            config.launch_args_for("claude-code", Some("plan"), None),
             ["--permission-mode", "plan"]
         );
-        assert!(config.launch_args_with("pi", Some("yolo")).is_empty());
+        assert!(config.launch_args_for("pi", Some("yolo"), None).is_empty());
         assert_eq!(
-            config.effective_mode("claude-code", Some("nonsense")),
+            config.effective_mode_for("claude-code", Some("nonsense"), None),
             PermissionMode::Yolo
         );
+    }
+
+    #[test]
+    fn orchestrator_overrides_are_optional_and_tolerant() {
+        let dir = temp_dir("orch-tol");
+        fs::create_dir_all(&dir).unwrap();
+        // 041-era file: only agent/model, no overrides.
+        fs::write(
+            dir.join(CONFIG_FILE),
+            r#"{"enrage":{"orchestrator":{"agent":"codex","model":"gpt-5.5"}}}"#,
+        )
+        .unwrap();
+        let (config, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        let orch = config.enrage.orchestrator.clone().unwrap();
+        assert_eq!(orch.permission_mode, None);
+        assert!(orch.extra_args.is_empty());
+        // Unknown mode name falls back to Default, not to an error.
+        fs::write(
+            dir.join(CONFIG_FILE),
+            r#"{"enrage":{"orchestrator":{"agent":"codex","permission_mode":"bogus","extra_args":["-x"]}}}"#,
+        )
+        .unwrap();
+        let orch = AppConfig::load(&dir).0.enrage.orchestrator.unwrap();
+        assert_eq!(orch.permission_mode, Some(PermissionMode::Default));
+        assert_eq!(orch.extra_args, ["-x"]);
+        // Round trip keeps the overrides.
+        let mut config = AppConfig::default();
+        config.enrage.orchestrator = Some(OrchestratorConfig {
+            agent: "claude-code".into(),
+            model: "opus".into(),
+            permission_mode: Some(PermissionMode::Yolo),
+            extra_args: vec!["--add-dir".into(), "../x".into()],
+        });
+        config.save(&dir).unwrap();
+        assert_eq!(AppConfig::load(&dir).0, config);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn launch_override_wins_over_adapter_and_env_wins_over_both() {
+        let mut config = AppConfig::default();
+        config.set_mode("claude-code", PermissionMode::Plan);
+        config.set_extra_args("claude-code", vec!["--a".into()]);
+        let launch = LaunchOverride {
+            permission_mode: Some(PermissionMode::Yolo),
+            extra_args: vec!["--b".into()],
+        };
+        assert_eq!(
+            config.launch_args_for("claude-code", None, Some(&launch)),
+            ["--dangerously-skip-permissions", "--b"]
+        );
+        // Empty override fields fall back to the adapter defaults.
+        let partial = LaunchOverride::default();
+        assert_eq!(
+            config.launch_args_for("claude-code", None, Some(&partial)),
+            ["--permission-mode", "plan", "--a"]
+        );
+        // The env variable still wins.
+        assert_eq!(
+            config.launch_args_for("claude-code", Some("accept_edits"), Some(&launch)),
+            ["--permission-mode", "acceptEdits", "--b"]
+        );
+    }
+
+    #[test]
+    fn unsupported_launch_mode_is_ignored_as_default() {
+        let config = AppConfig::default();
+        let plan = LaunchOverride {
+            permission_mode: Some(PermissionMode::Plan),
+            extra_args: Vec::new(),
+        };
+        assert!(config.launch_args_for("pi", None, Some(&plan)).is_empty());
+        assert_eq!(
+            config.effective_mode_for("pi", None, Some(&plan)),
+            PermissionMode::Default
+        );
+        assert!(!config.is_yolo_for("pi", None));
+        let yolo = LaunchOverride {
+            permission_mode: Some(PermissionMode::Yolo),
+            extra_args: Vec::new(),
+        };
+        assert!(config.is_yolo_for("claude-code", Some(&yolo)));
     }
 }

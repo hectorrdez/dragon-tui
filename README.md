@@ -223,7 +223,9 @@ Verificados contra `src/app.rs`, `src/interact.rs`, `src/dialog.rs`, `src/panels
 
 | Tecla | Acción |
 |---|---|
-| `Arriba` / `Abajo` | Elegir adaptador. |
+| `Arriba` / `Abajo` | Elegir adaptador o la fila Orquestador. |
+| `Tab` | En Orquestador: siguiente campo (Agente, Modelo, Permisos, Args extra). |
+| `Izquierda` / `Derecha` / `Enter` | Ciclar el valor del campo. En Modelo, "Otro..." abre entrada de texto. |
 | `Esc` o `F2` | Cerrar Ajustes. |
 | `q` | Salir de la app. |
 
@@ -259,7 +261,7 @@ Con el foco en el pipeline, el visor o el orquestador:
 | `a` | Asignar la tarjeta seleccionada del pipeline a la instancia seleccionada. |
 | Clic izquierdo | Dar el foco al pipeline o al visor y, sobre la barra de tabs, seleccionar la tab pulsada. |
 
-**Orquestador.** Al activar Enrage se crea y lanza solo la instancia Orquestador (agente y modelo de `enrage.orchestrator {agent, model}` en `config.json`; por defecto Claude Code `sonnet`, o el primer adaptador disponible). Su chat queda siempre visible a la derecha. Coordina a los demás con bloques de código cercados con la etiqueta `dragon`, un comando JSON por bloque, que la app ejecuta cuando el bloque está completo y solo si salen del propio orquestador:
+**Orquestador.** Al activar Enrage se crea y lanza solo la instancia Orquestador (configurable en Ajustes > Orquestador, guardado en `enrage.orchestrator {agent, model, permission_mode, extra_args}` de `config.json`; por defecto Claude Code `sonnet`, o el primer adaptador disponible. Los campos vacíos usan los defaults del adaptador y un modo no soportado por el agente se ignora (Default). La config aplica al relanzar el orquestador con `r`; el panel muestra agente, modelo y la insignia ⚠ YOLO). Su chat queda siempre visible a la derecha. Coordina a los demás con bloques de código cercados con la etiqueta `dragon`, un comando JSON por bloque, que la app ejecuta cuando el bloque está completo y solo si salen del propio orquestador:
 
 ```
 {"cmd":"spawn","role":"programador","agent":"claude-code","model":"haiku"}
@@ -280,7 +282,7 @@ La rueda del ratón no tiene acción asignada.
 
 `F2` abre la pantalla **Ajustes > Adaptadores**. Muestra la lista de adaptadores (Strata, Claude Code, Codex, Pi, Opencode) con su estado: conectado, no instalado o error, junto con un detalle del seleccionado. Las comprobaciones se hacen en segundo plano: Strata por HTTP con un timeout de 2 segundos y los CLI buscando su ejecutable en el `PATH`.
 
-La pantalla es de solo lectura; no hay configuración editable todavía.
+La fila **Orquestador** (Enrage) permite editar agente, modelo, permisos y args extra del orquestador; cada cambio se guarda al instante y aplica al relanzar el orquestador. Cambiar de agente reinicia modelo y permisos a los defaults de ese agente.
 
 ## Pruebas
 
@@ -332,7 +334,7 @@ Limitaciones conocidas:
 
 - Solo Windows 11.
 - Las miniaturas de Stitch en el chat están implementadas como módulo, pero todavía no están conectadas a la interfaz.
-- La pantalla de Ajustes solo muestra el estado; no permite editar configuración.
+- La pantalla de Ajustes solo edita la configuración del orquestador; el resto es solo estado.
 - El adaptador de Opencode necesita que el servidor esté arrancado a mano.
 
 Hoja de ruta a corto plazo:

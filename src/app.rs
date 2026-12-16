@@ -816,12 +816,8 @@ impl App {
             KeyCode::Up => settings.select_prev(),
             KeyCode::Down => settings.select_next(),
             KeyCode::Tab => settings.toggle_field(),
-            KeyCode::Left if settings.field == crate::settings::Field::Permission => {
-                settings.cycle_mode(-1)
-            }
-            KeyCode::Right if settings.field == crate::settings::Field::Permission => {
-                settings.cycle_mode(1)
-            }
+            KeyCode::Left if settings.arrows_cycle() => settings.step(-1),
+            KeyCode::Right if settings.arrows_cycle() => settings.step(1),
             KeyCode::Enter => settings.activate(),
             KeyCode::Char('q')
                 if !key
