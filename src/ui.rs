@@ -40,7 +40,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
         agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
         KEY_HINTS
     };
-    render_status_bar(frame, status_bar, hints);
+    let status_text = match &app.notice {
+        Some(notice) => format!("{notice}  |  {hints}"),
+        None => hints.to_string(),
+    };
+    render_status_bar(frame, status_bar, &status_text);
 
     if let Some(dialog) = &app.dialog {
         crate::dialog::render(frame, area, dialog);
@@ -70,7 +74,21 @@ fn render_conversations(frame: &mut Frame, area: Rect, app: &App, focused: bool)
     let lines: Vec<Line> = app
         .conversations
         .iter()
-        .map(|meta| Line::styled(meta.title.as_str(), Style::new().fg(theme::TEXT)))
+        .enumerate()
+        .map(|(index, meta)| {
+            let active = app.active.as_deref() == Some(meta.id.as_str());
+            let marker = if active {
+                "* "
+            } else if focused && index == app.conv_selected {
+                "> "
+            } else {
+                "  "
+            };
+            Line::styled(
+                format!("{marker}{}", meta.title),
+                Style::new().fg(theme::TEXT),
+            )
+        })
         .collect();
     frame.render_widget(
         Paragraph::new(lines).block(theme::panel_block(TITLE_CONVERSATIONS, focused)),
@@ -262,7 +280,7 @@ mod tests {
 
     #[test]
     fn renders_seeded_messages() {
-        let text = buffer_text(&render(&App::new()));
+        let text = buffer_text(&render(&App::seeded()));
         assert!(text.contains("revisa el adaptador de Codex"));
         assert!(text.contains("Listo: 2 tests nuevos en verde."));
     }

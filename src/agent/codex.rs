@@ -15,14 +15,22 @@ use super::event::AgentEvent;
 /// `codex exec` is one-shot, so the prompt is queued with `send` and the
 /// process is spawned by `start`.
 pub struct CodexAdapter {
+    program: String,
     cwd: Option<PathBuf>,
     prompt: Option<String>,
     child: Option<Child>,
 }
 
 impl CodexAdapter {
+    /// Uses a specific executable (e.g. a resolved `codex.cmd` shim).
+    pub fn with_program(mut self, program: impl Into<String>) -> Self {
+        self.program = program.into();
+        self
+    }
+
     pub fn new(cwd: Option<PathBuf>) -> Self {
         Self {
+            program: "codex".to_string(),
             cwd,
             prompt: None,
             child: None,
@@ -38,7 +46,7 @@ impl AgentAdapter for CodexAdapter {
             .take()
             .ok_or("codex: no prompt queued, call send() before start()")?;
 
-        let mut command = Command::new("codex");
+        let mut command = Command::new(&self.program);
         command
             .arg("exec")
             .arg("--json")

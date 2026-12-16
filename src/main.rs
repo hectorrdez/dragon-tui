@@ -4,6 +4,7 @@ mod app;
 mod dialog;
 #[allow(dead_code)]
 mod harness;
+mod live;
 #[allow(dead_code)]
 mod panels;
 #[allow(dead_code)]
@@ -55,9 +56,10 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
     let mut app = App::new();
     app.load_conversations();
     loop {
+        app.tick();
         terminal.draw(|frame| ui::draw(frame, &app))?;
 
-        if event::poll(Duration::from_millis(250))? {
+        if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.on_key(key),
                 Event::Mouse(mouse) => {

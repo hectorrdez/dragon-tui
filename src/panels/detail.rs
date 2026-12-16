@@ -701,7 +701,7 @@ mod tests {
 
     #[test]
     fn app_enter_opens_detail_and_esc_closes_it() {
-        let mut app = App::new();
+        let mut app = App::seeded();
         app.on_key(KeyEvent::from(KeyCode::Tab)); // Chat -> Agents
         app.on_key(KeyEvent::from(KeyCode::Down));
         app.on_key(KeyEvent::from(KeyCode::Enter));

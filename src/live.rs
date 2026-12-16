@@ -1,0 +1,201 @@
+//! Live sessions: owns a tokio runtime, one adapter per conversation, and a
+//! channel that carries `(session_id, LiveMsg)` back to the synchronous UI loop.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use futures::StreamExt;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use crate::agent::adapter::AgentAdapter;
+use crate::agent::claude_code::ClaudeCodeAdapter;
+use crate::agent::codex::CodexAdapter;
+use crate::agent::event::AgentEvent;
+use crate::agent::opencode::{self, OpencodeAdapter};
+use crate::agent::pi::PiAdapter;
+use crate::agent::strata::StrataAdapter;
+use crate::agent::which::resolve_exe;
+use crate::session::store::SessionMeta;
+
+/// Default Strata server address.
+pub const STRATA_BASE_URL: &str = "http://127.0.0.1:8080";
+
+/// What a session task reports to the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveMsg {
+    Event(AgentEvent),
+    Error(String),
+}
+
+/// Builds the adapter of a conversation. Injectable so tests never touch
+/// the network or spawn processes.
+pub trait AdapterFactory: Send + Sync {
+    fn build(&self, meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String>;
+}
+
+/// Factory of the real adapters, chosen by `SessionMeta::agent`.
+pub struct RealFactory;
+
+fn resolved(name: &str) -> Result<String, String> {
+    resolve_exe(name)
+        .map(|path| path.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("no se encontro '{name}' en el PATH"))
+}
+
+impl AdapterFactory for RealFactory {
+    fn build(&self, meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String> {
+        let cwd = (!meta.cwd.trim().is_empty()).then(|| PathBuf::from(meta.cwd.trim()));
+        let model = meta.model.trim();
+        Ok(match meta.agent.as_str() {
+            "strata" => {
+                let mut adapter = StrataAdapter::with_base_url(STRATA_BASE_URL);
+                if !model.is_empty() {
+                    adapter.model = model.to_string();
+                }
+                Box::new(adapter)
+            }
+            "claude-code" => {
+                Box::new(ClaudeCodeAdapter::new(cwd, None).with_program(resolved("claude")?))
+            }
+            "codex" => Box::new(CodexAdapter::new(cwd).with_program(resolved("codex")?)),
+            "pi" => Box::new(PiAdapter::with_program(resolved("pi")?)),
+            "opencode" => {
+                let mut adapter = OpencodeAdapter::new(opencode::DEFAULT_BASE_URL);
+                if let Some((provider, name)) = model.split_once('/') {
+                    adapter = adapter.with_model(provider, name);
+                }
+                Box::new(adapter)
+            }
+            other => return Err(format!("agente desconocido: {other}")),
+        })
+    }
+}
+
+/// Codex runs one process per prompt, so its adapter is rebuilt every turn.
+fn is_one_shot(meta: &SessionMeta) -> bool {
+    meta.agent == "codex"
+}
+
+pub struct Hub {
+    factory: Arc<dyn AdapterFactory>,
+    runtime: Option<Runtime>,
+    tx: Sender<(String, LiveMsg)>,
+    rx: Receiver<(String, LiveMsg)>,
+    sessions: HashMap<String, UnboundedSender<String>>,
+}
+
+impl Hub {
+    pub fn new(factory: Arc<dyn AdapterFactory>) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            factory,
+            runtime: None,
+            tx,
+            rx,
+            sessions: HashMap::new(),
+        }
+    }
+
+    pub fn with_real_adapters() -> Self {
+        Self::new(Arc::new(RealFactory))
+    }
+
+    /// Queues `text` for the conversation, attaching its adapter on first use.
+    pub fn send(&mut self, meta: &SessionMeta, text: String) -> Result<(), String> {
+        if self.runtime.is_none() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| format!("no se pudo crear el runtime: {e}"))?;
+            self.runtime = Some(runtime);
+        }
+        let runtime = self.runtime.as_ref().ok_or("runtime no disponible")?;
+
+        if let Some(cmd) = self.sessions.get(&meta.id)
+            && cmd.send(text.clone()).is_ok()
+        {
+            return Ok(());
+        }
+
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        cmd_tx
+            .send(text)
+            .map_err(|_| "canal de sesion cerrado".to_string())?;
+        runtime.spawn(run_session(
+            meta.clone(),
+            self.factory.clone(),
+            cmd_rx,
+            self.tx.clone(),
+        ));
+        self.sessions.insert(meta.id.clone(), cmd_tx);
+        Ok(())
+    }
+
+    /// Drains pending messages without blocking.
+    pub fn poll(&self) -> Vec<(String, LiveMsg)> {
+        self.rx.try_iter().collect()
+    }
+}
+
+async fn run_session(
+    meta: SessionMeta,
+    factory: Arc<dyn AdapterFactory>,
+    mut commands: tokio::sync::mpsc::UnboundedReceiver<String>,
+    out: Sender<(String, LiveMsg)>,
+) {
+    let report = |msg: LiveMsg| {
+        let _ = out.send((meta.id.clone(), msg));
+    };
+    let one_shot = is_one_shot(&meta);
+    let mut adapter: Option<Box<dyn AgentAdapter>> = None;
+
+    while let Some(text) = commands.recv().await {
+        if adapter.is_none() || one_shot {
+            let mut fresh = match factory.build(&meta) {
+                Ok(a) => a,
+                Err(err) => {
+                    report(LiveMsg::Error(err));
+                    continue;
+                }
+            };
+            // One-shot adapters need the prompt before `start`.
+            if one_shot && let Err(err) = fresh.send(text.clone()).await {
+                report(LiveMsg::Error(err));
+                continue;
+            }
+            let stream = match fresh.start().await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    report(LiveMsg::Error(err));
+                    continue;
+                }
+            };
+            let id = meta.id.clone();
+            let forward = out.clone();
+            tokio::spawn(async move {
+                let mut stream = stream;
+                while let Some(event) = stream.next().await {
+                    if forward.send((id.clone(), LiveMsg::Event(event))).is_err() {
+                        break;
+                    }
+                }
+            });
+            adapter = Some(fresh);
+            if one_shot {
+                continue;
+            }
+        }
+        if let Some(current) = adapter.as_mut()
+            && let Err(err) = current.send(text).await
+        {
+            report(LiveMsg::Error(err));
+        }
+    }
+    if let Some(mut current) = adapter {
+        let _ = current.stop().await;
+    }
+}

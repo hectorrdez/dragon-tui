@@ -21,6 +21,7 @@ const CLAUDE_BIN: &str = "claude";
 /// lines are mapped to `AgentEvent`s and pushed into that stream. The session id
 /// reported by the CLI is kept so later turns can pass `--resume`.
 pub struct ClaudeCodeAdapter {
+    program: String,
     cwd: Option<PathBuf>,
     session_id: Arc<Mutex<Option<String>>>,
     tx: Option<mpsc::UnboundedSender<AgentEvent>>,
@@ -30,11 +31,18 @@ pub struct ClaudeCodeAdapter {
 impl ClaudeCodeAdapter {
     pub fn new(cwd: Option<PathBuf>, session_id: Option<String>) -> Self {
         Self {
+            program: CLAUDE_BIN.to_string(),
             cwd,
             session_id: Arc::new(Mutex::new(session_id)),
             tx: None,
             child: None,
         }
+    }
+
+    /// Uses a specific executable (e.g. a resolved `claude.cmd` shim).
+    pub fn with_program(mut self, program: impl Into<String>) -> Self {
+        self.program = program.into();
+        self
     }
 
     /// Session id captured from the last init/result message, if any.
@@ -70,7 +78,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             }
         }
 
-        let mut cmd = Command::new(CLAUDE_BIN);
+        let mut cmd = Command::new(&self.program);
         cmd.arg("-p")
             .arg(&message)
             .args(["--output-format", "stream-json", "--verbose"]);

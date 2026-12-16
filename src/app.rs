@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::agent::event::AgentEvent;
+use crate::live::{Hub, LiveMsg};
 use crate::panels::agents::{AgentInfo, AgentsPanel};
-use crate::panels::detail::{self, AgentDetail};
+use crate::panels::detail::AgentDetail;
+use crate::theme::Status;
 use crate::ui;
 
 use crate::dialog::{DialogResult, NewConversationDialog};
@@ -77,6 +79,15 @@ pub struct App {
     pub open_detail: Option<String>,
     /// Ajustes screen, open while `Some`. It takes over keys and the main area.
     pub settings: Option<SettingsScreen>,
+    /// Id of the conversation whose chat is shown in `messages`.
+    pub active: Option<String>,
+    /// Highlighted row of the Conversaciones panel.
+    pub conv_selected: usize,
+    /// Chats of conversations that are not the active one.
+    chats: HashMap<String, Vec<ChatMessage>>,
+    /// Sessions whose last chat message is an agent reply still being streamed.
+    streaming: HashSet<String>,
+    hub: Hub,
 }
 
 impl App {
@@ -84,44 +95,170 @@ impl App {
         Self::with_store_root(SessionStore::default_root())
     }
 
-    /// App that persists sessions under `store_root`. Seeds the mock agents'
-    /// detail buffers through the same path real events use.
+    /// App that persists sessions under `store_root`, using the real adapters.
     pub fn with_store_root(store_root: PathBuf) -> Self {
-        let mut app = Self {
+        Self::with_hub(store_root, Hub::with_real_adapters())
+    }
+
+    /// App with an injected live hub (tests pass fake adapters).
+    pub fn with_hub(store_root: PathBuf, hub: Hub) -> Self {
+        Self {
             should_quit: false,
             focus: Focus::Chat,
             dialog: None,
             conversations: Vec::new(),
             notice: None,
             store_root,
-            // Fake history until the session layer exists.
-            messages: vec![
-                ChatMessage {
-                    role: Role::User,
-                    text: "revisa el adaptador de Codex".into(),
-                },
-                ChatMessage {
-                    role: Role::Agent,
-                    text: "El evento ToolCall llega sin id, lo arreglo.\nListo: 2 tests nuevos en verde."
-                        .into(),
-                },
-            ],
+            messages: Vec::new(),
             input: String::new(),
             scroll: 0,
-            agents: AgentsPanel::seeded(),
+            agents: AgentsPanel::new(Vec::new()),
             details: HashMap::new(),
             open_detail: None,
             settings: None,
-        };
-        // Seed each mock agent's detail buffer through the same path real events use.
-        let seeded: Vec<AgentInfo> = app.agents.agents.clone();
-        for info in seeded {
-            app.details.insert(info.id.clone(), AgentDetail::new(&info));
-            for event in detail::fake_events() {
-                app.on_agent_event(&info.id, &event);
+            active: None,
+            conv_selected: 0,
+            chats: HashMap::new(),
+            streaming: HashSet::new(),
+            hub,
+        }
+    }
+
+    fn store(&self) -> SessionStore {
+        SessionStore::new(self.store_root.clone())
+    }
+
+    /// Drains live events without blocking and applies them. Call once per loop turn.
+    pub fn tick(&mut self) {
+        for (session_id, msg) in self.hub.poll() {
+            self.on_live(&session_id, msg);
+        }
+    }
+
+    fn on_live(&mut self, session_id: &str, msg: LiveMsg) {
+        match msg {
+            LiveMsg::Event(event) => {
+                if let Err(err) = self.store().append(session_id, &event) {
+                    self.notice = Some(format!("no se pudo guardar el evento: {err}"));
+                }
+                self.on_agent_event(session_id, &event);
+                if let AgentEvent::Text(text) = &event {
+                    self.append_agent_text(session_id, text);
+                }
+            }
+            LiveMsg::Error(err) => {
+                self.set_status(session_id, Status::Error);
+                self.notice = Some(format!("{}: {err}", self.title_of(session_id)));
             }
         }
-        app
+    }
+
+    fn title_of(&self, session_id: &str) -> String {
+        self.conversations
+            .iter()
+            .find(|c| c.id == session_id)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| session_id.to_string())
+    }
+
+    fn set_status(&mut self, session_id: &str, status: Status) {
+        if let Some(agent) = self.agents.agents.iter_mut().find(|a| a.id == session_id) {
+            agent.status = status;
+        }
+        if let Some(buffer) = self.details.get_mut(session_id) {
+            buffer.status = status;
+        }
+    }
+
+    /// Chat of `session_id`: the visible one when active, else its stored copy.
+    fn chat_mut(&mut self, session_id: &str) -> &mut Vec<ChatMessage> {
+        if self.active.as_deref() == Some(session_id) {
+            &mut self.messages
+        } else {
+            self.chats.entry(session_id.to_string()).or_default()
+        }
+    }
+
+    /// Streaming `Text` chunks of one turn merge into a single agent message.
+    fn append_agent_text(&mut self, session_id: &str, text: &str) {
+        let continuing = self.streaming.contains(session_id);
+        let chat = self.chat_mut(session_id);
+        match chat.last_mut() {
+            Some(last) if continuing && last.role == Role::Agent => last.text.push_str(text),
+            _ => chat.push(ChatMessage {
+                role: Role::Agent,
+                text: text.to_string(),
+            }),
+        }
+        self.streaming.insert(session_id.to_string());
+    }
+
+    /// Makes sure the agents panel lists the conversation, replaying its stored events.
+    fn ensure_agent(&mut self, meta: &SessionMeta) {
+        if self.details.contains_key(&meta.id) {
+            return;
+        }
+        let model = if meta.model.is_empty() {
+            meta.agent.clone()
+        } else {
+            meta.model.clone()
+        };
+        let info = AgentInfo::new(&meta.id, &meta.title, &model, Status::Idle);
+        self.details
+            .insert(info.id.clone(), AgentDetail::new(&info));
+        self.agents.agents.push(info);
+        if let Ok((_, events)) = self.store().load(&meta.id) {
+            for event in events {
+                self.on_agent_event(&meta.id, &event);
+                if let AgentEvent::Text(text) = &event {
+                    self.append_agent_text(&meta.id, text);
+                }
+            }
+            self.streaming.remove(&meta.id);
+        }
+    }
+
+    /// Shows the chat of conversation `id` and attaches it to the agents panel.
+    fn activate(&mut self, id: &str) {
+        if self.active.as_deref() == Some(id) {
+            return;
+        }
+        let Some(meta) = self.conversations.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        if let Some(prev) = self.active.take() {
+            let chat = std::mem::take(&mut self.messages);
+            self.chats.insert(prev, chat);
+        }
+        self.messages = self.chats.remove(id).unwrap_or_default();
+        self.active = Some(id.to_string());
+        self.scroll = 0;
+        self.ensure_agent(&meta);
+    }
+
+    /// Up/Down move the highlighted conversation, Enter opens it.
+    fn on_conversations_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.conv_selected = self.conv_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !self.conversations.is_empty() {
+                    self.conv_selected = (self.conv_selected + 1).min(self.conversations.len() - 1);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(id) = self
+                    .conversations
+                    .get(self.conv_selected)
+                    .map(|c| c.id.clone())
+                {
+                    self.activate(&id);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Routes one event of agent `agent_id` to the panel counters and its detail buffer.
@@ -151,7 +288,10 @@ impl App {
         if let Err(err) = SessionStore::new(self.store_root.clone()).create(&meta) {
             self.notice = Some(format!("no se pudo guardar la conversacion: {err}"));
         }
+        let id = meta.id.clone();
         self.conversations.insert(0, meta);
+        self.conv_selected = 0;
+        self.activate(&id);
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
@@ -206,6 +346,9 @@ impl App {
             }
             KeyCode::Enter if self.focus == Focus::Agents => {
                 self.open_selected_detail();
+                return;
+            }
+            _ if self.focus == Focus::Conversations && self.on_conversations_key(key.code) => {
                 return;
             }
             _ => {}
@@ -303,17 +446,63 @@ impl App {
         }
     }
 
-    /// Moves the input into the message list. Blank input is ignored.
+    /// Moves the input into the chat and hands it to the active conversation's
+    /// adapter. Blank input is ignored; without a conversation a notice is shown.
     fn send(&mut self) {
         if self.input.trim().is_empty() {
             return;
         }
+        let Some(meta) = self
+            .active
+            .as_ref()
+            .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
+            .cloned()
+        else {
+            self.notice = Some("sin conversacion activa: Ctrl+N crea una".into());
+            return;
+        };
         let text = std::mem::take(&mut self.input);
         self.messages.push(ChatMessage {
             role: Role::User,
-            text,
+            text: text.clone(),
         });
         self.scroll = 0;
+        self.streaming.remove(&meta.id);
+        self.notice = None;
+        self.set_status(&meta.id, Status::Running);
+        if let Err(err) = self.hub.send(&meta, text) {
+            self.set_status(&meta.id, Status::Error);
+            self.notice = Some(format!("{}: {err}", meta.title));
+        }
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// Test-only: the three mock agents (with fake detail events) and two fake messages.
+    pub fn seeded() -> Self {
+        let mut app = Self::new();
+        app.messages = vec![
+            ChatMessage {
+                role: Role::User,
+                text: "revisa el adaptador de Codex".into(),
+            },
+            ChatMessage {
+                role: Role::Agent,
+                text:
+                    "El evento ToolCall llega sin id, lo arreglo.\nListo: 2 tests nuevos en verde."
+                        .into(),
+            },
+        ];
+        app.agents = AgentsPanel::seeded();
+        let seeded: Vec<AgentInfo> = app.agents.agents.clone();
+        for info in seeded {
+            app.details.insert(info.id.clone(), AgentDetail::new(&info));
+            for event in crate::panels::detail::fake_events() {
+                app.on_agent_event(&info.id, &event);
+            }
+        }
+        app
     }
 }
 
@@ -388,11 +577,11 @@ mod tests {
     }
 
     #[test]
-    fn seeds_two_fake_messages() {
+    fn starts_without_fake_data() {
         let app = App::new();
-        assert_eq!(app.messages.len(), 2);
-        assert_eq!(app.messages[0].role, Role::User);
-        assert_eq!(app.messages[1].role, Role::Agent);
+        assert!(app.messages.is_empty());
+        assert!(app.agents.agents.is_empty());
+        assert!(app.details.is_empty());
     }
 
     #[test]
@@ -453,29 +642,27 @@ mod tests {
         app.on_key(with_mods(KeyCode::Enter, KeyModifiers::ALT));
         type_str(&mut app, "c");
         assert_eq!(app.input, "a\nb\nc");
-        assert_eq!(app.messages.len(), 2, "newline must not send");
+        assert!(app.messages.is_empty(), "newline must not send");
     }
 
     #[test]
-    fn enter_sends_and_clears_input() {
+    fn enter_without_conversation_sets_notice_and_keeps_input() {
         let mut app = App::new();
         type_str(&mut app, "hola");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.input, "");
-        assert_eq!(app.messages.len(), 3);
-        let last = app.messages.last().unwrap();
-        assert_eq!(last.role, Role::User);
-        assert_eq!(last.text, "hola");
+        assert_eq!(app.input, "hola");
+        assert!(app.messages.is_empty());
+        assert!(app.notice.is_some());
     }
 
     #[test]
     fn empty_enter_is_ignored() {
         let mut app = App::new();
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.messages.len(), 2);
         type_str(&mut app, "   ");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.messages.len(), 2);
+        assert!(app.messages.is_empty());
+        assert!(app.notice.is_none());
     }
 
     #[test]
@@ -575,7 +762,7 @@ mod tests {
 
     #[test]
     fn arrows_move_agent_selection_when_agents_focused() {
-        let mut app = App::new();
+        let mut app = App::seeded();
         app.on_key(key(KeyCode::Tab)); // Chat -> Agents
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('j')));
@@ -589,7 +776,7 @@ mod tests {
     #[test]
     fn left_click_in_agents_panel_selects_row() {
         let screen = Rect::new(0, 0, 100, 20);
-        let mut app = App::new();
+        let mut app = App::seeded();
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 80,
@@ -616,13 +803,166 @@ mod tests {
         assert_eq!(app.focus, Focus::Chat);
     }
 
+    use crate::agent::adapter::{AgentAdapter, FakeAdapter};
+    use crate::live::AdapterFactory;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct FakeFactory {
+        events: Vec<AgentEvent>,
+        fail: Option<String>,
+    }
+
+    impl AdapterFactory for FakeFactory {
+        fn build(&self, _meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String> {
+            match &self.fail {
+                Some(err) => Err(err.clone()),
+                None => Ok(Box::new(FakeAdapter::new(self.events.clone()))),
+            }
+        }
+    }
+
+    fn live_app(root: &std::path::Path, events: Vec<AgentEvent>, fail: Option<&str>) -> App {
+        let factory = FakeFactory {
+            events,
+            fail: fail.map(String::from),
+        };
+        let mut app = App::with_hub(root.to_path_buf(), Hub::new(Arc::new(factory)));
+        app.add_conversation(SessionMeta {
+            id: "s1".into(),
+            title: "demo".into(),
+            agent: "strata".into(),
+            model: "coder".into(),
+            cwd: String::new(),
+            created_at: 1,
+        });
+        app
+    }
+
+    fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(app) && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn sending_with_fake_adapter_fills_chat_panel_and_jsonl() {
+        let root = temp_store_root("live");
+        let mut app = live_app(
+            &root,
+            vec![
+                AgentEvent::Thinking("pienso".into()),
+                AgentEvent::Text("hola ".into()),
+                AgentEvent::Text("mundo".into()),
+                AgentEvent::Usage {
+                    input_tokens: 7,
+                    output_tokens: 3,
+                },
+            ],
+            None,
+        );
+        assert_eq!(app.agents.agents.len(), 1);
+        type_str(&mut app, "ping");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.messages[0].role, Role::User);
+        assert_eq!(app.messages[0].text, "ping");
+
+        tick_until(&mut app, |a| a.agents.agents[0].output_tokens == 3);
+        assert_eq!(app.messages.len(), 2, "chunks merge into one message");
+        assert_eq!(app.messages[1].role, Role::Agent);
+        assert_eq!(app.messages[1].text, "hola mundo");
+        assert_eq!(app.agents.agents[0].input_tokens, 7);
+        assert_eq!(app.details["s1"].reasoning, "pienso");
+
+        let (_, stored) = SessionStore::new(root.clone()).load("s1").expect("load");
+        assert_eq!(stored.len(), 4);
+        assert!(app.notice.is_none());
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn new_turn_starts_a_new_agent_message() {
+        let root = temp_store_root("turns");
+        let mut app = live_app(&root, vec![AgentEvent::Text("a".into())], None);
+        app.on_live("s1", LiveMsg::Event(AgentEvent::Text("a".into())));
+        app.on_live("s1", LiveMsg::Event(AgentEvent::Text("b".into())));
+        type_str(&mut app, "otra");
+        app.on_key(key(KeyCode::Enter));
+        app.on_live("s1", LiveMsg::Event(AgentEvent::Text("c".into())));
+        let texts: Vec<&str> = app.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["ab", "otra", "c"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn spawn_error_sets_notice_without_panic() {
+        let root = temp_store_root("err");
+        let mut app = live_app(&root, Vec::new(), Some("no se encontro 'claude'"));
+        type_str(&mut app, "hola");
+        app.on_key(key(KeyCode::Enter));
+        tick_until(&mut app, |a| a.notice.is_some());
+        let notice = app.notice.clone().expect("notice");
+        assert!(notice.contains("no se encontro 'claude'"), "{notice}");
+        assert_eq!(app.agents.agents[0].status, Status::Error);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tick_with_empty_channel_is_noop() {
+        let mut app = App::with_store_root(temp_store_root("noop"));
+        app.tick();
+        assert!(app.messages.is_empty());
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn selecting_a_stored_conversation_replays_its_events() {
+        let root = temp_store_root("resume");
+        let store = SessionStore::new(root.clone());
+        let meta = SessionMeta {
+            id: "old".into(),
+            title: "vieja".into(),
+            agent: "strata".into(),
+            model: String::new(),
+            cwd: String::new(),
+            created_at: 1,
+        };
+        store.create(&meta).expect("create");
+        store
+            .append("old", &AgentEvent::Text("antes".into()))
+            .expect("append");
+        store
+            .append(
+                "old",
+                &AgentEvent::Usage {
+                    input_tokens: 2,
+                    output_tokens: 1,
+                },
+            )
+            .expect("append");
+
+        let mut app = App::with_store_root(root.clone());
+        app.load_conversations();
+        app.on_key(key(KeyCode::BackTab)); // Chat -> Conversations
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.active.as_deref(), Some("old"));
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].text, "antes");
+        assert_eq!(app.agents.agents[0].input_tokens, 2);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
     #[test]
     fn sending_returns_scroll_to_bottom() {
-        let mut app = App::new();
+        let root = temp_store_root("scroll");
+        let mut app = live_app(&root, Vec::new(), None);
         app.on_key(key(KeyCode::PageUp));
         type_str(&mut app, "x");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.scroll, 0);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
