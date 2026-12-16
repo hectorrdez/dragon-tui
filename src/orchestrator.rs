@@ -331,6 +331,8 @@ pub fn ensure(
 pub struct OrchState {
     /// Harness project root: working directory of the orchestrator.
     pub root: Option<std::path::PathBuf>,
+    /// Agent and model of a conversation bound as orchestrator (046).
+    pub session_agent: Option<(String, String)>,
     parser: BlockParser,
     bound: Option<String>,
     /// The orchestrator still has to receive its prompt and the state.
@@ -340,6 +342,8 @@ pub struct OrchState {
     sent_state: Option<String>,
     seen_state: Option<String>,
     state_changed_at: Option<Instant>,
+    /// Messages for a bound conversation (no pool instance); the app sends them (046).
+    outbox: Vec<String>,
     /// Quiet time of the orchestrator that counts as "its turn ended".
     pub settle: Duration,
     /// Minimum age of a state change before it is sent on its own.
@@ -350,6 +354,7 @@ impl Default for OrchState {
     fn default() -> Self {
         Self {
             root: None,
+            session_agent: None,
             parser: BlockParser::new(),
             bound: None,
             intro_pending: false,
@@ -358,6 +363,7 @@ impl Default for OrchState {
             sent_state: None,
             seen_state: None,
             state_changed_at: None,
+            outbox: Vec::new(),
             settle: Duration::from_millis(1500),
             debounce: Duration::from_secs(3),
         }
@@ -365,7 +371,13 @@ impl Default for OrchState {
 }
 
 impl OrchState {
-    fn bind(&mut self, id: &str) {
+    /// Session id the orchestrator is bound to: a pool instance, or a
+    /// conversation acting as orchestrator without one (feature 046).
+    pub fn bound(&self) -> Option<&str> {
+        self.bound.as_deref()
+    }
+
+    pub(crate) fn bind(&mut self, id: &str) {
         self.parser.reset();
         self.pending.clear();
         self.last_event = None;
@@ -376,11 +388,27 @@ impl OrchState {
         self.intro_pending = true;
     }
 
-    fn unbind(&mut self) {
+    pub(crate) fn unbind(&mut self) {
         self.parser.reset();
         self.pending.clear();
+        self.outbox.clear();
         self.bound = None;
         self.intro_pending = false;
+    }
+
+    /// Queues a message for the bound conversation (046).
+    pub(crate) fn queue(&mut self, text: &str) {
+        self.outbox.push(text.to_string());
+    }
+
+    /// Puts undelivered messages back at the front of the outbox (046).
+    pub(crate) fn requeue(&mut self, texts: Vec<String>) {
+        self.outbox.splice(0..0, texts);
+    }
+
+    /// Takes the messages waiting for the bound conversation (046).
+    pub fn take_outbox(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.outbox)
     }
 
     /// Results waiting to be returned to the orchestrator.
@@ -399,16 +427,13 @@ pub fn drive(
     batch: &[(String, AgentEvent)],
     now: Instant,
 ) {
-    let Some(orch_id) = it
-        .pool
-        .by_role(Role::Orquestador)
-        .first()
-        .map(|i| i.id.clone())
-    else {
+    // The orchestrator is a pool instance when one was launched; otherwise a
+    // conversation bound as orchestrator keeps the role without an instance (046).
+    let Some(orch_id) = it.orchestrator_id() else {
         it.orch.unbind();
         return;
     };
-    if it.orch.bound.as_deref() != Some(orch_id.as_str()) {
+    if it.orch.bound() != Some(orch_id.as_str()) {
         it.orch.bind(&orch_id);
     }
 
@@ -457,11 +482,16 @@ pub fn drive(
         it.orch.seen_state = Some(summary.clone());
         it.orch.state_changed_at = Some(now);
     }
-    if !it.pool.is_launched(&orch_id) {
+    if it.pool.get(&orch_id).is_some() && !it.pool.is_launched(&orch_id) {
         return;
     }
     if it.orch.intro_pending {
-        let text = format!("{}\n\n{summary}", Role::Orquestador.prompt());
+        let prompt = if it.bound_orchestrator() {
+            bound_intro_prompt()
+        } else {
+            Role::Orquestador.prompt().to_string()
+        };
+        let text = format!("{prompt}\n\n{summary}");
         if it.send_raw(&orch_id, &text).is_ok() {
             it.orch.intro_pending = false;
             it.orch.sent_state = Some(summary);
@@ -495,6 +525,16 @@ pub fn drive(
         it.orch.sent_state = Some(summary);
         it.orch.last_event = Some(now);
     }
+}
+
+/// Orchestrator prompt for a conversation bound as orchestrator: the command
+/// examples are plain lines, never fenced blocks, so quoting the intro cannot
+/// run anything (046).
+pub fn bound_intro_prompt() -> String {
+    Role::Orquestador
+        .prompt()
+        .replace("```dragon\n", "- ")
+        .replace("\n```\n", "\n")
 }
 
 /// Longest result line shown in the chat and returned to the model.
@@ -547,6 +587,7 @@ fn execute(
                 .pool
                 .get(orch_id)
                 .map(|i| (i.agent_kind.clone(), i.model.clone()))
+                .or_else(|| it.orch.session_agent.clone())
                 .unwrap_or_default();
             let kind = match agent.as_deref().map(str::trim) {
                 Some(a) if AgentKind::ALL.iter().any(|k| k.id() == a) => a.to_string(),
@@ -625,11 +666,7 @@ fn orchestrator_runs_yolo(it: &Interact, inst: &RoleInstance) -> bool {
 }
 
 pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool) {
-    let id = it
-        .pool
-        .by_role(Role::Orquestador)
-        .first()
-        .map(|i| i.id.clone());
+    let id = it.orchestrator_id();
     let mut name = "Orquestador".to_string();
     let instance = it.pool.by_role(Role::Orquestador).first().copied();
     if let Some(inst) = instance {
@@ -639,6 +676,9 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
             format!(" {}", inst.model)
         };
         name.push_str(&format!(" · {}{model}", inst.agent_kind));
+    }
+    if it.bound_orchestrator() {
+        name.push_str(" · conversacion");
     }
     match &id {
         None => name.push_str(" (sin lanzar)"),
@@ -656,12 +696,7 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
     let [chat_area, input_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
 
-    let lines = interact::chat_lines(
-        id.as_ref()
-            .and_then(|id| it.chats.get(id))
-            .map_or(&[], Vec::as_slice),
-        true,
-    );
+    let lines = interact::chat_lines(it.orchestrator_chat().map_or(&[], Vec::as_slice), true);
     interact::render_chat(frame, chat_area, lines);
     let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
     let text = if typing_here {

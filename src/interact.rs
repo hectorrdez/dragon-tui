@@ -230,17 +230,60 @@ impl Interact {
         }
     }
 
+    /// Makes conversation `id` the orchestrator without launching an instance:
+    /// its events arrive via the app (`bound_events`), what is sent to it goes
+    /// out through `OrchState::take_outbox` (feature 046).
+    pub fn bind_conversation(
+        &mut self,
+        id: &str,
+        agent: &str,
+        model: &str,
+        root: &std::path::Path,
+    ) {
+        self.chats.remove(id);
+        self.orch.root = Some(root.to_path_buf());
+        self.orch.session_agent = Some((agent.to_string(), model.to_string()));
+        self.orch.bind(id);
+    }
+
+    /// Releases the bound conversation: it returns to normal chat (046).
+    pub fn release_conversation(&mut self) {
+        if !self.bound_orchestrator() {
+            return;
+        }
+        if let Some(id) = self.orch.bound().map(str::to_string) {
+            self.chats.remove(&id);
+        }
+        self.orch.session_agent = None;
+        self.orch.unbind();
+    }
+
     /// Instance that receives the line being typed.
     pub fn typing_target(&self) -> Option<&str> {
         self.typing_for.as_deref()
     }
 
-    /// Id of the orchestrator instance, if there is one.
+    /// Id of the orchestrator: the launched instance, else the session bound
+    /// as orchestrator without one (feature 046).
     pub fn orchestrator_id(&self) -> Option<String> {
         self.pool
             .by_role(Role::Orquestador)
             .first()
             .map(|i| i.id.clone())
+            .or_else(|| self.orch.bound().map(str::to_string))
+    }
+
+    /// True when the orchestrator is a session bound without an instance (046).
+    pub fn bound_orchestrator(&self) -> bool {
+        self.pool.by_role(Role::Orquestador).is_empty() && self.orch.bound().is_some()
+    }
+
+    /// Transcript of the orchestrator: the instance chat, or the one of the
+    /// bound session when it acts as orchestrator without an instance (046).
+    pub fn orchestrator_chat(&self) -> Option<&Vec<ChatLine>> {
+        self.orchestrator_id()
+            .as_deref()
+            .and_then(|id| self.chats.get(id))
     }
 
     /// Adds an app note to the transcript of `id`.
@@ -362,6 +405,10 @@ impl Interact {
     /// Sends `text` to `id` without adding it to the transcript.
     pub(crate) fn send_raw(&mut self, id: &str, text: &str) -> Result<(), String> {
         if self.pool.get(id).is_none() {
+            if self.orch.bound() == Some(id) {
+                self.orch.queue(text);
+                return Ok(());
+            }
             return Err(format!("no existe la instancia {id}"));
         }
         if !self.pool.is_launched(id) {
@@ -444,8 +491,14 @@ impl Interact {
 
     /// Drains pending adapter events, updates detail views and transcripts
     /// and returns them so the caller can feed the role panels.
+    #[cfg(test)]
     pub fn pump(&mut self) -> Vec<(String, AgentEvent)> {
-        let batch: Vec<(String, AgentEvent)> = self.rx.try_iter().collect();
+        self.pump_with(Vec::new())
+    }
+
+    fn pump_with(&mut self, extra: Vec<(String, AgentEvent)>) -> Vec<(String, AgentEvent)> {
+        let mut batch: Vec<(String, AgentEvent)> = self.rx.try_iter().collect();
+        batch.extend(extra);
         for (id, event) in &batch {
             if let Some(detail) = self.details.get_mut(id) {
                 detail.apply(event);
@@ -466,8 +519,18 @@ impl Interact {
     }
 
     /// Pumps events and applies them to the Enrage role panels.
-    pub fn pump_into(&mut self, mut enrage: Option<&mut EnrageState>) {
-        let batch = self.pump();
+    #[cfg(test)]
+    pub fn pump_into(&mut self, enrage: Option<&mut EnrageState>) {
+        self.pump_into_with(enrage, Vec::new());
+    }
+
+    /// Like `pump_into`, plus events of a conversation bound as orchestrator (046).
+    pub fn pump_into_with(
+        &mut self,
+        mut enrage: Option<&mut EnrageState>,
+        extra: Vec<(String, AgentEvent)>,
+    ) {
+        let batch = self.pump_with(extra);
         if let Some(enrage) = enrage.as_deref_mut() {
             for (id, event) in &batch {
                 enrage.apply_instance_event(id, event);
@@ -531,6 +594,12 @@ impl Interact {
                 }
                 None => KeyOutcome::notice("sin instancia seleccionada"),
             },
+            KeyCode::Char('o') if self.bound_orchestrator() => {
+                // The conversation has no role panel: type straight to it.
+                self.typing = true;
+                self.typing_for = self.orchestrator_id();
+                KeyOutcome::done()
+            }
             KeyCode::Char('o') => match self.orchestrator_id() {
                 Some(id) if enrage.focus_role(Role::Orquestador) => {
                     self.typing = true;
@@ -575,7 +644,7 @@ impl Interact {
     /// The orchestrator when it exists but is not running.
     fn stopped_orchestrator(&self) -> Option<String> {
         self.orchestrator_id()
-            .filter(|id| !self.pool.is_launched(id))
+            .filter(|id| !self.bound_orchestrator() && !self.pool.is_launched(id))
     }
 
     fn typing_key(

@@ -138,6 +138,8 @@ pub struct App {
     /// Whether the Enrage view replaces the main area.
     pub enrage_active: bool,
     harness_watcher: Option<HarnessWatcher>,
+    /// The harness state comes from a conversation folder, not the process cwd (046).
+    conv_harness: bool,
     harness_events: Option<UnboundedReceiver<HarnessEvent>>,
     /// Id of the conversation whose chat is shown in `messages`.
     pub active: Option<String>,
@@ -172,6 +174,8 @@ pub struct App {
     pub chat_hits: RefCell<Vec<ScreenHit>>,
     /// Width and height of the chat message area of the last render.
     pub chat_view: Cell<(u16, u16)>,
+    /// Events of the conversation bound as orchestrator, waiting for `drive` (046).
+    bound_events: Vec<(String, AgentEvent)>,
     /// Yes/No modal for destructive actions (feature 037); takes every key while open.
     pub confirm: Option<ConfirmModal>,
     /// Sessions whose adapter was closed; their late live events are dropped.
@@ -214,6 +218,7 @@ impl App {
             enrage: None,
             enrage_active: false,
             harness_watcher: None,
+            conv_harness: false,
             harness_events: None,
             active: None,
             conv_selected: 0,
@@ -240,6 +245,7 @@ impl App {
             temp_dir: actions::app_temp_dir(),
             chat_hits: RefCell::new(Vec::new()),
             chat_view: Cell::new((60, 20)),
+            bound_events: Vec::new(),
         }
     }
 
@@ -266,7 +272,33 @@ impl App {
         for (session_id, msg) in self.hub.poll() {
             self.on_live(&session_id, msg);
         }
-        self.interact.pump_into(self.enrage.as_mut());
+        let extra = std::mem::take(&mut self.bound_events);
+        self.interact.pump_into_with(self.enrage.as_mut(), extra);
+        self.flush_orchestrator_outbox();
+    }
+
+    /// Hands the orchestrator's messages to the bound conversation's agent (046).
+    fn flush_orchestrator_outbox(&mut self) {
+        let mut texts = self.interact.orch.take_outbox().into_iter();
+        while let Some(text) = texts.next() {
+            let Some(id) = self.interact.orch.bound().map(str::to_string) else {
+                return;
+            };
+            let Some(meta) = self.conversations.iter().find(|c| c.id == id).cloned() else {
+                self.notice = Some("orquestador: la conversacion ya no existe".into());
+                let mut rest = vec![text];
+                rest.extend(texts);
+                self.interact.orch.requeue(rest);
+                return;
+            };
+            if !self.dispatch_text(&meta, text.clone()) {
+                // Keep what could not be delivered; retried on the next tick.
+                let mut rest = vec![text];
+                rest.extend(texts);
+                self.interact.orch.requeue(rest);
+                return;
+            }
+        }
     }
 
     fn on_live(&mut self, session_id: &str, msg: LiveMsg) {
@@ -277,6 +309,12 @@ impl App {
             LiveMsg::Event(event) => {
                 if let Err(err) = self.store().append(session_id, &event) {
                     self.notice = Some(format!("no se pudo guardar el evento: {err}"));
+                }
+                if self.interact.bound_orchestrator()
+                    && self.interact.orch.bound() == Some(session_id)
+                {
+                    self.bound_events
+                        .push((session_id.to_string(), event.clone()));
                 }
                 self.on_agent_event(session_id, &event);
                 self.apply_to_chat(session_id, &event);
@@ -417,6 +455,9 @@ impl App {
         let Some(meta) = self.conversations.iter().find(|c| c.id == id).cloned() else {
             return;
         };
+        if self.interact.bound_orchestrator() {
+            self.leave_enrage();
+        }
         if let Some(prev) = self.active.take() {
             let chat = std::mem::take(&mut self.messages);
             self.chats.insert(prev, chat);
@@ -477,22 +518,94 @@ impl App {
         }
     }
 
-    /// Flips Enrage on or off. Turning it on needs a harness; otherwise a notice says so.
+    /// Flips Enrage on or off. Turning it on from an active conversation looks
+    /// for the harness in that conversation's folder and makes the conversation
+    /// the orchestrator (046); without one it uses the harness of the process
+    /// directory and launches an orchestrator instance.
     fn toggle_enrage(&mut self) {
-        if self.enrage.is_none() {
-            self.notice = Some("no harness en este directorio".into());
+        if self.enrage_active {
+            self.leave_enrage();
+            self.start_transition(Direction::Exit);
             return;
         }
-        self.enrage_active = !self.enrage_active;
-        if self.enrage_active {
-            self.ensure_orchestrator();
+        let meta = self
+            .active
+            .as_ref()
+            .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
+            .cloned();
+        match meta {
+            Some(meta) => {
+                if !self.bind_conversation_orchestrator(&meta) {
+                    return;
+                }
+            }
+            None => {
+                if self.enrage.is_none() {
+                    self.notice = Some("no harness en este directorio".into());
+                    return;
+                }
+                self.enrage_active = true;
+                self.ensure_orchestrator();
+            }
         }
-        let direction = if self.enrage_active {
-            Direction::Enter
-        } else {
-            Direction::Exit
-        };
-        self.start_transition(direction);
+        self.enrage_active = true;
+        self.start_transition(Direction::Enter);
+    }
+
+    /// Turns Enrage off and releases a conversation bound as orchestrator.
+    fn leave_enrage(&mut self) {
+        self.enrage_active = false;
+        let was_bound = self.interact.bound_orchestrator();
+        self.interact.release_conversation();
+        if was_bound && self.conv_harness {
+            self.restore_process_harness();
+        }
+    }
+
+    /// Drops a harness taken from a conversation folder (and its watcher) and
+    /// detects the one of the process directory again (046).
+    fn restore_process_harness(&mut self) {
+        self.conv_harness = false;
+        self.enrage = None;
+        self.harness_watcher = None;
+        self.harness_events = None;
+        if let Ok(cwd) = std::env::current_dir() {
+            self.attach_harness(&cwd);
+        }
+    }
+
+    /// Detects the harness in the conversation's folder and binds the
+    /// conversation as orchestrator. False (with a notice) without a harness.
+    fn bind_conversation_orchestrator(&mut self, meta: &SessionMeta) -> bool {
+        let dir = self.session_cwd();
+        if self.enrage.as_ref().is_none_or(|e| e.dir() != dir) {
+            self.attach_harness(&dir);
+            self.conv_harness = self.enrage.as_ref().is_some_and(|e| e.dir() == dir);
+        }
+        if self.enrage.as_ref().is_none_or(|e| e.dir() != dir) {
+            self.notice = Some("no harness en este directorio".into());
+            return false;
+        }
+        // One orchestrator only: a launched instance gives way to the conversation.
+        let launched: Vec<String> = self
+            .interact
+            .pool
+            .by_role(crate::roles::Role::Orquestador)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        for id in launched {
+            if let Err(err) = self.interact.close(&id) {
+                self.notice = Some(format!("orquestador: no se pudo cerrar {id}: {err}"));
+                return false;
+            }
+        }
+        if let Some(state) = self.enrage.as_mut() {
+            state.sync_pool(&self.interact.pool);
+        }
+        self.interact
+            .bind_conversation(&meta.id, &meta.agent, &meta.model, &dir);
+        true
     }
 
     /// Creates and launches the orchestrator when Enrage has none (idempotent).
@@ -517,7 +630,7 @@ impl App {
     /// the rest goes to the focused pipeline column or role panel.
     fn on_enrage_key(&mut self, key: KeyEvent) {
         let Some(state) = self.enrage.as_mut() else {
-            self.enrage_active = false;
+            self.leave_enrage();
             return;
         };
         if state.viewer.prompting() {
@@ -539,7 +652,7 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Esc => self.enrage_active = false,
+            KeyCode::Esc => self.leave_enrage(),
             KeyCode::Tab => state.cycle_focus(true),
             KeyCode::BackTab => state.cycle_focus(false),
             KeyCode::Char('q')
@@ -1169,6 +1282,11 @@ impl App {
         self.chat_mut(&meta.id)
             .push(ChatMessage::new(Role::User, text.clone()));
         self.scroll = 0;
+        self.dispatch_text(meta, text);
+    }
+
+    /// Hands `text` to the adapter of `meta` without touching the visible chat.
+    fn dispatch_text(&mut self, meta: &SessionMeta, text: String) -> bool {
         self.streaming.remove(&meta.id);
         self.closed.remove(&meta.id);
         self.restore_agent_row(meta);
@@ -1177,7 +1295,9 @@ impl App {
         if let Err(err) = self.hub.send(meta, text) {
             self.set_status(&meta.id, Status::Error);
             self.notice = Some(format!("{}: {err}", meta.title));
+            return false;
         }
+        true
     }
 }
 
@@ -2031,6 +2151,187 @@ mod tests {
         finish_transition(&mut app);
         app.on_key(key(KeyCode::Char('E')));
         assert!(!app.enrage_active);
+    }
+
+    fn conv_in(app: &mut App, dir: &std::path::Path) {
+        app.add_conversation(SessionMeta {
+            id: "c1".into(),
+            title: "conv".into(),
+            agent: "claude-code".into(),
+            model: "sonnet".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            created_at: 1,
+        });
+        assert_eq!(app.active.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn e_in_conversation_detects_harness_in_its_cwd_and_binds_it() {
+        let fx = FakeHarness::new("046-bind", HISTORY);
+        // Process-cwd detection found nothing: the harness only exists in the conversation folder.
+        let mut app = App::with_store_root(temp_store_root("046-bind"));
+        app.interact = fake_interact();
+        assert!(app.enrage.is_none());
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.enrage_active);
+        assert_eq!(app.enrage.as_ref().unwrap().dir(), fx.path());
+        assert!(
+            app.interact
+                .pool
+                .by_role(crate::roles::Role::Orquestador)
+                .is_empty(),
+            "no orchestrator instance is launched"
+        );
+        assert_eq!(app.interact.orchestrator_id().as_deref(), Some("c1"));
+        assert!(app.interact.bound_orchestrator());
+        assert_eq!(app.interact.orch.root.as_deref(), Some(fx.path()));
+    }
+
+    #[test]
+    fn e_in_conversation_without_harness_notices_and_stays_off() {
+        let dir = temp_store_root("046-none");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::with_store_root(temp_store_root("046-none-root"));
+        app.interact = fake_interact();
+        conv_in(&mut app, &dir);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(!app.enrage_active);
+        assert_eq!(app.notice.as_deref(), Some("no harness en este directorio"));
+        assert!(app.interact.orchestrator_id().is_none());
+    }
+
+    #[test]
+    fn toggling_off_unbinds_the_conversation() {
+        let fx = FakeHarness::new("046-off", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-off"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert!(app.interact.bound_orchestrator());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(!app.enrage_active);
+        assert!(app.interact.orchestrator_id().is_none());
+        assert!(!app.interact.bound_orchestrator());
+    }
+
+    #[test]
+    fn bound_conversation_text_drives_commands_and_feedback_is_queued() {
+        let fx = FakeHarness::new("046-drive", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-drive"));
+        app.interact = fake_interact();
+        app.interact.orch.settle = Duration::ZERO;
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        let block = "```dragon\n{\"cmd\":\"close\",\"instance\":\"nadie-9\"}\n```\n";
+        app.on_live("c1", LiveMsg::Event(AgentEvent::Text(block.into())));
+        let extra = std::mem::take(&mut app.bound_events);
+        assert_eq!(
+            extra.len(),
+            1,
+            "the conversation text reaches the orchestrator logic"
+        );
+        app.interact.pump_into_with(app.enrage.as_mut(), extra);
+        app.interact.pump_into_with(app.enrage.as_mut(), Vec::new());
+        let sent = app.interact.orch.take_outbox().join("\n");
+        assert!(sent.contains("resultados de comandos"), "{sent}");
+        assert!(sent.contains("ERR"), "{sent}");
+        let chat = app.interact.orchestrator_chat().expect("orchestrator chat");
+        assert!(chat.iter().any(|l| l.text.contains("dragon")));
+    }
+
+    #[test]
+    fn esc_without_enrage_state_releases_binding() {
+        let fx = FakeHarness::new("046-esc", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-esc"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        app.enrage = None;
+        app.on_key(key(KeyCode::Esc));
+        assert!(!app.enrage_active);
+        assert!(!app.interact.bound_orchestrator());
+    }
+
+    #[test]
+    fn leaving_conversation_enrage_restores_process_cwd_harness() {
+        let fx = FakeHarness::new("046-stale", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-stale"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert_eq!(app.enrage.as_ref().unwrap().dir(), fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        let cwd = std::env::current_dir().unwrap();
+        let expected = crate::harness::detect(&cwd).map(|_| cwd.clone());
+        assert_eq!(
+            app.enrage.as_ref().map(|e| e.dir().to_path_buf()),
+            expected,
+            "the conversation folder must not linger"
+        );
+    }
+
+    #[test]
+    fn undeliverable_outbox_is_requeued_with_notice() {
+        let fx = FakeHarness::new("046-lost", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-lost"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        app.interact.orch.queue("uno");
+        app.interact.orch.queue("dos");
+        app.conversations.clear();
+        app.flush_orchestrator_outbox();
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("orquestador"))
+        );
+        assert_eq!(app.interact.orch.take_outbox(), ["uno", "dos"]);
+    }
+
+    #[test]
+    fn switching_conversation_releases_the_binding() {
+        let fx = FakeHarness::new("046-switch", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-switch"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.add_conversation(SessionMeta {
+            id: "c2".into(),
+            title: "otra".into(),
+            agent: "claude-code".into(),
+            model: "sonnet".into(),
+            cwd: String::new(),
+            created_at: 2,
+        });
+        app.activate("c1");
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert!(app.interact.bound_orchestrator());
+        app.activate("c2");
+        assert!(!app.enrage_active);
+        assert!(!app.interact.bound_orchestrator());
+    }
+
+    #[test]
+    fn bound_intro_has_no_executable_fences() {
+        let intro = crate::orchestrator::bound_intro_prompt();
+        assert!(!intro.contains("```"));
+        assert!(intro.contains("\"cmd\":\"spawn\""));
+        assert!(
+            crate::roles::Role::Orquestador
+                .prompt()
+                .contains("```dragon")
+        );
+        assert!(
+            crate::orchestrator::BlockParser::new()
+                .feed(&intro)
+                .is_empty(),
+            "quoting the intro runs nothing"
+        );
     }
 
     #[test]
