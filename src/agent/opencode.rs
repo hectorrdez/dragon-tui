@@ -1,0 +1,468 @@
+//! Adapter for `opencode serve` (HTTP + SSE).
+//!
+//! Endpoints used (from `GET /doc` of opencode 1.19.4):
+//! - `POST /session` creates a session (returns JSON with `id`).
+//! - `POST /session/{id}/prompt_async` sends a user message without blocking.
+//! - `GET /event` is an SSE stream of every event; we keep those whose
+//!   `properties.sessionID` matches our session.
+//! - `POST /session/{id}/abort` aborts the running turn.
+//!
+//! Start the server with `opencode serve --port 4096 --hostname 127.0.0.1`.
+//!
+//! Findings about `agy` (Antigravity CLI, `agy --help`), not implemented here:
+//! - Headless: `-p/--print` (alias `--prompt`) runs one prompt and exits;
+//!   `--output-format stream-json` plus `--input-format stream-json` gives an
+//!   NDJSON turn-by-turn protocol on stdin/stdout.
+//! - Resume: `--conversation <id>` / `-c`; `--model`, `--agent`, `--mode`
+//!   (accept-edits|auto|plan) and `--dangerously-skip-permissions` exist.
+//! - `agy acp` starts an Agent Client Protocol stdio server, which is probably
+//!   the cleanest integration path. Its message shapes are not verified yet.
+//!
+//! Doubts about this adapter:
+//! - Text, reasoning and tool events are emitted once, when the part is
+//!   finished (or on the first tool update). The `message.part.updated` events
+//!   carry cumulative snapshots, so emitting each one would duplicate text.
+//! - `output_tokens` is `tokens.output` only. Reasoning tokens are not added.
+//! - The stream ends on `session.idle` or `session.error` for our session.
+//! - SSE frames are split on `\n\n` only. CRLF framing is not handled.
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use super::adapter::{AgentAdapter, EventStream};
+use super::event::AgentEvent;
+
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:4096";
+
+pub struct OpencodeAdapter {
+    base_url: String,
+    client: reqwest::Client,
+    session_id: Option<String>,
+    model: Option<(String, String)>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl OpencodeAdapter {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            client: reqwest::Client::new(),
+            session_id: None,
+            model: None,
+            reader: None,
+        }
+    }
+
+    /// Reuse an existing session instead of creating a new one on `start`.
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// Model in `provider/model` form, e.g. `anthropic/claude-sonnet-4`.
+    pub fn with_model(
+        mut self,
+        provider_id: impl Into<String>,
+        model_id: impl Into<String>,
+    ) -> Self {
+        self.model = Some((provider_id.into(), model_id.into()));
+        self
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    fn session(&self) -> Result<&str, String> {
+        self.session_id
+            .as_deref()
+            .ok_or_else(|| "opencode: no session, call start() first".to_string())
+    }
+
+    async fn create_session(&self) -> Result<String, String> {
+        let resp = self
+            .client
+            .post(self.url("/session"))
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+        body["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "opencode: session response has no id".to_string())
+    }
+}
+
+#[async_trait]
+impl AgentAdapter for OpencodeAdapter {
+    async fn start(&mut self) -> Result<EventStream, String> {
+        if self.session_id.is_none() {
+            self.session_id = Some(self.create_session().await?);
+        }
+        let session = self.session()?.to_string();
+
+        // Open the event stream before returning so no event is missed after send().
+        let resp = self
+            .client
+            .get(self.url("/event"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            let mut bytes = Box::pin(resp.bytes_stream());
+            let mut buf: Vec<u8> = Vec::new();
+            while let Some(Ok(chunk)) = bytes.next().await {
+                buf.extend_from_slice(&chunk);
+                for frame in take_sse_frames(&mut buf) {
+                    let Ok(value) = serde_json::from_str::<Value>(&frame) else {
+                        continue;
+                    };
+                    for event in map_event(&value, &session) {
+                        if tx.send(event).is_err() {
+                            return;
+                        }
+                    }
+                    if is_session_end(&value, &session) {
+                        return;
+                    }
+                }
+            }
+        });
+
+        if let Some(old) = self.reader.replace(handle) {
+            old.abort();
+        }
+        Ok(Box::pin(UnboundedReceiverStream::new(rx)))
+    }
+
+    async fn send(&mut self, message: String) -> Result<(), String> {
+        let session = self.session()?.to_string();
+        let mut body = json!({ "parts": [{ "type": "text", "text": message }] });
+        if let Some((provider, model)) = &self.model {
+            body["model"] = json!({ "providerID": provider, "modelID": model });
+        }
+        self.client
+            .post(self.url(&format!("/session/{session}/prompt_async")))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn stop(&mut self) -> Result<(), String> {
+        if let Some(handle) = self.reader.take() {
+            handle.abort();
+        }
+        if let Some(session) = self.session_id.clone() {
+            self.client
+                .post(self.url(&format!("/session/{session}/abort")))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .error_for_status()
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// Session id an event belongs to, from `properties.sessionID` or the part.
+fn event_session(event: &Value) -> Option<&str> {
+    event["properties"]["sessionID"]
+        .as_str()
+        .or_else(|| event["properties"]["part"]["sessionID"].as_str())
+}
+
+/// True when the event ends the turn for `session_id`.
+pub fn is_session_end(event: &Value, session_id: &str) -> bool {
+    matches!(
+        event["type"].as_str(),
+        Some("session.idle" | "session.error")
+    ) && event_session(event) == Some(session_id)
+}
+
+/// Pure mapping of one SSE event payload to zero or more `AgentEvent`s.
+/// Events for other sessions, or of unsupported types, yield nothing.
+pub fn map_event(event: &Value, session_id: &str) -> Vec<AgentEvent> {
+    if event["type"].as_str() != Some("message.part.updated")
+        || event_session(event) != Some(session_id)
+    {
+        return Vec::new();
+    }
+    let part = &event["properties"]["part"];
+    match part["type"].as_str() {
+        Some("text") => {
+            if part["ignored"].as_bool() == Some(true) || !is_finished(part) {
+                return Vec::new();
+            }
+            vec![AgentEvent::Text(str_field(part, "text"))]
+        }
+        Some("reasoning") => {
+            if !is_finished(part) {
+                return Vec::new();
+            }
+            vec![AgentEvent::Thinking(str_field(part, "text"))]
+        }
+        Some("tool") => map_tool_part(part),
+        Some("step-finish") => {
+            let tokens = &part["tokens"];
+            vec![AgentEvent::Usage {
+                input_tokens: tokens["input"].as_u64().unwrap_or(0),
+                output_tokens: tokens["output"].as_u64().unwrap_or(0),
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn map_tool_part(part: &Value) -> Vec<AgentEvent> {
+    let id = str_field(part, "callID");
+    let state = &part["state"];
+    match state["status"].as_str() {
+        Some("running") => vec![AgentEvent::ToolCall {
+            id,
+            name: str_field(part, "tool"),
+            args: state["input"].clone(),
+        }],
+        Some("completed") => vec![AgentEvent::ToolResult {
+            id,
+            output: str_field(state, "output"),
+            is_error: false,
+        }],
+        Some("error") => vec![AgentEvent::ToolResult {
+            id,
+            output: str_field(state, "error"),
+            is_error: true,
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// A text or reasoning part is final when its `time.end` is set. Parts without
+/// any `time` field are treated as final too.
+fn is_finished(part: &Value) -> bool {
+    part["time"]["end"].is_number() || part["time"].is_null()
+}
+
+fn str_field(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or_default().to_string()
+}
+
+/// Remove complete SSE frames (terminated by a blank line) from `buf` and
+/// return the joined `data:` payload of each. Incomplete trailing bytes stay.
+pub fn take_sse_frames(buf: &mut Vec<u8>) -> Vec<String> {
+    let mut frames = Vec::new();
+    while let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+        let raw: Vec<u8> = buf.drain(..pos + 2).collect();
+        let text = String::from_utf8_lossy(&raw);
+        let data: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|d| d.strip_prefix(' ').unwrap_or(d))
+            .collect();
+        if !data.is_empty() {
+            frames.push(data.join("\n"));
+        }
+    }
+    frames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SES: &str = "ses_1";
+
+    fn part_event(part: Value) -> Value {
+        json!({
+            "id": "evt_1",
+            "type": "message.part.updated",
+            "properties": { "sessionID": SES, "part": part, "time": 1 }
+        })
+    }
+
+    #[test]
+    fn finished_text_maps_to_text() {
+        let ev = part_event(json!({
+            "id": "prt_1", "sessionID": SES, "messageID": "msg_1",
+            "type": "text", "text": "hola",
+            "time": { "start": 1, "end": 2 }
+        }));
+        assert_eq!(map_event(&ev, SES), vec![AgentEvent::Text("hola".into())]);
+    }
+
+    #[test]
+    fn streaming_text_without_end_is_skipped() {
+        let ev = part_event(json!({
+            "id": "prt_1", "sessionID": SES, "messageID": "msg_1",
+            "type": "text", "text": "ho",
+            "time": { "start": 1 }
+        }));
+        assert!(map_event(&ev, SES).is_empty());
+    }
+
+    #[test]
+    fn ignored_text_is_skipped() {
+        let ev = part_event(json!({
+            "id": "prt_1", "sessionID": SES, "messageID": "msg_1",
+            "type": "text", "text": "x", "ignored": true
+        }));
+        assert!(map_event(&ev, SES).is_empty());
+    }
+
+    #[test]
+    fn finished_reasoning_maps_to_thinking() {
+        let ev = part_event(json!({
+            "id": "prt_2", "sessionID": SES, "messageID": "msg_1",
+            "type": "reasoning", "text": "plan",
+            "time": { "start": 1, "end": 3 }
+        }));
+        assert_eq!(
+            map_event(&ev, SES),
+            vec![AgentEvent::Thinking("plan".into())]
+        );
+    }
+
+    #[test]
+    fn running_tool_maps_to_tool_call() {
+        let ev = part_event(json!({
+            "id": "prt_3", "sessionID": SES, "messageID": "msg_1",
+            "type": "tool", "callID": "call_1", "tool": "bash",
+            "state": { "status": "running", "input": { "command": "ls" }, "time": { "start": 1 } }
+        }));
+        assert_eq!(
+            map_event(&ev, SES),
+            vec![AgentEvent::ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                args: json!({ "command": "ls" }),
+            }]
+        );
+    }
+
+    #[test]
+    fn completed_tool_maps_to_result() {
+        let ev = part_event(json!({
+            "id": "prt_3", "sessionID": SES, "messageID": "msg_1",
+            "type": "tool", "callID": "call_1", "tool": "bash",
+            "state": {
+                "status": "completed", "input": {}, "output": "a.txt",
+                "title": "ls", "metadata": {},
+                "time": { "start": 1, "end": 2 }
+            }
+        }));
+        assert_eq!(
+            map_event(&ev, SES),
+            vec![AgentEvent::ToolResult {
+                id: "call_1".into(),
+                output: "a.txt".into(),
+                is_error: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn errored_tool_maps_to_error_result() {
+        let ev = part_event(json!({
+            "id": "prt_3", "sessionID": SES, "messageID": "msg_1",
+            "type": "tool", "callID": "call_2", "tool": "bash",
+            "state": {
+                "status": "error", "input": {}, "error": "exit 1",
+                "time": { "start": 1, "end": 2 }
+            }
+        }));
+        assert_eq!(
+            map_event(&ev, SES),
+            vec![AgentEvent::ToolResult {
+                id: "call_2".into(),
+                output: "exit 1".into(),
+                is_error: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn pending_tool_is_skipped() {
+        let ev = part_event(json!({
+            "id": "prt_3", "sessionID": SES, "messageID": "msg_1",
+            "type": "tool", "callID": "call_3", "tool": "bash",
+            "state": { "status": "pending", "input": {}, "raw": "" }
+        }));
+        assert!(map_event(&ev, SES).is_empty());
+    }
+
+    #[test]
+    fn step_finish_maps_to_usage() {
+        let ev = part_event(json!({
+            "id": "prt_4", "sessionID": SES, "messageID": "msg_1",
+            "type": "step-finish", "reason": "stop", "cost": 0.0,
+            "tokens": { "total": 15, "input": 10, "output": 5, "reasoning": 0,
+                        "cache": { "read": 0, "write": 0 } }
+        }));
+        assert_eq!(
+            map_event(&ev, SES),
+            vec![AgentEvent::Usage {
+                input_tokens: 10,
+                output_tokens: 5
+            }]
+        );
+    }
+
+    #[test]
+    fn other_session_is_ignored() {
+        let ev = json!({
+            "id": "evt_9", "type": "message.part.updated",
+            "properties": { "sessionID": "ses_other", "part": {
+                "id": "prt_1", "sessionID": "ses_other", "messageID": "msg_1",
+                "type": "text", "text": "no", "time": { "start": 1, "end": 2 }
+            }, "time": 1 }
+        });
+        assert!(map_event(&ev, SES).is_empty());
+    }
+
+    #[test]
+    fn unknown_event_type_is_ignored() {
+        let ev = json!({ "id": "evt_2", "type": "server.connected", "properties": {} });
+        assert!(map_event(&ev, SES).is_empty());
+    }
+
+    #[test]
+    fn session_idle_ends_turn_only_for_own_session() {
+        let idle = json!({ "type": "session.idle", "properties": { "sessionID": SES } });
+        let other = json!({ "type": "session.idle", "properties": { "sessionID": "ses_x" } });
+        assert!(is_session_end(&idle, SES));
+        assert!(!is_session_end(&other, SES));
+    }
+
+    #[test]
+    fn sse_frames_split_across_chunks() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"data: {\"a\":1}\n\nda");
+        assert_eq!(take_sse_frames(&mut buf), vec!["{\"a\":1}".to_string()]);
+        buf.extend_from_slice(b"ta: {\"b\":2}\n\n");
+        assert_eq!(take_sse_frames(&mut buf), vec!["{\"b\":2}".to_string()]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn sse_frame_without_data_is_dropped() {
+        let mut buf = b": keepalive\n\n".to_vec();
+        assert!(take_sse_frames(&mut buf).is_empty());
+        assert!(buf.is_empty());
+    }
+}
