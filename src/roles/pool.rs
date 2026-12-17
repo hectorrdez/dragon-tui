@@ -25,7 +25,6 @@ pub trait AdapterFactory: Send + Sync {
 pub struct RolePool {
     instances: Vec<RoleInstance>,
     next_n: HashMap<Role, u32>,
-    assignments: HashMap<String, u32>,
     adapters: HashMap<String, Box<dyn AgentAdapter>>,
 }
 
@@ -105,7 +104,6 @@ impl RolePool {
             .find(|i| i.id == id)
             .ok_or_else(|| format!("no existe la instancia {id}"))?;
         instance.feature = Some(feature.to_string());
-        *self.assignments.entry(id.to_string()).or_insert(0) += 1;
         Ok(())
     }
 
@@ -118,7 +116,6 @@ impl RolePool {
             .position(|i| i.id == id)
             .ok_or_else(|| format!("no existe la instancia {id}"))?;
         let instance = self.instances.remove(index);
-        self.assignments.remove(id);
         if let Some(mut adapter) = self.adapters.remove(id) {
             adapter.stop().await?;
         }
@@ -140,25 +137,6 @@ impl RolePool {
             Some(mut adapter) => adapter.stop().await,
             None => Err(format!("{id} no esta lanzado")),
         }
-    }
-
-    /// Refinador for `feature`: the one already assigned to it, else the least-assigned one.
-    pub fn route_refinement(&self, feature: &str) -> Option<String> {
-        let refiners = || self.instances.iter().filter(|i| i.role == Role::Refinador);
-        if let Some(assigned) = refiners().find(|i| i.feature.as_deref() == Some(feature)) {
-            return Some(assigned.id.clone());
-        }
-        refiners()
-            .min_by_key(|i| self.assignments.get(&i.id).copied().unwrap_or(0))
-            .map(|i| i.id.clone())
-    }
-
-    /// Free programador (no feature) in creation order, or None. The caller assigns the feature.
-    pub fn route_delegation(&self) -> Option<String> {
-        self.instances
-            .iter()
-            .find(|i| i.role == Role::Programador && i.feature.is_none())
-            .map(|i| i.id.clone())
     }
 
     pub fn is_launched(&self, id: &str) -> bool {
@@ -245,52 +223,6 @@ mod tests {
         pool.assign_feature(&id, "019").unwrap();
         assert_eq!(pool.get(&id).unwrap().feature.as_deref(), Some("019"));
         assert!(pool.assign_feature("programador-9", "019").is_err());
-    }
-
-    #[tokio::test]
-    async fn delegation_targets_free_programador_and_two_instances_coexist() {
-        let mut pool = RolePool::new();
-        let p1 = pool.spawn(Role::Programador, "claude", "haiku").unwrap();
-        let p2 = pool.spawn(Role::Programador, "claude", "haiku").unwrap();
-
-        let first = pool.route_delegation().expect("free programador");
-        assert_eq!(first, p1);
-        pool.assign_feature(&first, "018").unwrap();
-
-        let second = pool.route_delegation().expect("second free programador");
-        assert_eq!(second, p2);
-        pool.assign_feature(&second, "019").unwrap();
-
-        assert_eq!(pool.get(&p1).unwrap().feature.as_deref(), Some("018"));
-        assert_eq!(pool.get(&p2).unwrap().feature.as_deref(), Some("019"));
-        assert!(pool.route_delegation().is_none());
-    }
-
-    #[test]
-    fn refinement_prefers_assigned_then_least_assigned() {
-        let mut pool = RolePool::new();
-        assert!(pool.route_refinement("019").is_none());
-
-        let r1 = pool.spawn(Role::Refinador, "claude", "sonnet").unwrap();
-        let r2 = pool.spawn(Role::Refinador, "claude", "sonnet").unwrap();
-
-        // Both idle: least-assigned ties, first one wins.
-        assert_eq!(pool.route_refinement("019").as_deref(), Some(r1.as_str()));
-
-        pool.assign_feature(&r1, "018").unwrap();
-        // Nothing assigned to 019 yet: r2 has fewer assignments.
-        assert_eq!(pool.route_refinement("019").as_deref(), Some(r2.as_str()));
-
-        pool.assign_feature(&r2, "019").unwrap();
-        // Feature already assigned to r2 wins over counts.
-        assert_eq!(pool.route_refinement("019").as_deref(), Some(r2.as_str()));
-    }
-
-    #[test]
-    fn refinement_ignores_other_roles() {
-        let mut pool = RolePool::new();
-        pool.spawn(Role::Programador, "claude", "haiku").unwrap();
-        assert!(pool.route_refinement("019").is_none());
     }
 
     #[tokio::test]
