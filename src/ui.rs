@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph};
 
 use crate::app::{App, Focus, Role};
 use crate::art::ArtSize;
@@ -307,7 +307,7 @@ fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     frame.render_widget(block, area);
 
     // The input box has borders, so its text is 2 columns narrower.
-    let input_rows = wrapped_rows(&app.input, inner.width.saturating_sub(2) as usize);
+    let input_rows = app.input.rows(inner.width.saturating_sub(2) as usize).len();
     let input_lines = input_rows.clamp(1, INPUT_MAX_LINES) as u16;
     let [messages_area, input_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(input_lines + 2)]).areas(inner);
@@ -317,7 +317,7 @@ fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     } else {
         render_messages(frame, messages_area, app);
     }
-    render_input(frame, input_area, app, focused, input_rows);
+    render_input(frame, input_area, app, focused);
     if let Some(view) = app.skill_menu() {
         crate::skills::render(frame, input_area, &view);
     }
@@ -464,7 +464,7 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool, rows: usize) {
+fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     let block = Block::bordered()
         .title(Line::from(vec![
             Span::styled(
@@ -476,29 +476,22 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool, rows: u
         .border_style(Style::new().fg(theme::border_color(focused)))
         .style(Style::new().bg(theme::PANEL_BG).fg(theme::TEXT));
 
-    let lines: Vec<Line> = if app.input.is_empty() {
-        vec![Line::styled(
-            "Escribe una instrucción para el agente...",
-            theme::dim(),
-        )]
-    } else {
-        app.input
-            .split('\n')
-            .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
-            .collect()
-    };
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    // When the text is taller than the box, keep the last rows (where typing happens) visible.
-    let visible = area.height.saturating_sub(2) as usize;
-    let top = u16::try_from(rows.saturating_sub(visible)).unwrap_or(u16::MAX);
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((top, 0))
-            .block(block),
-        area,
-    );
+    // Placeholder first; the field draws nothing when empty, so it stays visible.
+    if app.input.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "Escribe una instrucción para el agente...",
+                theme::dim(),
+            )),
+            inner,
+        );
+    }
+    // Scrolls to keep the cursor row visible when the text is taller than the box.
+    app.input
+        .render(frame, inner, Style::new().fg(theme::TEXT), focused);
 }
 
 /// Estimated number of rows `text` occupies when word-wrapped to `width` columns.
@@ -647,7 +640,7 @@ mod tests {
     #[test]
     fn typed_input_renders_in_input_box() {
         let mut app = App::new();
-        app.input = "uno\ndos".into();
+        app.input.set("uno\ndos");
         let text = buffer_text(&render(&app));
         assert!(text.contains("uno"));
         assert!(text.contains("dos"));

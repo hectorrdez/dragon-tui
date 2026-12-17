@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::Span;
+use ratatui::widgets::Paragraph;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -705,12 +707,19 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
         it.orch_scroll.get(),
     ));
     let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
-    let text = if typing_here {
-        format!("> {}_", it.input)
+    if typing_here {
+        let [prefix, text_area] =
+            Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(input_area);
+        frame.render_widget(Paragraph::new("> "), prefix);
+        it.input
+            .render(frame, text_area, Style::new().fg(theme::TEXT), true);
     } else {
-        "o para escribir al orquestador".to_string()
-    };
-    interact::render_input(frame, input_area, text);
+        interact::render_input(
+            frame,
+            input_area,
+            "o para escribir al orquestador".to_string(),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1520,7 +1529,8 @@ mod tests {
         ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
         let key = crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('o'));
         assert!(it.handle_key(key, &mut enrage).consumed);
-        it.input = format!("{} FINAL-DEL-INPUT", "palabra ".repeat(30));
+        it.input
+            .set(&format!("{} FINAL-DEL-INPUT", "palabra ".repeat(30)));
         let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
         terminal
             .draw(|f| render_panel(f, f.area(), &it, true))

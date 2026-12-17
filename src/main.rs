@@ -31,6 +31,7 @@ mod settings;
 mod skills;
 #[allow(dead_code)]
 mod stitch;
+mod text_input;
 #[allow(dead_code)]
 mod theme;
 #[allow(dead_code)]

@@ -36,6 +36,7 @@ use crate::panels::roles::label;
 use crate::roles::Role;
 use crate::roles::pool::{AdapterFactory, RolePool};
 use crate::session::store::SessionMeta;
+use crate::text_input::TextInput;
 use crate::theme::{self, Status};
 
 const ROLES: [Role; 5] = [
@@ -197,7 +198,7 @@ pub struct Interact {
     stopped: HashSet<String>,
     pub details: HashMap<String, AgentDetail>,
     pub chats: HashMap<String, Vec<ChatLine>>,
-    pub input: String,
+    pub input: TextInput,
     pub typing: bool,
     /// Instance the typed line goes to while `typing`.
     typing_for: Option<String>,
@@ -226,7 +227,7 @@ impl Interact {
             stopped: HashSet::new(),
             details: HashMap::new(),
             chats: HashMap::new(),
-            input: String::new(),
+            input: TextInput::new(),
             typing: false,
             typing_for: None,
             prompt: None,
@@ -660,6 +661,9 @@ impl Interact {
         enrage: &mut EnrageState,
     ) -> KeyOutcome {
         let selected = self.typing_for.clone().or(selected);
+        let word = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => {
                 self.typing = false;
@@ -668,22 +672,24 @@ impl Interact {
                     enrage.focus = 0;
                 }
             }
-            KeyCode::Backspace => {
-                self.input.pop();
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.input.push(c)
-            }
-            KeyCode::Enter if !self.input.trim().is_empty() => {
+            KeyCode::Backspace if word => self.input.delete_word_back(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left if word => self.input.word_left(),
+            KeyCode::Left => self.input.left(),
+            KeyCode::Right if word => self.input.word_right(),
+            KeyCode::Right => self.input.right(),
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Up => self.input.up(),
+            KeyCode::Down => self.input.down(),
+            KeyCode::Char(c) if !word => self.input.insert(c),
+            KeyCode::Enter if !self.input.as_str().trim().is_empty() => {
                 let Some(id) = selected else {
                     self.typing = false;
                     return KeyOutcome::notice("sin instancia seleccionada");
                 };
-                let text = std::mem::take(&mut self.input);
+                let text = self.input.take();
                 return KeyOutcome::from(self.send(&id, text.trim_end()));
             }
             _ => {}
@@ -783,12 +789,13 @@ pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &s
     );
     let inner = block.inner(input_area);
     frame.render_widget(block, input_area);
-    let text = if interact.typing {
-        format!("{}_", interact.input)
+    if interact.typing {
+        interact
+            .input
+            .render(frame, inner, Style::new().fg(theme::TEXT), true);
     } else {
-        "Enter para escribir".to_string()
-    };
-    render_input(frame, inner, text);
+        render_input(frame, inner, "Enter para escribir".to_string());
+    }
 }
 
 /// Rows of a transcript, shared by every chat view (viewer sessions and the

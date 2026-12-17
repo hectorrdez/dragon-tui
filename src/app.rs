@@ -18,6 +18,7 @@ use crate::live::{Hub, LiveMsg};
 use crate::panels::agents::{AgentInfo, AgentsPanel};
 use crate::panels::detail::AgentDetail;
 use crate::picker::{Picker, PickerQuestion, PickerResult};
+use crate::text_input::TextInput;
 use crate::theme::Status;
 use crate::ui;
 use crate::viewer::Viewer;
@@ -115,7 +116,7 @@ pub struct App {
     pub focus: Focus,
     pub messages: Vec<ChatMessage>,
     /// Text being composed in the chat input box. May contain '\n'.
-    pub input: String,
+    pub input: TextInput,
     /// Skills cache and `/` dropdown state (feature 047).
     /// Lines scrolled up from the newest message (0 = bottom).
     pub scroll: u16,
@@ -217,7 +218,7 @@ impl App {
             notice: None,
             store_root,
             messages: Vec::new(),
-            input: String::new(),
+            input: TextInput::new(),
             skill_selected: 0,
             scroll: 0,
             agents: AgentsPanel::new(Vec::new()),
@@ -284,7 +285,7 @@ impl App {
     pub fn tick(&mut self) {
         self.skills.poll();
         if let Some((agent, cwd)) = self.skill_target()
-            && crate::skills::query_of(&self.input).is_some()
+            && crate::skills::query_of(self.input.as_str()).is_some()
         {
             self.skills.request(agent, &cwd);
         }
@@ -1129,10 +1130,10 @@ impl App {
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
-        let before = self.input.clone();
+        let before = self.input.as_str().to_owned();
         self.on_chat_key_inner(key);
-        if self.input != before {
-            if !self.input.starts_with('/') {
+        if self.input.as_str() != before {
+            if !self.input.as_str().starts_with('/') {
                 self.skill_dismissed = false;
             }
             self.skill_selected = 0;
@@ -1146,24 +1147,30 @@ impl App {
         let newline = key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        // Ctrl or Alt with arrows and Backspace work by word; Ctrl or Alt with a letter is no text.
+        let word = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Enter if newline => self.input.push('\n'),
+            KeyCode::Enter if newline => self.input.insert('\n'),
             KeyCode::Enter => self.send(),
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.input.push(c)
-            }
-            KeyCode::Backspace => {
-                self.input.pop();
-            }
+            KeyCode::Char(c) if !word => self.input.insert(c),
+            KeyCode::Backspace if word => self.input.delete_word_back(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left if word => self.input.word_left(),
+            KeyCode::Left => self.input.left(),
+            KeyCode::Right if word => self.input.word_right(),
+            KeyCode::Right => self.input.right(),
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Up => self.input.up(),
+            KeyCode::Down => self.input.down(),
             KeyCode::PageUp => self.scroll_chat(true, PAGE_LINES),
             KeyCode::PageDown => self.scroll_chat(false, PAGE_LINES),
             _ => {}
         }
-        if !self.input.starts_with('/') {
+        if !self.input.as_str().starts_with('/') {
             self.skill_dismissed = false;
         }
         self.skill_selected = 0;
@@ -1188,7 +1195,7 @@ impl App {
         if self.skill_dismissed || self.enrage_active {
             return None;
         }
-        let query = crate::skills::query_of(&self.input)?;
+        let query = crate::skills::query_of(self.input.as_str())?;
         let (agent, cwd) = self.skill_target()?;
         let cached = self.skills.get(agent, &cwd);
         let items = cached.map_or_else(Vec::new, |all| {
@@ -1233,7 +1240,7 @@ impl App {
                 let Some(skill) = chosen else {
                     return false;
                 };
-                self.input = format!("{}{} ", view.prefix, skill.name);
+                self.input.set(&format!("{}{} ", view.prefix, skill.name));
                 self.skill_selected = 0;
             }
             _ => return false,
@@ -1467,7 +1474,7 @@ impl App {
     /// Moves the input into the chat and hands it to the active conversation's
     /// adapter. Blank input is ignored; without a conversation a notice is shown.
     fn send(&mut self) {
-        if self.input.trim().is_empty() {
+        if self.input.as_str().trim().is_empty() {
             return;
         }
         let Some(meta) = self
@@ -1479,7 +1486,7 @@ impl App {
             self.notice = Some("sin conversacion activa: Ctrl+N crea una".into());
             return;
         };
-        let text = std::mem::take(&mut self.input);
+        let text = self.input.take();
         self.send_user_text(&meta, text);
     }
 
@@ -1592,7 +1599,7 @@ mod tests {
         assert_eq!(app.focus, Focus::Chat);
         app.on_key(key(KeyCode::Char('q')));
         assert!(!app.should_quit);
-        assert_eq!(app.input, "q");
+        assert_eq!(app.input.as_str(), "q");
     }
 
     #[test]
@@ -1665,7 +1672,50 @@ mod tests {
     fn typing_appends_to_input() {
         let mut app = App::new();
         type_str(&mut app, "hola");
-        assert_eq!(app.input, "hola");
+        assert_eq!(app.input.as_str(), "hola");
+    }
+
+    #[test]
+    fn arrows_move_the_cursor_and_typing_goes_there() {
+        let mut app = App::new();
+        type_str(&mut app, "abcdef");
+        for _ in 0..3 {
+            app.on_key(key(KeyCode::Left));
+        }
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(app.input.as_str(), "abcXdef");
+        app.on_key(key(KeyCode::Home));
+        app.on_key(key(KeyCode::Delete));
+        assert_eq!(app.input.as_str(), "bcXdef");
+        app.on_key(key(KeyCode::End));
+        app.on_key(key(KeyCode::Backspace));
+        assert_eq!(app.input.as_str(), "bcXde");
+    }
+
+    #[test]
+    fn ctrl_left_moves_by_word_and_ctrl_backspace_removes_it() {
+        let mut app = App::new();
+        type_str(&mut app, "uno dos");
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(app.input.as_str(), "uno Xdos");
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(
+            app.input.as_str(),
+            "uno dos",
+            "removes the typed X back to the word start"
+        );
+    }
+
+    #[test]
+    fn up_and_down_move_between_rows_of_a_multiline_input() {
+        let mut app = App::new();
+        type_str(&mut app, "uno");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_str(&mut app, "dos");
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(app.input.as_str(), "unoX\ndos");
     }
 
     #[test]
@@ -1673,12 +1723,12 @@ mod tests {
         let mut app = App::new();
         type_str(&mut app, "hola");
         app.on_key(key(KeyCode::Backspace));
-        assert_eq!(app.input, "hol");
+        assert_eq!(app.input.as_str(), "hol");
         app.on_key(key(KeyCode::Backspace));
         app.on_key(key(KeyCode::Backspace));
         app.on_key(key(KeyCode::Backspace));
         app.on_key(key(KeyCode::Backspace)); // extra presses on empty input are harmless
-        assert_eq!(app.input, "");
+        assert_eq!(app.input.as_str(), "");
     }
 
     #[test]
@@ -1689,7 +1739,7 @@ mod tests {
         type_str(&mut app, "b");
         app.on_key(with_mods(KeyCode::Enter, KeyModifiers::ALT));
         type_str(&mut app, "c");
-        assert_eq!(app.input, "a\nb\nc");
+        assert_eq!(app.input.as_str(), "a\nb\nc");
         assert!(app.messages.is_empty(), "newline must not send");
     }
 
@@ -1698,7 +1748,7 @@ mod tests {
         let mut app = App::new();
         type_str(&mut app, "hola");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.input, "hola");
+        assert_eq!(app.input.as_str(), "hola");
         assert!(app.messages.is_empty());
         assert!(app.notice.is_some());
     }
@@ -1717,7 +1767,7 @@ mod tests {
         let mut app = live_app(&root, Vec::new(), None);
         type_str(&mut app, "hola");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.input, "");
+        assert_eq!(app.input.as_str(), "");
         assert_eq!(app.messages.len(), 1);
         let last = app.messages.last().unwrap();
         assert_eq!(last.role, Role::User);
@@ -2144,24 +2194,24 @@ mod tests {
         app.on_key(with_mods(KeyCode::Char('k'), KeyModifiers::CONTROL));
         assert_eq!(app.skill_menu().unwrap().selected, 0);
         app.on_key(key(KeyCode::Char('j')));
-        assert_eq!(app.input, "/j");
+        assert_eq!(app.input.as_str(), "/j");
         app.input.clear();
         type_str(&mut app, "/dep");
         tick_until(&mut app, |a| a.skill_menu().is_some_and(|m| !m.loading));
         assert_eq!(app.skill_menu().unwrap().items[0].name, "deploy");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.input, "/deploy ");
+        assert_eq!(app.input.as_str(), "/deploy ");
         assert!(app.skill_menu().is_none());
         app.input.clear();
         type_str(&mut app, "/");
         app.on_key(key(KeyCode::Esc));
-        assert_eq!(app.input, "/");
+        assert_eq!(app.input.as_str(), "/");
         assert!(app.skill_menu().is_none());
         app.on_key(key(KeyCode::Backspace));
         type_str(&mut app, "/dep");
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "/deploy ");
-        app.input = "/nomatch".into();
+        assert_eq!(app.input.as_str(), "/deploy ");
+        app.input.set("/nomatch");
         assert!(app.skill_menu().unwrap().items.is_empty());
         app.conversations[0].agent = "strata".into();
         assert!(app.skill_menu().is_none());
@@ -2474,7 +2524,7 @@ mod tests {
         let mut app = App::new();
         app.on_key(key(KeyCode::F(2)));
         type_str(&mut app, "abc");
-        assert_eq!(app.input, "", "keys must not reach the chat input");
+        assert_eq!(app.input.as_str(), "", "keys must not reach the chat input");
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.settings.as_ref().unwrap().selected, 2);
@@ -2552,7 +2602,11 @@ mod tests {
         app.start_transition(Direction::Exit);
         type_str(&mut app, "a");
         assert!(app.transition.is_none());
-        assert_eq!(app.input, "", "the skipping key must not reach the chat");
+        assert_eq!(
+            app.input.as_str(),
+            "",
+            "the skipping key must not reach the chat"
+        );
     }
 
     #[test]
@@ -2614,7 +2668,7 @@ mod tests {
         let fx = FakeHarness::new("chat-e", HISTORY);
         let mut app = enrage_app("chat-e", &fx);
         type_str(&mut app, "e");
-        assert_eq!(app.input, "e");
+        assert_eq!(app.input.as_str(), "e");
         assert!(!app.enrage_active);
     }
 
@@ -2892,7 +2946,7 @@ mod tests {
         assert!(app.interact.typing);
         app.on_key(key(KeyCode::Char('e')));
         assert!(app.enrage_active, "typing e must not leave Enrage");
-        assert_eq!(app.interact.input, "e");
+        assert_eq!(app.interact.input.as_str(), "e");
     }
 
     #[test]
@@ -2932,7 +2986,7 @@ mod tests {
             Some("orquestador-1")
         );
         type_str(&mut app, "hola");
-        assert_eq!(app.interact.input, "hola");
+        assert_eq!(app.interact.input.as_str(), "hola");
         app.on_key(key(KeyCode::Esc));
         assert!(!app.interact.typing);
         assert_eq!(
@@ -3274,7 +3328,7 @@ mod tests {
         type_str(&mut fx.app, "hola");
         fx.app.on_key(key(KeyCode::Up));
         assert!(fx.app.blocks.focus.is_none());
-        assert_eq!(fx.app.input, "hola");
+        assert_eq!(fx.app.input.as_str(), "hola");
     }
 
     #[test]
