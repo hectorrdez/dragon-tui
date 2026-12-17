@@ -128,7 +128,7 @@ El chat del orquestador es una conversación normal (mismo componente de chat e 
   +-------------+                            |  conversacion        |
         |   ^                                +----------+-----------+
         |   |                                           |
-        |   +-- Enrage: pipeline + visor                | AgentAdapter
+        |   +-- Enrage: pipeline + orquestador + visor                | AgentAdapter
         |                                               v
         v                                  Strata | Claude Code | Codex | Pi | Opencode
   %APPDATA%\dragon-tui\<id>.jsonl          (cada uno habla con su CLI o servidor)
@@ -248,9 +248,15 @@ Verificados contra `src/app.rs`, `src/app/lifecycle.rs`, `src/interact.rs`, `src
 | `Supr` | Borrar el carácter siguiente. |
 | `Ctrl+Backspace` (o `Alt`) | Borrar la palabra anterior. |
 | `RePág` / `AvPág` | Desplazar el chat 5 líneas. |
-| `/` (Claude Code, Codex, Pi, Opencode) | Abre el selector de skills. `Ctrl+J` / `Ctrl+K` mueven la selección, `Enter` o `Tab` la insertan, `Esc` lo cierra. Strata no tiene skills. |
+| `/` | Abre el selector de skills al empezar la entrada o tras un espacio o salto de línea (la consulta es la palabra actual). Funciona con todos los agentes, también Strata (que usa las skills de Claude Code), y en el chat del orquestador y en las entradas de Enrage. `Ctrl+J` / `Ctrl+K` mueven la selección, `Enter` o `Tab` la insertan (solo reemplazan esa palabra), `Esc` lo cierra. |
+| `@` | Abre un selector de archivos del directorio de trabajo con filtro difuso, con las mismas teclas que el de skills. Inserta `@ruta/relativa` (no lee el contenido; para un directorio inserta `@dir/` y sigue navegando). Ignora `.git`, `target`, `node_modules` y lo que liste el `.gitignore` de la raíz; máximo 5000 entradas y profundidad 8. La lista se cachea por directorio, así que los archivos creados durante la sesión no aparecen hasta cambiar de sesión. |
+| `AltGr` + tecla | Inserta el carácter (`@ # [ ] { } \ |` en teclado español). Windows lo entrega como Ctrl+Alt; `Ctrl` o `Alt` solos con una letra no escriben texto. |
 
-Al elegir un skill se inserta su prefijo según el agente: `/` en Claude Code, Pi y Opencode, y `$` en Codex.
+Al elegir un skill se inserta su prefijo según el agente: `/` en Claude Code, Pi, Opencode y Strata, y `$` en Codex.
+
+### Formato Markdown
+
+Las respuestas del agente se pintan con formato: `**negrita**`, `*cursiva*` o `_cursiva_`, `` `código` ``, bloques cercados con tres comillas invertidas, encabezados `#` a `######`, listas con `-`, `*` o `+` y numeradas (`1.` o `1)`) con sangría que se conserva al envolver, citas con `>` y la regla `---`. Las marcas sin cerrar se muestran tal cual mientras llega el texto en streaming. Tus mensajes y los bloques plegables (razonamiento, herramientas, resultados) no se formatean. El parser es propio, sin dependencias (`src/markdown.rs`).
 
 ### Agentes (foco en la columna derecha)
 
@@ -407,7 +413,7 @@ src/
   live.rs          Hub: adaptadores por conversación y canal hacia la UI
   dialog.rs        Diálogo "Nueva conversación"
   settings.rs      Pantalla de Ajustes (adaptadores, orquestador y general)
-  enrage.rs        Modo Enrage: pipeline y visor inferior
+  enrage.rs        Modo Enrage: pipeline, orquestador y visor
   enrage_viewer.rs Visor de Enrage: tabs de agentes y archivos
   pipeline.rs      Vista del pipeline de features
   orchestrator.rs  Orquestador: comandos dragon, cola de mensajes y estado
@@ -416,7 +422,10 @@ src/
   chat_filter.rs   Filtro de ruido del chat del orquestador
   text_input.rs    Caja de texto con cursor (chat y Enrage)
   picker.rs        Selector de preguntas del agente
-  skills.rs        Skills con / (Claude Code, Pi, Opencode) y $ (Codex)
+  skills.rs        Skills con / (Claude Code, Pi, Opencode, Strata) y $ (Codex)
+  completion.rs    Detección del disparador (/ o @) de las completaciones
+  files.rs         Archivos del cwd con @: escaneo, filtro difuso y caché
+  markdown.rs      Parser y render de Markdown para las respuestas del agente
   usage.rs         Barra de uso (Claude Code y Codex)
   stitch.rs        Enlaces y miniaturas de pantallas de Stitch
   config.rs        Configuración (config.json), permisos y args
