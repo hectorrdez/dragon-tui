@@ -15,8 +15,18 @@ pub enum AgentEvent {
         is_error: bool,
     },
     Usage {
+        /// Real input tokens only; cache tokens are reported apart.
         input_tokens: u64,
         output_tokens: u64,
+        /// Prompt-cache tokens read. 0 when the CLI does not report them.
+        #[serde(default)]
+        cache_read_tokens: u64,
+        /// Prompt-cache tokens written. 0 when the CLI does not report them.
+        #[serde(default)]
+        cache_creation_tokens: u64,
+        /// Cost of this usage in USD, `None` when the CLI does not report it.
+        #[serde(default)]
+        cost_usd: Option<f64>,
     },
     SubagentSpawn {
         id: String,
@@ -137,6 +147,16 @@ mod tests {
         round_trip(&AgentEvent::Usage {
             input_tokens: 10,
             output_tokens: 5,
+            cache_read_tokens: 3,
+            cache_creation_tokens: 2,
+            cost_usd: Some(0.25),
+        });
+        round_trip(&AgentEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
         });
     }
 
@@ -187,6 +207,18 @@ mod tests {
         for line in old {
             serde_json::from_str::<AgentEvent>(line).expect("old line");
         }
+        // Usage lines written before cache and cost existed read them as 0 / None.
+        let usage = serde_json::from_str::<AgentEvent>(old[1]).expect("old usage");
+        assert_eq!(
+            usage,
+            AgentEvent::Usage {
+                input_tokens: 1,
+                output_tokens: 2,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
+            }
+        );
         // An option stored without description still loads.
         let q = r#"{"Question":{"id":"x","header":"","question":"q","options":[{"label":"A"}],"multi_select":false}}"#;
         assert!(matches!(

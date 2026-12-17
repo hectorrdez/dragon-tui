@@ -2700,6 +2700,9 @@ mod tests {
                 AgentEvent::Usage {
                     input_tokens: 7,
                     output_tokens: 3,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_usd: None,
                 },
             ],
             None,
@@ -2780,6 +2783,9 @@ mod tests {
                 &AgentEvent::Usage {
                     input_tokens: 2,
                     output_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_usd: None,
                 },
             )
             .expect("append");

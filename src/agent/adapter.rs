@@ -62,6 +62,9 @@ mod tests {
             AgentEvent::Usage {
                 input_tokens: 3,
                 output_tokens: 4,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             },
             AgentEvent::SubagentSpawn {
                 id: "s1".into(),

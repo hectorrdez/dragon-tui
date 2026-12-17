@@ -9,7 +9,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::agent::event::AgentEvent;
 use crate::icons::{self, Icon};
-use crate::panels::detail::{SubagentNode, subagent_tree};
+use crate::panels::detail::{SubagentNode, cache_text, subagent_tree};
 use crate::theme::{self, Status};
 
 /// Ticks (50 ms each) a finished subagent stays in the panel before it vanishes.
@@ -30,7 +30,10 @@ pub struct AgentInfo {
     pub status: Status,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    pub cost_usd: f64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    /// Summed turn cost; `None` until the CLI reports one (never shown as `$0`).
+    pub cost_usd: Option<f64>,
     /// Runs without permission checks (shows the YOLO warning badge).
     pub yolo: bool,
 }
@@ -44,7 +47,9 @@ impl AgentInfo {
             status,
             input_tokens: 0,
             output_tokens: 0,
-            cost_usd: 0.0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
             yolo: false,
         }
     }
@@ -123,10 +128,21 @@ impl AgentsPanel {
             AgentEvent::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                cost_usd,
             } => {
                 if let Some(agent) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                     agent.input_tokens = agent.input_tokens.saturating_add(*input_tokens);
                     agent.output_tokens = agent.output_tokens.saturating_add(*output_tokens);
+                    agent.cache_read_tokens =
+                        agent.cache_read_tokens.saturating_add(*cache_read_tokens);
+                    agent.cache_creation_tokens = agent
+                        .cache_creation_tokens
+                        .saturating_add(*cache_creation_tokens);
+                    if let Some(cost) = cost_usd {
+                        agent.cost_usd = Some(agent.cost_usd.unwrap_or(0.0) + cost);
+                    }
                 }
             }
             AgentEvent::SubagentSpawn {
@@ -341,13 +357,23 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
             ))
             .style(row_style),
         );
-        lines.push(
-            Line::from(Span::styled(
-                format!(" ${:.4}", agent.cost_usd),
-                theme::dim(),
+        // Cost and cache share the fourth row (kept for a stable height). Each part
+        // appears only when known or present: no `$0` for an unknown cost.
+        let parts: Vec<String> = agent
+            .cost_usd
+            .map(|cost| format!("${cost:.4}"))
+            .into_iter()
+            .chain(cache_text(
+                agent.cache_read_tokens,
+                agent.cache_creation_tokens,
             ))
-            .style(row_style),
-        );
+            .collect();
+        let detail = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", parts.join("  "))
+        };
+        lines.push(Line::from(Span::styled(detail, theme::dim())).style(row_style));
         let nodes: Vec<SubagentNode> = panel
             .children
             .iter()
@@ -409,6 +435,9 @@ mod tests {
         AgentEvent::Usage {
             input_tokens: input,
             output_tokens: output,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
         }
     }
 
@@ -459,6 +488,45 @@ mod tests {
         assert_eq!(panel.agents[1].input_tokens, 13);
         assert_eq!(panel.agents[1].output_tokens, 7);
         assert_eq!(panel.agents[0].input_tokens, 100);
+    }
+
+    #[test]
+    fn cost_stays_unknown_until_reported_then_sums() {
+        let mut panel = panel_of(1);
+        panel.apply_event("a0", &usage(10, 5));
+        assert_eq!(panel.agents[0].cost_usd, None, "no cost event, no cost");
+        let priced = |cost: f64| AgentEvent::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: Some(cost),
+        };
+        panel.apply_event("a0", &priced(0.25));
+        panel.apply_event("a0", &priced(0.5));
+        assert_eq!(panel.agents[0].cost_usd, Some(0.75));
+    }
+
+    #[test]
+    fn cache_tokens_accumulate_apart_from_input() {
+        let mut panel = panel_of(1);
+        panel.apply_event(
+            "a0",
+            &AgentEvent::Usage {
+                input_tokens: 2,
+                output_tokens: 13,
+                cache_read_tokens: 1907,
+                cache_creation_tokens: 3426,
+                cost_usd: None,
+            },
+        );
+        assert_eq!(panel.agents[0].input_tokens, 2);
+        assert_eq!(panel.agents[0].cache_read_tokens, 1907);
+        assert_eq!(panel.agents[0].cache_creation_tokens, 3426);
+        let text = render_text(&panel, false);
+        assert!(text.contains("in 2 out 13"), "{text}");
+        assert!(text.contains("cache r 1907 w 3426"), "{text}");
+        assert!(!text.contains('$'), "unknown cost is not shown: {text}");
     }
 
     #[test]
@@ -513,7 +581,7 @@ mod tests {
         let mut panel = AgentsPanel::seeded();
         panel.agents[0].input_tokens = 1200;
         panel.agents[0].output_tokens = 340;
-        panel.agents[0].cost_usd = 0.0123;
+        panel.agents[0].cost_usd = Some(0.0123);
         let text = render_text(&panel, false);
         assert!(text.contains("claude-1"));
         assert!(text.contains("RUNNING"));
@@ -523,6 +591,14 @@ mod tests {
         assert!(text.contains("ERROR"));
         assert!(text.contains("in 1200 out 340"));
         assert!(text.contains("$0.0123"));
+    }
+
+    #[test]
+    fn render_shows_no_fake_cost_when_unknown() {
+        let panel = AgentsPanel::new(vec![AgentInfo::new("a", "uno", "m", Status::Idle)]);
+        let text = render_text(&panel, false);
+        assert!(!text.contains('$'), "{text}");
+        assert!(!text.contains("$0"), "{text}");
     }
 
     #[test]

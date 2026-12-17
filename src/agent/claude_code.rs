@@ -210,9 +210,11 @@ impl AgentAdapter for ClaudeCodeAdapter {
 ///   content block, each line carrying the same usage. Usage is tracked per message id
 ///   as the largest value seen, and only the growth is emitted: repeats add nothing,
 ///   and a later larger value (streaming output tokens) adds just the difference.
-/// - The final `result` line carries the turn total. It is used only when no assistant
-///   line reported usage, so it never double counts the per-message values.
-/// - Input tokens include cache creation and cache read tokens.
+/// - The final `result` line carries the turn total. Its tokens are used only when no
+///   assistant line reported usage, so they never double count the per-message values.
+///   Its `total_cost_usd` is always reported (a usage event without tokens when needed).
+/// - Input tokens are the real input only. Cache read and cache creation tokens are
+///   reported in their own fields.
 #[derive(Default)]
 pub struct StreamMapper {
     /// Largest usage seen so far, per assistant `message.id`.
@@ -265,27 +267,27 @@ impl StreamMapper {
         let totals = usage_totals(message.get("usage"))?;
         self.saw_message_usage = true;
         let Some(id) = str_field(message, "id") else {
-            return Some(usage_event(totals));
+            return Some(usage_event(totals, None));
         };
         let seen = self.per_message.entry(id.to_string()).or_default();
-        let delta = Totals {
-            input: totals.input.saturating_sub(seen.input),
-            output: totals.output.saturating_sub(seen.output),
-        };
-        seen.input = seen.input.max(totals.input);
-        seen.output = seen.output.max(totals.output);
-        (delta != Totals::default()).then(|| usage_event(delta))
+        let delta = totals.growth_since(*seen);
+        *seen = seen.max_with(totals);
+        (delta != Totals::default()).then(|| usage_event(delta, None))
     }
 
-    /// The turn total, used only when no assistant message carried usage.
+    /// The turn total: tokens only when no assistant message carried usage, and the
+    /// cost whenever the result reports one.
     fn result_usage(&self, value: &Value) -> Vec<AgentEvent> {
-        if self.saw_message_usage {
+        let cost = value.get("total_cost_usd").and_then(Value::as_f64);
+        let tokens = if self.saw_message_usage {
+            None
+        } else {
+            usage_totals(value.get("usage"))
+        };
+        if tokens.is_none() && cost.is_none() {
             return Vec::new();
         }
-        usage_totals(value.get("usage"))
-            .map(usage_event)
-            .into_iter()
-            .collect()
+        vec![usage_event(tokens.unwrap_or_default(), cost)]
     }
 }
 
@@ -377,27 +379,54 @@ fn map_user(value: &Value) -> Vec<AgentEvent> {
 struct Totals {
     input: u64,
     output: u64,
+    cache_read: u64,
+    cache_creation: u64,
 }
 
-/// Reads a `usage` object. Cache creation and cache read tokens count as input.
+impl Totals {
+    /// Field-wise largest of the two.
+    fn max_with(self, other: Totals) -> Totals {
+        Totals {
+            input: self.input.max(other.input),
+            output: self.output.max(other.output),
+            cache_read: self.cache_read.max(other.cache_read),
+            cache_creation: self.cache_creation.max(other.cache_creation),
+        }
+    }
+
+    /// Field-wise growth of `self` over `seen`, never negative.
+    fn growth_since(self, seen: Totals) -> Totals {
+        Totals {
+            input: self.input.saturating_sub(seen.input),
+            output: self.output.saturating_sub(seen.output),
+            cache_read: self.cache_read.saturating_sub(seen.cache_read),
+            cache_creation: self.cache_creation.saturating_sub(seen.cache_creation),
+        }
+    }
+}
+
+/// Reads a `usage` object. Input stays the real input; cache tokens are kept apart.
 fn usage_totals(usage: Option<&Value>) -> Option<Totals> {
     let usage = usage?;
     let field = |key: &str| usage.get(key).and_then(Value::as_u64);
     let input = field("input_tokens");
     let output = field("output_tokens");
     input.or(output)?;
-    let cache = field("cache_creation_input_tokens").unwrap_or(0)
-        + field("cache_read_input_tokens").unwrap_or(0);
     Some(Totals {
-        input: input.unwrap_or(0).saturating_add(cache),
+        input: input.unwrap_or(0),
         output: output.unwrap_or(0),
+        cache_read: field("cache_read_input_tokens").unwrap_or(0),
+        cache_creation: field("cache_creation_input_tokens").unwrap_or(0),
     })
 }
 
-fn usage_event(totals: Totals) -> AgentEvent {
+fn usage_event(totals: Totals, cost_usd: Option<f64>) -> AgentEvent {
     AgentEvent::Usage {
         input_tokens: totals.input,
         output_tokens: totals.output,
+        cache_read_tokens: totals.cache_read,
+        cache_creation_tokens: totals.cache_creation,
+        cost_usd,
     }
 }
 
@@ -503,9 +532,40 @@ mod tests {
             AgentEvent::Usage {
                 input_tokens,
                 output_tokens,
+                ..
             } => (i + input_tokens, o + output_tokens),
             _ => (i, o),
         })
+    }
+
+    /// Total (cache_read, cache_creation, cost) of all Usage events in `events`.
+    fn cache_and_cost(events: &[AgentEvent]) -> (u64, u64, f64) {
+        events
+            .iter()
+            .fold((0, 0, 0.0), |(r, c, cost), event| match event {
+                AgentEvent::Usage {
+                    cache_read_tokens,
+                    cache_creation_tokens,
+                    cost_usd,
+                    ..
+                } => (
+                    r + cache_read_tokens,
+                    c + cache_creation_tokens,
+                    cost + cost_usd.unwrap_or(0.0),
+                ),
+                _ => (r, c, cost),
+            })
+    }
+
+    /// A Usage event with no cache and no cost, for the common cases.
+    fn plain_usage(input_tokens: u64, output_tokens: u64) -> AgentEvent {
+        AgentEvent::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
+        }
     }
 
     const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"C:\\proj","session_id":"sess-1","tools":["Bash"],"model":"claude-sonnet-5-5"}"#;
@@ -515,6 +575,8 @@ mod tests {
     const TASK_USE: &str = r#"{"type":"assistant","message":{"id":"msg_3","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_02","name":"Task","input":{"description":"scan","prompt":"look around","subagent_type":"Explore"}}]},"session_id":"sess-1"}"#;
     const TOOL_RESULT_OK: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":"Cargo.toml\nsrc","is_error":false}]},"session_id":"sess-1"}"#;
     const TOOL_RESULT_ERR: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_03","type":"tool_result","content":[{"type":"text","text":"exit 1"}],"is_error":true}]},"session_id":"sess-1"}"#;
+    const BLOCK_A_CACHED: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
+    const BLOCK_B_CACHED: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"thinking","thinking":"b"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
     const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1400,"result":"Hi. Ready. What need?","session_id":"sess-2","total_cost_usd":0.16,"usage":{"input_tokens":2,"cache_creation_input_tokens":41978,"cache_read_input_tokens":0,"output_tokens":13}}"#;
 
     #[test]
@@ -523,10 +585,7 @@ mod tests {
             map_line(TEXT),
             vec![
                 AgentEvent::Text("Hi. Ready. What need?".into()),
-                AgentEvent::Usage {
-                    input_tokens: 2,
-                    output_tokens: 4,
-                },
+                plain_usage(2, 4),
             ]
         );
     }
@@ -537,10 +596,7 @@ mod tests {
             map_line(THINKING),
             vec![
                 AgentEvent::Thinking("plan the listing".into()),
-                AgentEvent::Usage {
-                    input_tokens: 3,
-                    output_tokens: 1,
-                },
+                plain_usage(3, 1),
             ]
         );
     }
@@ -617,25 +673,53 @@ mod tests {
     }
 
     #[test]
-    fn maps_result_usage_with_cache_tokens_as_input() {
+    fn maps_result_usage_with_cache_tokens_apart() {
         assert_eq!(
             map_line(RESULT),
             vec![AgentEvent::Usage {
-                input_tokens: 2 + 41978,
+                input_tokens: 2,
                 output_tokens: 13,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 41978,
+                cost_usd: Some(0.16),
             }]
         );
     }
 
     #[test]
+    fn result_cost_is_reported_even_after_message_usage() {
+        let mut mapper = StreamMapper::default();
+        let mut events = mapper.map_line(TEXT);
+        events.extend(mapper.map_line(RESULT));
+        // Tokens come from the message only; the result adds just the cost.
+        assert_eq!(usage_sum(&events), (2, 4));
+        assert_eq!(cache_and_cost(&events), (0, 0, 0.16));
+    }
+
+    #[test]
+    fn result_without_cost_or_usage_emits_nothing() {
+        assert!(map_line(r#"{"type":"result","subtype":"success","session_id":"s"}"#).is_empty());
+    }
+
+    #[test]
+    fn repeated_message_lines_do_not_repeat_cache_tokens() {
+        let mut mapper = StreamMapper::default();
+        let mut events = mapper.map_line(BLOCK_A_CACHED);
+        events.extend(mapper.map_line(BLOCK_B_CACHED));
+        events.extend(mapper.map_line(RESULT));
+        // The result line adds the cost only; its tokens are already counted.
+        assert_eq!(usage_sum(&events), (5, 7));
+        assert_eq!(cache_and_cost(&events), (20, 10, 0.16));
+    }
+
+    #[test]
     fn repeated_lines_of_one_message_count_usage_once() {
         // Same message.id on two content blocks, identical usage on both lines.
-        const BLOCK_A: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
-        const BLOCK_B: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"thinking","thinking":"b"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
         let mut mapper = StreamMapper::default();
-        let mut events = mapper.map_line(BLOCK_A);
-        events.extend(mapper.map_line(BLOCK_B));
-        assert_eq!(usage_sum(&events), (35, 7));
+        let mut events = mapper.map_line(BLOCK_A_CACHED);
+        events.extend(mapper.map_line(BLOCK_B_CACHED));
+        assert_eq!(usage_sum(&events), (5, 7));
+        assert_eq!(cache_and_cost(&events), (20, 10, 0.0));
         assert_eq!(
             events
                 .iter()
@@ -675,19 +759,32 @@ mod tests {
         let mut mapper = StreamMapper::default();
         let events = mapper.map_line(TEXT);
         assert_eq!(usage_sum(&events), (2, 4));
-        assert!(mapper.map_line(RESULT).is_empty());
+        // The result adds only the cost: its tokens are already counted.
+        assert_eq!(
+            mapper.map_line(RESULT),
+            vec![AgentEvent::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: Some(0.16),
+            }]
+        );
     }
 
     #[test]
-    fn cache_tokens_count_as_input() {
+    fn cache_tokens_are_reported_apart_from_input() {
         const CACHED: &str = r#"{"type":"assistant","message":{"id":"msg_5","content":[{"type":"text","text":"c"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":20,"cache_read_input_tokens":100,"output_tokens":6}}}"#;
         assert_eq!(
             map_line(CACHED),
             vec![
                 AgentEvent::Text("c".into()),
                 AgentEvent::Usage {
-                    input_tokens: 123,
+                    input_tokens: 3,
                     output_tokens: 6,
+                    cache_read_tokens: 100,
+                    cache_creation_tokens: 20,
+                    cost_usd: None,
                 },
             ]
         );
@@ -806,5 +903,30 @@ mod tests {
             .collect();
         assert_eq!(texts.len(), 1, "{texts:?}");
         assert!(!texts[0].contains("hook") && !texts[0].contains("system-reminder"));
+    }
+
+    /// The same capture: its usage is real input 2 with the cache tokens apart, and
+    /// the trimmed result line has no cost, so no cost is invented.
+    #[test]
+    fn real_stream_usage_keeps_cache_apart_and_cost_unknown() {
+        let fixture = include_str!("../../tests/fixtures/claude_stream_with_hooks.jsonl");
+        let mut mapper = StreamMapper::default();
+        let events: Vec<AgentEvent> = fixture
+            .lines()
+            .flat_map(|line| mapper.map_line(line))
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::Usage { .. }))
+                .collect::<Vec<_>>(),
+            vec![&AgentEvent::Usage {
+                input_tokens: 2,
+                output_tokens: 6,
+                cache_read_tokens: 19070,
+                cache_creation_tokens: 34265,
+                cost_usd: None,
+            }]
+        );
     }
 }

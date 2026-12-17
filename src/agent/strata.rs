@@ -135,6 +135,9 @@ pub fn events_from_chunk(chunk: &Value) -> Result<Vec<AgentEvent>, String> {
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
         });
     }
 
@@ -313,6 +316,9 @@ mod tests {
             AgentEvent::Usage {
                 input_tokens: 12,
                 output_tokens: 7,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             },
         ]
     }
@@ -390,6 +396,9 @@ mod tests {
             vec![AgentEvent::Usage {
                 input_tokens: 0,
                 output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             }]
         );
     }

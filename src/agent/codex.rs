@@ -239,6 +239,9 @@ fn map_usage(value: &Value) -> Vec<AgentEvent> {
     vec![AgentEvent::Usage {
         input_tokens: count("input_tokens"),
         output_tokens: count("output_tokens"),
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        cost_usd: None,
     }]
 }
 
@@ -430,6 +433,9 @@ mod tests {
             vec![AgentEvent::Usage {
                 input_tokens: 54938,
                 output_tokens: 79,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             }]
         );
     }

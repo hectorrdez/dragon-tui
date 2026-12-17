@@ -59,7 +59,10 @@ pub struct AgentDetail {
     pub status: Status,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    pub cost_usd: f64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    /// `None` until the CLI reports a cost; shown only when known.
+    pub cost_usd: Option<f64>,
     pub reasoning: String,
     /// Lines scrolled up from the newest reasoning line. 0 = tail-follow.
     pub reasoning_scroll: usize,
@@ -80,6 +83,8 @@ impl AgentDetail {
             status: info.status,
             input_tokens: info.input_tokens,
             output_tokens: info.output_tokens,
+            cache_read_tokens: info.cache_read_tokens,
+            cache_creation_tokens: info.cache_creation_tokens,
             cost_usd: info.cost_usd,
             reasoning: String::new(),
             reasoning_scroll: 0,
@@ -135,9 +140,19 @@ impl AgentDetail {
             AgentEvent::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                cost_usd,
             } => {
                 self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
                 self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
+                self.cache_read_tokens = self.cache_read_tokens.saturating_add(*cache_read_tokens);
+                self.cache_creation_tokens = self
+                    .cache_creation_tokens
+                    .saturating_add(*cache_creation_tokens);
+                if let Some(cost) = cost_usd {
+                    self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
+                }
             }
             AgentEvent::SubagentEnd { id } => {
                 if let Some(node) = self
@@ -307,8 +322,28 @@ pub fn fake_events() -> Vec<AgentEvent> {
         AgentEvent::Usage {
             input_tokens: 1200,
             output_tokens: 340,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
         },
     ]
+}
+
+/// `cache r N w M` when there is any cache traffic, `None` otherwise.
+pub fn cache_text(cache_read: u64, cache_creation: u64) -> Option<String> {
+    (cache_read > 0 || cache_creation > 0)
+        .then(|| format!("cache r {cache_read} w {cache_creation}"))
+}
+
+/// Token counts as one line: `in N out M`, plus the cache part when present.
+/// Cache tokens are never added to `in`.
+pub fn tokens_text(input: u64, output: u64, cache_read: u64, cache_creation: u64) -> String {
+    let mut text = format!("in {input} out {output}");
+    if let Some(cache) = cache_text(cache_read, cache_creation) {
+        text.push_str("  ");
+        text.push_str(&cache);
+    }
+    text
 }
 
 /// Draws the detail view into `area` (the whole main area).
@@ -358,10 +393,23 @@ fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
             Style::new().fg(theme::TEXT_SECONDARY),
         ),
         Line::styled(
-            format!(
-                "in {} out {}  ${:.4}",
-                detail.input_tokens, detail.output_tokens, detail.cost_usd
-            ),
+            match detail.cost_usd {
+                Some(cost) => format!(
+                    "{}  ${cost:.4}",
+                    tokens_text(
+                        detail.input_tokens,
+                        detail.output_tokens,
+                        detail.cache_read_tokens,
+                        detail.cache_creation_tokens,
+                    )
+                ),
+                None => tokens_text(
+                    detail.input_tokens,
+                    detail.output_tokens,
+                    detail.cache_read_tokens,
+                    detail.cache_creation_tokens,
+                ),
+            },
             Style::new().fg(theme::TEXT),
         ),
     ];
@@ -633,10 +681,37 @@ mod tests {
         detail.apply(&AgentEvent::Usage {
             input_tokens: 10,
             output_tokens: 4,
+            cache_read_tokens: 6,
+            cache_creation_tokens: 2,
+            cost_usd: Some(0.5),
         });
         detail.apply(&AgentEvent::Text("ignorado".into()));
         assert_eq!(detail.reasoning, "hola mundo");
         assert_eq!((detail.input_tokens, detail.output_tokens), (10, 4));
+        assert_eq!(
+            (detail.cache_read_tokens, detail.cache_creation_tokens),
+            (6, 2)
+        );
+        assert_eq!(detail.cost_usd, Some(0.5));
+    }
+
+    #[test]
+    fn cost_is_unknown_until_reported() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&AgentEvent::Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
+        });
+        assert_eq!(detail.cost_usd, None);
+    }
+
+    #[test]
+    fn tokens_text_shows_cache_only_when_present() {
+        assert_eq!(tokens_text(5, 7, 0, 0), "in 5 out 7");
+        assert_eq!(tokens_text(5, 7, 20, 10), "in 5 out 7  cache r 20 w 10");
     }
 
     #[test]

@@ -233,6 +233,9 @@ pub fn map_event(event: &Value, session_id: &str) -> Vec<AgentEvent> {
             vec![AgentEvent::Usage {
                 input_tokens: tokens["input"].as_u64().unwrap_or(0),
                 output_tokens: tokens["output"].as_u64().unwrap_or(0),
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             }]
         }
         _ => Vec::new(),
@@ -436,7 +439,10 @@ mod tests {
             map_event(&ev, SES),
             vec![AgentEvent::Usage {
                 input_tokens: 10,
-                output_tokens: 5
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             }]
         );
     }
