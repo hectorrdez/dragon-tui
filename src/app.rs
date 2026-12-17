@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::actions::{self, Action, Launcher, SavePrompt, SaveResult};
@@ -11,10 +11,11 @@ use crate::agent::event::AgentEvent;
 use crate::blocks::{self, Block, BlockState, HitTarget};
 use crate::config::AppConfig;
 use crate::enrage::EnrageState;
-use crate::enrage_viewer::PromptOutcome;
+use crate::enrage_viewer::{Content, PromptOutcome};
 use crate::harness::watcher::{HarnessEvent, HarnessWatcher};
 use crate::interact::{self, Interact};
 use crate::live::{Hub, LiveMsg};
+use crate::orchestrator;
 use crate::panels::agents::{AgentInfo, AgentsPanel};
 use crate::panels::detail::AgentDetail;
 use crate::picker::{Picker, PickerQuestion, PickerResult};
@@ -1024,6 +1025,9 @@ impl App {
         if self.on_chat_click(mouse.column, mouse.row) {
             return;
         }
+        if self.on_chat_input_click(mouse, columns) {
+            return;
+        }
         self.on_lifecycle_click(mouse, columns);
     }
 
@@ -1118,15 +1122,98 @@ impl App {
         };
     }
 
-    /// Left click in Enrage: focuses the pipeline or role panel and selects the clicked instance.
+    /// Left click on the chat input box (not in Enrage): focuses the chat and puts
+    /// the cursor on the clicked cell (feature 050). False when the click is elsewhere.
+    fn on_chat_input_click(&mut self, mouse: MouseEvent, columns: [Rect; 3]) -> bool {
+        if self.modal_open() {
+            return false;
+        }
+        let text = ui::chat_input_text(self, columns[1]);
+        if !text.contains(Position::new(mouse.column, mouse.row)) {
+            return false;
+        }
+        self.focus = Focus::Chat;
+        self.input.place_cursor_at(text, mouse.column, mouse.row);
+        true
+    }
+
+    /// Left click in Enrage (features 048 to 050). Order: a click in the text box
+    /// being typed into moves its cursor; any other click leaves typing; the
+    /// orchestrator panel focuses itself and types, as `o` does; the pipeline and
+    /// the viewer take the click as `EnrageState::click`, and the message box of a
+    /// viewer agent tab starts typing to that agent. A spawn prompt ignores clicks
+    /// (confirm and dialog never reach here, see `on_mouse`).
     fn on_enrage_click(&mut self, mouse: MouseEvent, columns: [Rect; 3]) {
         if self.interact.prompt.is_some() {
             return;
         }
+        let point = Position::new(mouse.column, mouse.row);
+        if self.interact.typing {
+            if self.place_typing_cursor(columns, mouse) {
+                return;
+            }
+            self.interact.stop_typing();
+        }
         let Some(state) = self.enrage.as_mut() else {
             return;
         };
-        state.click(enrage_view(columns), mouse.column, mouse.row);
+        if orchestrator_panel(columns).contains(point) {
+            let outcome = self.interact.type_to_orchestrator(state);
+            if let Some(notice) = outcome.notice {
+                self.notice = Some(notice);
+            }
+            self.place_typing_cursor(columns, mouse);
+            return;
+        }
+        if !state.click(enrage_view(columns), mouse.column, mouse.row) {
+            return;
+        }
+        let agent_box = self
+            .viewer_agent_box(columns)
+            .filter(|(_, text)| text.contains(point));
+        if let Some((id, _)) = agent_box {
+            self.interact.start_typing(Some(id));
+            self.place_typing_cursor(columns, mouse);
+        }
+    }
+
+    /// Moves the cursor of the text being typed into to the clicked cell when the
+    /// click is inside its box. False when there is no such box under the cursor.
+    fn place_typing_cursor(&mut self, columns: [Rect; 3], mouse: MouseEvent) -> bool {
+        let point = Position::new(mouse.column, mouse.row);
+        match self.typing_box(columns) {
+            Some(text) if text.contains(point) => {
+                self.interact
+                    .input
+                    .place_cursor_at(text, mouse.column, mouse.row);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Text box of the message being typed to: the orchestrator line when typing
+    /// to the orchestrator, else the message box of the viewer's agent tab.
+    fn typing_box(&self, columns: [Rect; 3]) -> Option<Rect> {
+        let target = self.interact.typing_target()?;
+        if self.interact.orchestrator_id().as_deref() == Some(target) {
+            return Some(orchestrator::panel_input_text(orchestrator_panel(columns)));
+        }
+        self.viewer_agent_box(columns)
+            .filter(|(id, _)| id == target)
+            .map(|(_, text)| text)
+    }
+
+    /// Agent of the viewer's active tab and the text box of its message box, when
+    /// the tab shows an agent session.
+    fn viewer_agent_box(&self, columns: [Rect; 3]) -> Option<(String, Rect)> {
+        let state = self.enrage.as_ref()?;
+        let [_, _, viewer] = crate::enrage::areas(enrage_view(columns));
+        let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
+        match &state.viewer.active_tab()?.content {
+            Content::Agent(id) => Some((id.clone(), interact::session_input_text(content))),
+            Content::File(_) => None,
+        }
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
@@ -2120,6 +2207,189 @@ mod tests {
         turn(&mut app, true, viewer.x + 1, viewer.y + 1);
         assert_eq!(offset(&app), 0, "wheel elsewhere does not move the panel");
         assert_eq!(app.scroll, 0, "chat untouched");
+    }
+
+    /// Left click at (`x`, `y`) on the screen of the wheel tests.
+    fn left_click(app: &mut App, x: u16, y: u16) {
+        app.on_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            wheel_screen(),
+        );
+    }
+
+    /// Three pending features: one pipeline column holds all of them.
+    const PIPELINE_CARDS: &str = "id|slug|state|role|commit|commit_url\n\
+        001|alfa|PENDING|backend||\n\
+        002|bravo|PENDING|backend||\n\
+        003|charlie|PENDING|frontend||\n";
+
+    /// Enrage over `history` with one instance spawned per role in `roles`.
+    fn enrage_app_with(
+        tag: &str,
+        history: &str,
+        roles: Vec<crate::roles::Role>,
+    ) -> (App, FakeHarness) {
+        let fx = FakeHarness::new(tag, history);
+        let mut app = enrage_app(tag, &fx);
+        for role in roles {
+            app.interact.spawn(role, "claude", "haiku").unwrap();
+        }
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
+        app.enrage_active = true;
+        (app, fx)
+    }
+
+    /// Pipeline, viewer and orchestrator-panel areas of the wheel screen.
+    fn enrage_areas() -> (Rect, Rect, Rect) {
+        let (columns, _) = ui::layout(wheel_screen());
+        let [_, pipeline, viewer] = crate::enrage::areas(enrage_view(columns));
+        (pipeline, viewer, orchestrator_panel(columns))
+    }
+
+    #[test]
+    fn click_selects_pipeline_column_and_card() {
+        let (mut app, _fx) = enrage_app_with("click-pipe", PIPELINE_CARDS, vec![]);
+        let (pipeline, _, _) = enrage_areas();
+        let cols = crate::pipeline::column_areas(pipeline);
+
+        // Header of an empty column: only the column changes.
+        left_click(&mut app, cols[2].x + 2, cols[2].y + 1);
+        let state = app.enrage.as_ref().unwrap();
+        assert_eq!(state.view.cursor.column, 2);
+        assert!(!state.viewer_focus);
+        assert_eq!(state.focus, 0);
+
+        // The second card (its rows are 4 tall, below the header) of the column with three.
+        let column = state
+            .view
+            .columns
+            .iter()
+            .position(|c| c.len() >= 2)
+            .unwrap();
+        let card_top = cols[column].y + 2;
+        left_click(&mut app, cols[column].x + 2, card_top + 4 + 1);
+        let state = app.enrage.as_ref().unwrap();
+        assert_eq!(state.view.cursor.column, column);
+        assert_eq!(state.view.cursor.rows[column], 1);
+        assert_eq!(state.selected_card_id().as_deref(), Some("002"));
+    }
+
+    #[test]
+    fn click_on_orchestrator_panel_focuses_it_and_types() {
+        let (mut app, _fx) = enrage_app_with(
+            "click-orch",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Orquestador],
+        );
+        let (_, _, panel) = enrage_areas();
+        left_click(&mut app, panel.x + 3, panel.y + 1);
+
+        let orch = app.interact.orchestrator_id();
+        assert!(orch.is_some());
+        assert!(app.interact.typing);
+        assert_eq!(app.interact.typing_target(), orch.as_deref());
+        let state = app.enrage.as_ref().unwrap();
+        assert_eq!(state.selected_instance_id(), orch, "same as pressing o");
+        assert!(!state.viewer_focus);
+    }
+
+    #[test]
+    fn click_on_orchestrator_panel_without_orchestrator_only_warns() {
+        let (mut app, _fx) = enrage_app_with("click-orch-none", PIPELINE_CARDS, vec![]);
+        let (_, _, panel) = enrage_areas();
+        left_click(&mut app, panel.x + 3, panel.y + 1);
+        assert!(!app.interact.typing);
+        assert_eq!(app.notice.as_deref(), Some("no hay orquestador"));
+    }
+
+    #[test]
+    fn click_in_typing_line_moves_cursor_and_outside_leaves_typing() {
+        let (mut app, _fx) = enrage_app_with(
+            "click-typing",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Orquestador],
+        );
+        let (pipeline, _, panel) = enrage_areas();
+        left_click(&mut app, panel.x + 3, panel.y + 1);
+        app.interact.input.set("uno dos");
+
+        let line = crate::orchestrator::panel_input_text(panel);
+        left_click(&mut app, line.x + 1, line.y);
+        assert!(app.interact.typing, "a click inside keeps typing");
+        assert_eq!(app.interact.input.cursor(), 1);
+        assert_eq!(app.interact.input.as_str(), "uno dos", "text untouched");
+
+        // Outside the box: typing ends and the click is applied to the pipeline.
+        let cols = crate::pipeline::column_areas(pipeline);
+        left_click(&mut app, cols[0].x + 2, cols[0].y + 1);
+        assert!(!app.interact.typing);
+        let state = app.enrage.as_ref().unwrap();
+        assert_eq!(state.view.cursor.column, 0);
+        assert!(!state.viewer_focus);
+    }
+
+    #[test]
+    fn click_in_agent_message_box_types_to_that_agent() {
+        let (mut app, _fx) = enrage_app_with(
+            "click-agent",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Programador],
+        );
+        app.enrage.as_mut().unwrap().open_instance("programador-1");
+        app.enrage.as_mut().unwrap().focus_viewer();
+        let (_, viewer, _) = enrage_areas();
+        let [_, content, _] =
+            crate::enrage_viewer::parts(&app.enrage.as_ref().unwrap().viewer, viewer);
+        let text = crate::interact::session_input_text(content);
+        app.interact.input.set("hola");
+
+        left_click(&mut app, text.x + 2, text.y);
+        assert!(app.interact.typing);
+        assert_eq!(app.interact.typing_target(), Some("programador-1"));
+        assert_eq!(app.interact.input.cursor(), 2);
+    }
+
+    #[test]
+    fn click_while_spawn_prompt_is_open_is_ignored() {
+        let (mut app, _fx) = enrage_app_with("click-prompt", PIPELINE_CARDS, vec![]);
+        app.on_key(key(KeyCode::Char('n')));
+        assert!(app.interact.prompt.is_some(), "n opens the prompt");
+        let (pipeline, _, _) = enrage_areas();
+        let cols = crate::pipeline::column_areas(pipeline);
+        left_click(&mut app, cols[2].x + 2, cols[2].y + 1);
+        assert_eq!(app.enrage.as_ref().unwrap().view.cursor.column, 0);
+    }
+
+    #[test]
+    fn click_with_confirm_open_is_ignored() {
+        let (mut app, _fx) = enrage_app_with("click-confirm", PIPELINE_CARDS, vec![]);
+        app.confirm = Some(crate::confirm::ConfirmModal::new(
+            crate::confirm::ConfirmAction::DeleteAgent("x".into()),
+            "Borrar",
+            "¿seguro?",
+        ));
+        let (pipeline, _, _) = enrage_areas();
+        let cols = crate::pipeline::column_areas(pipeline);
+        left_click(&mut app, cols[2].x + 2, cols[2].y + 1);
+        assert_eq!(app.enrage.as_ref().unwrap().view.cursor.column, 0);
+        assert!(app.confirm.is_some());
+    }
+
+    #[test]
+    fn click_in_chat_input_focuses_chat_and_places_cursor() {
+        let mut app = App::new();
+        app.focus = Focus::Agents;
+        app.input.set("hola mundo");
+        let (columns, _) = ui::layout(wheel_screen());
+        let text = ui::chat_input_text(&app, columns[1]);
+        left_click(&mut app, text.x + 4, text.y);
+        assert_eq!(app.focus, Focus::Chat);
+        assert_eq!(app.input.cursor(), 4);
     }
 
     use crate::agent::adapter::{AgentAdapter, FakeAdapter};

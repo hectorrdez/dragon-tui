@@ -327,6 +327,19 @@ fn tab_label(tab: &Tab) -> String {
     format!(" {} ", tab.title)
 }
 
+/// Tabs row, content and open-path prompt rows of the viewer drawn in `area`
+/// (inside its border). Shared by `render` and the mouse hit test.
+pub(crate) fn parts(viewer: &EnrageViewer, area: Rect) -> [Rect; 3] {
+    let inner = theme::panel_block(Line::default(), false).inner(area);
+    let prompt_rows = u16::from(viewer.prompting() && inner.height > 2);
+    Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(prompt_rows),
+    ])
+    .areas(inner)
+}
+
 /// Draws the viewer panel (tabs row + content) into `area`.
 pub fn render(
     frame: &mut Frame,
@@ -344,13 +357,7 @@ pub fn render(
     if inner.height == 0 {
         return;
     }
-    let prompt_rows = u16::from(viewer.prompting() && inner.height > 2);
-    let [tabs_area, content, prompt_area] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(prompt_rows),
-    ])
-    .areas(inner);
+    let [tabs_area, content, prompt_area] = parts(viewer, area);
 
     let mut spans: Vec<Span> = Vec::new();
     for (index, tab) in viewer.tabs.iter().enumerate() {

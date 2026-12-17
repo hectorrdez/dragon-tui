@@ -21,6 +21,8 @@ pub struct TextInput {
     cursor: usize,
     /// Width of the last render. Up and Down move by visual rows of this width.
     width: Cell<usize>,
+    /// First visual row shown by the last render; a mouse click maps to what is drawn.
+    top: Cell<usize>,
 }
 
 impl TextInput {
@@ -134,12 +136,24 @@ impl TextInput {
 
     /// Places the cursor at a cell (`col`, `row`) of the text laid out at `width`,
     /// as a mouse click on the input would.
-    #[allow(dead_code)] // mouse placement of the cursor is not wired yet
     pub fn set_cursor_from_cell(&mut self, col: usize, row: usize, width: usize) {
         let rows = self.rows(width);
         let row = row.min(rows.len() - 1);
         let wrapped = is_wrapped(&rows, row);
         self.cursor = index_at(&self.text, &rows[row], col, wrapped);
+    }
+
+    /// Mouse click at screen cell (`x`, `y`) on the box `area` the text was last
+    /// drawn in. Uses the scroll of that render, so the cell is the one the user
+    /// sees. Cells outside the box are clamped to its edges.
+    pub fn place_cursor_at(&mut self, area: Rect, x: u16, y: u16) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let width = area.width as usize;
+        let col = usize::from(x.saturating_sub(area.x));
+        let row = self.top.get() + usize::from(y.saturating_sub(area.y));
+        self.set_cursor_from_cell(col, row, width);
     }
 
     /// Visual rows of the text at `width` columns, as byte ranges into the text.
@@ -166,6 +180,7 @@ impl TextInput {
         let rows = self.rows(area.width as usize);
         let (row, col) = self.locate(&rows);
         let top = (row + 1).saturating_sub(area.height as usize);
+        self.top.set(top);
         if !self.text.is_empty() {
             let lines: Vec<Line> = rows
                 .iter()
@@ -417,6 +432,43 @@ mod tests {
         assert_eq!(input.cursor(), 4);
         input.set_cursor_from_cell(9, 0, 10);
         assert_eq!(input.cursor(), 2);
+    }
+
+    #[test]
+    fn click_on_the_box_follows_the_scroll_of_render() {
+        // Width 5 gives rows "aa ", "bb ", "cc ", "dd ee"; a 3-row box with the
+        // cursor at the end scrolls to show rows 1..=3.
+        let mut input = at("aa bb cc dd ee", 14);
+        let area = Rect::new(4, 2, 5, 3);
+        assert_eq!(input.rows(5).len(), 4);
+        let mut terminal = Terminal::new(TestBackend::new(12, 6)).unwrap();
+        terminal
+            .draw(|frame| input.render(frame, area, Style::new(), true))
+            .unwrap();
+        input.place_cursor_at(area, 4, 2);
+        assert_eq!(input.cursor(), 3, "first visible row is \"bb \"");
+        input.place_cursor_at(area, 5, 3);
+        assert_eq!(input.cursor(), 7, "second column of \"cc \"");
+        input.place_cursor_at(area, 40, 40);
+        assert_eq!(
+            input.cursor(),
+            14,
+            "outside the box clamps to the last row end"
+        );
+    }
+
+    #[test]
+    fn click_places_cursor_where_render_draws_it() {
+        let mut input = at("uno dos tres cuatro cinco seis siete", 35);
+        let area = Rect::new(0, 0, 10, 2);
+        let mut terminal = Terminal::new(TestBackend::new(10, 2)).unwrap();
+        terminal
+            .draw(|frame| input.render(frame, area, Style::new(), true))
+            .unwrap();
+        let drawn = terminal.backend_mut().get_cursor_position().unwrap();
+        let before = input.cursor();
+        input.place_cursor_at(area, drawn.x, drawn.y);
+        assert_eq!(input.cursor(), before, "clicking the drawn cursor keeps it");
     }
 
     #[test]

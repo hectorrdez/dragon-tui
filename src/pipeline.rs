@@ -164,10 +164,68 @@ fn state_color(state: FeatureState) -> Color {
     }
 }
 
+/// Rectangles of the four columns in `area`. Shared by `render` and by the
+/// mouse hit test (`hit`), so a click lands on the cell that is drawn.
+pub(crate) fn column_areas(area: Rect) -> [Rect; STAGE_COUNT] {
+    Layout::horizontal([Constraint::Ratio(1, STAGE_COUNT as u32); STAGE_COUNT]).areas(area)
+}
+
+/// Header line and card body of a column drawn in `area`.
+fn column_parts(area: Rect) -> (Rect, Rect) {
+    let inner = theme::panel_block(Line::default(), false).inner(area);
+    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    (header, body)
+}
+
+/// Cards drawn in `body` for a column of `len` cards with row `selected`
+/// selected: the index of each card and its rectangle. The column scrolls just
+/// enough to keep the selected card on screen.
+fn card_slots(body: Rect, len: usize, selected: usize) -> Vec<(usize, Rect)> {
+    let visible = (body.height / CARD_HEIGHT) as usize;
+    if visible == 0 {
+        return Vec::new();
+    }
+    let offset = (selected + 1).saturating_sub(visible);
+    (offset..len)
+        .take(visible)
+        .enumerate()
+        .map(|(slot, index)| {
+            let rect = Rect::new(
+                body.x,
+                body.y + slot as u16 * CARD_HEIGHT,
+                body.width,
+                CARD_HEIGHT,
+            );
+            (index, rect)
+        })
+        .collect()
+}
+
+/// What a click on the pipeline hit: a column, and the card row when the click
+/// was on a card (not on the empty space or the header of its column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineHit {
+    pub column: usize,
+    pub card: Option<usize>,
+}
+
+/// Column and card at screen cell (`x`, `y`) of the pipeline drawn in `area`.
+/// None when the cell is outside the four columns.
+pub fn hit(area: Rect, view: &PipelineView, x: u16, y: u16) -> Option<PipelineHit> {
+    let point = ratatui::layout::Position::new(x, y);
+    let columns = column_areas(area);
+    let column = columns.iter().position(|rect| rect.contains(point))?;
+    let (_, body) = column_parts(columns[column]);
+    let card = card_slots(body, view.columns[column].len(), view.cursor.rows[column])
+        .into_iter()
+        .find(|(_, rect)| rect.contains(point))
+        .map(|(index, _)| index);
+    Some(PipelineHit { column, card })
+}
+
 /// Draws the four columns into `area`.
 pub fn render(frame: &mut Frame, area: Rect, view: &PipelineView) {
-    let areas: [Rect; STAGE_COUNT] =
-        Layout::horizontal([Constraint::Ratio(1, STAGE_COUNT as u32); STAGE_COUNT]).areas(area);
+    let areas = column_areas(area);
     for stage in Stage::ALL {
         let index = stage.index();
         render_column(
@@ -190,11 +248,9 @@ fn render_column(
     selected: usize,
 ) {
     let title = theme::panel_title(stage.icon(), stage.title(), Some(cards.len()), focused);
-    let block = theme::panel_block(title, focused);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    frame.render_widget(theme::panel_block(title, focused), area);
 
-    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let (header, body) = column_parts(area);
     let count = cards.len();
     let noun = if count == 1 { "feature" } else { "features" };
     frame.render_widget(
@@ -202,26 +258,8 @@ fn render_column(
         header,
     );
 
-    let visible = (body.height / CARD_HEIGHT) as usize;
-    if visible == 0 {
-        return;
-    }
-    // Scroll just enough to keep the selected card on screen.
-    let offset = (selected + 1).saturating_sub(visible);
-    for (slot, (index, card)) in cards
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(visible)
-        .enumerate()
-    {
-        let rect = Rect::new(
-            body.x,
-            body.y + slot as u16 * CARD_HEIGHT,
-            body.width,
-            CARD_HEIGHT,
-        );
-        render_card(frame, rect, card, focused && index == selected);
+    for (index, rect) in card_slots(body, count, selected) {
+        render_card(frame, rect, &cards[index], focused && index == selected);
     }
 }
 

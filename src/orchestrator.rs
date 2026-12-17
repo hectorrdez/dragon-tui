@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use serde::Deserialize;
 use serde_json::Value;
@@ -692,11 +692,8 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
         title.spans.push(Span::raw(" "));
         title.spans.push(theme::yolo_badge());
     }
-    let block = theme::panel_block(title, focused);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let [chat_area, input_area] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    frame.render_widget(theme::panel_block(title, focused), area);
+    let [chat_area, input_area] = panel_parts(area);
 
     let lines = interact::chat_lines(it.orchestrator_chat().map_or(&[], Vec::as_slice), true);
     // Keeps the clamped offset, so the next wheel step starts from what is shown.
@@ -708,8 +705,7 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
     ));
     let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
     if typing_here {
-        let [prefix, text_area] =
-            Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(input_area);
+        let [prefix, text_area] = typing_row(input_area);
         frame.render_widget(Paragraph::new("> "), prefix);
         it.input
             .render(frame, text_area, Style::new().fg(theme::TEXT), true);
@@ -720,6 +716,24 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
             "o para escribir al orquestador".to_string(),
         );
     }
+}
+
+/// Transcript and input row of the orchestrator panel drawn in `area`. Shared by
+/// `render_panel` and the mouse hit test.
+pub(crate) fn panel_parts(area: Rect) -> [Rect; 2] {
+    let inner = theme::panel_block(Line::default(), false).inner(area);
+    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner)
+}
+
+/// Prefix "> " and text box of the typing row `input_area`.
+fn typing_row(input_area: Rect) -> [Rect; 2] {
+    Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(input_area)
+}
+
+/// Text box of the orchestrator's typing row in the panel drawn in `area`.
+pub(crate) fn panel_input_text(area: Rect) -> Rect {
+    let [_, input_area] = panel_parts(area);
+    typing_row(input_area)[1]
 }
 
 #[cfg(test)]

@@ -601,20 +601,7 @@ impl Interact {
                 }
                 None => KeyOutcome::notice("sin instancia seleccionada"),
             },
-            KeyCode::Char('o') if self.bound_orchestrator() => {
-                // The conversation has no role panel: type straight to it.
-                self.typing = true;
-                self.typing_for = self.orchestrator_id();
-                KeyOutcome::done()
-            }
-            KeyCode::Char('o') => match self.orchestrator_id() {
-                Some(id) if enrage.focus_role(Role::Orquestador) => {
-                    self.typing = true;
-                    self.typing_for = Some(id);
-                    KeyOutcome::done()
-                }
-                _ => KeyOutcome::notice("no hay orquestador"),
-            },
+            KeyCode::Char('o') => self.type_to_orchestrator(enrage),
             KeyCode::Char('r') => match selected.or_else(|| self.stopped_orchestrator()) {
                 Some(id) => KeyOutcome::from(self.resume(&id)),
                 None => KeyOutcome::default(),
@@ -635,6 +622,36 @@ impl Interact {
                 _ => KeyOutcome::default(),
             },
             _ => KeyOutcome::default(),
+        }
+    }
+
+    /// Starts typing to `id` (None: no target, the keys go nowhere useful).
+    pub fn start_typing(&mut self, id: Option<String>) {
+        self.typing = true;
+        self.typing_for = id;
+    }
+
+    /// Leaves typing mode; the line typed so far stays in the input.
+    pub fn stop_typing(&mut self) {
+        self.typing = false;
+        self.typing_for = None;
+    }
+
+    /// Types to the orchestrator, as `o` does: a bound conversation takes the
+    /// keys straight away, else its role panel gets the focus. Notice when there
+    /// is no orchestrator.
+    pub fn type_to_orchestrator(&mut self, enrage: &mut EnrageState) -> KeyOutcome {
+        if self.bound_orchestrator() {
+            // The conversation has no role panel: type straight to it.
+            self.start_typing(self.orchestrator_id());
+            return KeyOutcome::done();
+        }
+        match self.orchestrator_id() {
+            Some(id) if enrage.focus_role(Role::Orquestador) => {
+                self.start_typing(Some(id));
+                KeyOutcome::done()
+            }
+            _ => KeyOutcome::notice("no hay orquestador"),
         }
     }
 
@@ -760,14 +777,26 @@ pub fn split_main(main: Rect) -> (Rect, Rect) {
     (left, right)
 }
 
-/// Session view of instance `id`: agent detail on top, transcript and input below.
-pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &str) {
-    let [top, chat_area, input_area] = Layout::vertical([
+/// Detail, transcript and message box of a session view drawn in `area`.
+/// Shared by `render_session` and the mouse hit test.
+pub(crate) fn session_areas(area: Rect) -> [Rect; 3] {
+    Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(8),
         Constraint::Length(3),
     ])
-    .areas(area);
+    .areas(area)
+}
+
+/// Text box inside the message box of a session view drawn in `area`.
+pub(crate) fn session_input_text(area: Rect) -> Rect {
+    let [_, _, input_area] = session_areas(area);
+    theme::panel_block(Line::default(), false).inner(input_area)
+}
+
+/// Session view of instance `id`: agent detail on top, transcript and input below.
+pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &str) {
+    let [top, chat_area, input_area] = session_areas(area);
     if let Some(view) = interact.details.get(id) {
         detail::render(frame, top, view);
     }

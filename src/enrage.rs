@@ -273,13 +273,20 @@ impl EnrageState {
     }
 
     /// Left click at (`col`, `row`) inside the Enrage view drawn in `area`:
-    /// focuses the pipeline or the viewer and, on a viewer tab, selects it.
-    /// Returns true when something was hit.
+    /// on a pipeline column selects it, on a card selects the card too, and
+    /// focuses the pipeline; in the viewer it focuses the viewer and, on a
+    /// viewer tab, selects it. Returns true when something was hit.
     pub fn click(&mut self, area: Rect, col: u16, row: u16) -> bool {
         let [_, pipeline_area, viewer_area] = areas(area);
         let point = ratatui::layout::Position::new(col, row);
         if pipeline_area.contains(point) {
             self.focus_pipeline();
+            if let Some(hit) = pipeline::hit(pipeline_area, &self.view, col, row) {
+                self.view.select_column(hit.column);
+                if let Some(card) = hit.card {
+                    self.view.cursor.rows[hit.column] = card;
+                }
+            }
             return true;
         }
         if viewer_area.contains(point) {

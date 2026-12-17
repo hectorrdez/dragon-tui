@@ -301,16 +301,27 @@ fn chat_title(app: &App, focused: bool) -> Line<'static> {
     }
 }
 
-fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
-    let block = theme::panel_block(chat_title(app, focused), focused);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
+/// Messages area and input box (border included) of the chat column `area`.
+/// Shared by `render_chat` and the mouse hit test (feature 050).
+pub fn chat_split(app: &App, area: Rect) -> [Rect; 2] {
+    let inner = theme::panel_block(Line::default(), false).inner(area);
     // The input box has borders, so its text is 2 columns narrower.
     let input_rows = app.input.rows(inner.width.saturating_sub(2) as usize).len();
     let input_lines = input_rows.clamp(1, INPUT_MAX_LINES) as u16;
-    let [messages_area, input_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(input_lines + 2)]).areas(inner);
+    Layout::vertical([Constraint::Min(0), Constraint::Length(input_lines + 2)]).areas(inner)
+}
+
+/// Text box of the chat input inside the chat column `area`.
+pub fn chat_input_text(app: &App, area: Rect) -> Rect {
+    let [_, input_box] = chat_split(app, area);
+    Block::bordered().inner(input_box)
+}
+
+fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
+    let block = theme::panel_block(chat_title(app, focused), focused);
+    frame.render_widget(block, area);
+
+    let [messages_area, input_area] = chat_split(app, area);
 
     if show_welcome(app) {
         render_welcome(frame, messages_area, app);
