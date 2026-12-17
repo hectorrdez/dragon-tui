@@ -15,10 +15,14 @@ Es un proyecto personal en fase alfa para Windows 11.
 - Layout de tres columnas: conversaciones, chat y agentes en ejecución.
 - Sesiones persistentes y reanudables, guardadas como JSONL.
 - Adaptadores para Strata (local, HTTP), Claude Code, Codex, Pi y Opencode.
-- Panel de agentes en vivo con estado (en ejecución, inactivo, error) y contadores.
-- Vista de detalle de un agente: razonamiento, herramientas (colapsables) y árbol de subagentes.
+- Panel de agentes en vivo con estado y contadores. El coste y la caché solo se muestran cuando el CLI los informa.
+- Vista de detalle de un agente: razonamiento, herramientas (bloques plegables) y árbol de subagentes.
+- Bloques plegables para razonamiento, herramientas y resultados, en el chat y en el orquestador.
+- Selector de preguntas cuando el agente pide una decisión (estado `ESPERANDO`).
+- Barra de uso (5 h y 7 d) de Claude Code y Codex, cuando hay datos locales.
+- Edición de texto con cursor completo (flechas, Inicio/Fin, borrado por palabra) y ratón (clic y rueda).
 - Diálogo "Nueva conversación" para elegir agente, modelo, directorio y título.
-- Pantalla de Ajustes que comprueba qué adaptadores están instalados o conectados.
+- Pantalla de Ajustes que comprueba qué adaptadores están instalados o conectados y permite configurar el orquestador.
 - Modo Enrage: pipeline de features y paneles por rol, con instancias de agente que se lanzan, interrumpen, reanudan y asignan a tarjetas del pipeline.
 - Tema oscuro con acento naranja/rojo.
 
@@ -42,8 +46,9 @@ pub trait AgentAdapter: Send {
 - `Thinking(String)`: razonamiento del agente.
 - `Text(String)`: texto de respuesta.
 - `ToolCall { id, name, args }` y `ToolResult { id, output, is_error }`: uso de herramientas.
-- `Usage { input_tokens, output_tokens }`: consumo de tokens.
-- `SubagentSpawn { id, parent_id, name }`: creación de subagentes.
+- `Usage { input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd }`: consumo. Los tokens de entrada no incluyen la caché; la caché y el coste valen 0 o `None` cuando el CLI no los informa.
+- `SubagentSpawn { id, parent_id, name }` y `SubagentEnd { id }`: creación y fin de subagentes.
+- `Question { id, header, question, options, multi_select }`: pregunta estructurada con opciones (`AskUserQuestion` de Claude Code, `question` de Opencode).
 
 Cada adaptador traduce el formato de su agente a estos eventos. La interfaz no conoce los detalles de ningún CLI.
 
@@ -80,19 +85,26 @@ La pantalla principal tiene tres columnas (`src/ui.rs`), con proporciones 22 % /
 
 1. **Conversaciones**: sesiones guardadas, de la más reciente a la más antigua.
 2. **Chat**: mensajes de la conversación activa y caja de entrada.
-3. **Agentes**: agentes que están ejecutándose, con su estado y contadores.
+3. **Agentes**: agentes que están ejecutándose, con su estado y contadores. Un agente que espera tu respuesta aparece como `ESPERANDO`.
 
-Una barra inferior muestra las teclas disponibles en cada momento.
+La barra inferior muestra las teclas disponibles en cada momento y, si cabe, la barra de uso cuando hay datos:
+
+- **Claude Code**: lee `~/.claude/usage.json`, que escribe la captura de la statusline del skill `usage-budget` (`five_hour` / `seven_day`, con `pct` y `resets_at`).
+- **Codex**: lee el último rollout de `~/.codex/sessions` (`rate_limits`: `primary` = 5 h, `secondary` = 7 d).
+
+La lectura es local, sin red. Sin datos, no se muestra la barra.
+
+Cuando un agente hace una pregunta estructurada, aparece un selector en el chat: `Arriba`/`Abajo` o `j`/`k` mueven, `1`-`9` eligen por número (en selección simple, eligen y confirman), `Espacio` marca opciones (solo en selección múltiple), `Enter` confirma y `Esc` cancela. La opción *Otro* permite escribir una respuesta libre (`Esc` vuelve a la lista). La respuesta se envía al agente como siguiente mensaje.
 
 ### Detalle de agente
 
-Al abrir un agente del panel (Enter), su vista ocupa las tres columnas y muestra: cabecera (agente, modelo, estado, tokens y coste), la sección de razonamiento, la lista de herramientas (expandibles) y el árbol de subagentes.
+Al abrir un agente del panel (Enter), su vista ocupa las tres columnas y muestra: cabecera (agente, modelo, estado, tokens y coste), la sección de razonamiento, la lista de herramientas (expandibles) y el árbol de subagentes. Los tokens incluyen la caché solo si hay caché; el coste aparece solo si el CLI lo informa.
 
 ### Modo Enrage
 
 Enrage (`src/enrage.rs`) reemplaza el área principal por tres zonas (más el chat del orquestador a la derecha):
 
-- **Pipeline** (arriba): las features de un flujo de trabajo en cuatro columnas, *Refinar*, *Implementar*, *Testear* y *Desplegar*, con el estado de cada tarjeta.
+- **Pipeline** (arriba): las features de un flujo de trabajo en cuatro columnas, *Refinar*, *Implementar*, *Testear* y *Desplegar*, con el estado de cada tarjeta. El código sabe asignar a cada tarjeta una etapa de Kanban, pero todavía no hay de dónde leerla: hoy la columna depende solo del estado de la feature.
 - **Visor** (abajo, `src/enrage_viewer.rs`): barra de tabs donde cada tab es la sesión en vivo de un agente (detalle, transcripción y entrada de texto) o un archivo de solo lectura (números de línea, scroll, límite de 1 MB con aviso, binarios rechazados, solo rutas dentro del proyecto). El orquestador no se duplica en el visor.
 - **Resumen por rol** (cabecera): una línea compacta con las instancias vivas por rol (*Refinador*, *Programador*, *Tester*, *Desplegador*); el Orquestador es único y los demás admiten varias instancias.
 
@@ -182,9 +194,19 @@ Para compilar sin ejecutar: `cargo build --release`. El binario queda en `target
 
 Ejecuta la app desde el directorio donde quieras que trabajen los agentes: el modo Enrage se activa según ese directorio.
 
+## Variables de entorno
+
+| Variable | Efecto |
+|---|---|
+| `DRAGON_ASCII=1` | Iconos en ASCII, para terminales sin los símbolos por defecto. |
+| `DRAGON_EDITOR` | Comando para abrir archivos (por ejemplo `code -r`). Sin valor, se usa la asociación del sistema. |
+| `DRAGON_PERMISSION_MODE` | Fuerza el modo de permisos de todos los agentes: `default`, `accept_edits`, `plan` o `yolo`. Prevalece sobre Ajustes y el orquestador. Si el agente no soporta el modo, usa `default`. |
+| `DRAGON_REDUCED_MOTION=1` | Sin animación de transición al entrar o salir de Enrage. Equivale a la opción "Reducir animacion" de Ajustes, y la fuerza. |
+| `DRAGON_IMAGES=1` | Muestra las miniaturas de Stitch como imagen, si el terminal lo soporta. Sin esta variable se usa el recuadro de texto. |
+
 ## Atajos de teclado
 
-Verificados contra `src/app.rs`, `src/interact.rs`, `src/dialog.rs`, `src/panels/` y `src/settings.rs`.
+Verificados contra `src/app.rs`, `src/app/lifecycle.rs`, `src/interact.rs`, `src/dialog.rs`, `src/picker.rs`, `src/blocks.rs`, `src/panels/` y `src/settings.rs`.
 
 ### Global
 
@@ -195,9 +217,8 @@ Verificados contra `src/app.rs`, `src/interact.rs`, `src/dialog.rs`, `src/panels
 | `Tab` / `Shift+Tab` | Cambiar el foco entre Conversaciones, Chat y Agentes. |
 | `F2` | Abrir o cerrar Ajustes. |
 | `Ctrl+N` | Abrir el diálogo "Nueva conversación". |
-| `Ctrl+J` / `Ctrl+K` | Con el selector de skills abierto, mover la selección abajo / arriba. Las letras sin Ctrl filtran la lista. |
-| `Ctrl+E` | Activar o desactivar Enrage (solo si hay un flujo de features en el directorio). |
-| `E` | Igual que `Ctrl+E`, pero solo cuando el foco no está en el chat. Dentro del chat, `E` escribe la letra. |
+| `Ctrl+E` | Activar o desactivar Enrage (solo si hay un flujo de features en el directorio). Al activarlo, la conversación activa se enlaza como orquestador; sin conversación activa, se crea la instancia Orquestador. |
+| `E` | Igual que `Ctrl+E` cuando el foco no está en el chat. Dentro del chat, `E` escribe la letra. Con Enrage activo, `E` también lo desactiva. |
 
 ### Conversaciones (foco en la columna izquierda)
 
@@ -206,6 +227,11 @@ Verificados contra `src/app.rs`, `src/interact.rs`, `src/dialog.rs`, `src/panels
 | `Arriba` / `k` | Conversación anterior. |
 | `Abajo` / `j` | Conversación siguiente. |
 | `Enter` | Abrir la conversación seleccionada. |
+| `x` / `Supr` | Cerrar la conversación seleccionada: para su agente y conserva el historial. Enviar un mensaje la reabre. |
+| `D` | Borrar la conversación seleccionada (historial incluido), previa confirmación. |
+| `Ctrl+W` | Cerrar la conversación seleccionada (o la activa), desde cualquier columna. |
+| `Ctrl+D` | Borrar la conversación seleccionada (o la activa), previa confirmación. |
+| Clic en el ✕ de la fila | Pide confirmación para borrar esa conversación. |
 
 ### Chat (foco en el chat)
 
@@ -214,8 +240,17 @@ Verificados contra `src/app.rs`, `src/interact.rs`, `src/dialog.rs`, `src/panels
 | Letras, números, símbolos | Escribir en la caja de entrada. |
 | `Enter` | Enviar el mensaje. |
 | `Shift+Enter` / `Alt+Enter` | Nueva línea en la entrada. |
-| `Backspace` | Borrar el último carácter. |
+| `Izquierda` / `Derecha` | Mover el cursor un carácter. |
+| `Ctrl+Izquierda` / `Ctrl+Derecha` (o `Alt`) | Mover el cursor una palabra. |
+| `Inicio` / `Fin` | Ir al inicio o al final de la línea. |
+| `Arriba` / `Abajo` | Subir o bajar una fila de la entrada. Con la entrada vacía, mueven el foco entre bloques plegables. |
+| `Backspace` | Borrar el carácter anterior. |
+| `Supr` | Borrar el carácter siguiente. |
+| `Ctrl+Backspace` (o `Alt`) | Borrar la palabra anterior. |
 | `RePág` / `AvPág` | Desplazar el chat 5 líneas. |
+| `/` (Claude Code, Codex, Pi, Opencode) | Abre el selector de skills. `Ctrl+J` / `Ctrl+K` mueven la selección, `Enter` o `Tab` la insertan, `Esc` lo cierra. Strata no tiene skills. |
+
+Al elegir un skill se inserta su prefijo según el agente: `/` en Claude Code, Pi y Opencode, y `$` en Codex.
 
 ### Agentes (foco en la columna derecha)
 
@@ -224,7 +259,10 @@ Verificados contra `src/app.rs`, `src/interact.rs`, `src/dialog.rs`, `src/panels
 | `Arriba` / `k` | Agente anterior. |
 | `Abajo` / `j` | Agente siguiente. |
 | `Enter` | Abrir el detalle del agente seleccionado. |
+| `x` | Cerrar el agente seleccionado: se detiene y queda en el panel como detenido. |
+| `Supr` / `D` | Borrar el agente. Si está en ejecución o esperando, pide confirmación. |
 | Clic izquierdo | Seleccionar la fila pulsada y dar el foco al panel. |
+| Clic en el ✕ de la fila | Borrar ese agente (con la misma regla que `Supr`). |
 
 ### Detalle de agente
 
@@ -235,22 +273,27 @@ Verificados contra `src/app.rs`, `src/interact.rs`, `src/dialog.rs`, `src/panels
 | `Enter` | Expandir o contraer la herramienta seleccionada. |
 | `RePág` / `AvPág` | Desplazar el razonamiento. |
 
+El razonamiento, las herramientas y los resultados son bloques plegables: `Enter` los pliega o despliega (ver [Bloques plegables](#bloques-plegables)).
+
 ### Ajustes (F2)
 
 | Tecla | Acción |
 |---|---|
-| `Arriba` / `Abajo` | Elegir adaptador o la fila Orquestador. |
-| `Tab` | En Orquestador: siguiente campo (Agente, Modelo, Permisos, Args extra). |
-| `Izquierda` / `Derecha` / `Enter` | Ciclar el valor del campo. En Modelo, "Otro..." abre entrada de texto. |
+| `Arriba` / `Abajo` | Elegir la fila: un adaptador, *Orquestador* o *General*. |
+| `Tab` | Siguiente campo de la fila. En Orquestador: Agente, Modelo, Permisos, Args extra. En Claude Code, Codex y Pi: Permisos, Args extra. |
+| `Izquierda` / `Derecha` | Cambiar el valor de Permisos, Agente, Modelo o *Reducir animacion*. |
+| `Enter` | Igual que `Derecha` en esos campos. En *Args extra* abre la edición de texto. |
 | `Esc` o `F2` | Cerrar Ajustes. |
 | `q` | Salir de la app. |
+
+En el campo Modelo, *Otro...* abre una entrada de texto.
 
 ### Diálogo "Nueva conversación"
 
 | Tecla | Acción |
 |---|---|
 | `Tab` / `Shift+Tab` | Campo siguiente / anterior. |
-| `Arriba` / `Abajo` | Cambiar el agente. |
+| `Arriba` / `Abajo` | Cambiar el agente. En el campo Modelo, recorrer la lista de modelos. |
 | `Enter` | Avanzar de campo; en "Crear" crea la conversación; en "Cancelar" cierra. |
 | `Esc` | Cancelar. |
 
@@ -262,22 +305,24 @@ Con el foco en el pipeline, el visor o el orquestador:
 |---|---|
 | `Tab` / `Shift+Tab` | Cambiar el foco: pipeline, visor, orquestador. |
 | `Izquierda` / `Derecha` | En el pipeline: cambiar de columna. |
-| `Arriba` / `Abajo` | En el pipeline: cambiar de tarjeta. En el visor con un archivo: desplazar (también `PgUp`, `PgDn`, `Inicio`, `Fin`). |
+| `Arriba` / `Abajo` | En el pipeline: cambiar de tarjeta. En el visor con un archivo: desplazar (también `PgUp`, `PgDn`, `Inicio`, `Fin`). En un chat con bloques: mover el foco entre bloques (ver [Bloques plegables](#bloques-plegables)). |
 | `[` / `]` o `Ctrl+Izquierda` / `Ctrl+Derecha` | Con el visor enfocado: cambiar de tab. Desde el pipeline: recorrer los agentes y abrir su tab. |
 | `v` | En el pipeline: abrir el archivo de la feature de la tarjeta como tab del visor. |
 | `Ctrl+O` | Pedir una ruta (relativa al proyecto) y abrirla como tab. |
 | `w` | Cerrar la tab actual del visor. |
 | `n` | Abrir el formulario de nueva instancia (rol, tipo de agente, modelo). |
-| `Enter` | En una tarjeta con agente asignado, abrir su tab. Con un agente en el visor, entrar en modo escritura. En el formulario de nueva instancia, crea la instancia y abre su tab. |
-| `Esc` | En modo escritura, salir de él. Con una instancia lanzada, interrumpirla. Si no, salir de Enrage. |
-| `o` | Enfocar el chat del orquestador y escribirle (`Esc` devuelve el foco al pipeline). |
-| `Ctrl+X` | Interrumpir la instancia seleccionada. |
+| `Enter` | Con una instancia seleccionada, entrar en modo escritura sobre ella. Con un agente en el visor, entrar en modo escritura. En el formulario de nueva instancia, crea la instancia y abre su tab. |
+| `Esc` | En modo escritura, salir de él. Con una instancia lanzada, interrumpirla. En el chat del orquestador, devuelve el foco al pipeline. Si no, salir de Enrage. |
+| `o` | Enfocar el chat del orquestador y escribirle. Con un bloque enfocado y desplegado, ejecuta *Abrir* sobre ese bloque (ver [Bloques plegables](#bloques-plegables)). |
+| `Ctrl+X` | Interrumpir la instancia seleccionada (también mientras escribes). |
 | `r` | Reanudar la instancia seleccionada tras una interrupción (o reintentar el orquestador si no arrancó). |
 | `x` | Cerrar la instancia seleccionada (se detiene y se quita del panel). |
 | `a` | Asignar la tarjeta seleccionada del pipeline a la instancia seleccionada. |
-| Clic izquierdo | Dar el foco al pipeline o al visor y, sobre la barra de tabs, seleccionar la tab pulsada. |
+| Clic izquierdo | Ver [Ratón en Enrage](#ratón). |
 
-**Orquestador.** Al activar Enrage se crea y lanza solo la instancia Orquestador (configurable en Ajustes > Orquestador, guardado en `enrage.orchestrator {agent, model, permission_mode, extra_args}` de `config.json`; por defecto Claude Code `sonnet`, o el primer adaptador disponible. Los campos vacíos usan los defaults del adaptador y un modo no soportado por el agente se ignora (Default). La config aplica al relanzar el orquestador con `r`; el panel muestra agente, modelo y la insignia ⚠ YOLO). Su chat queda siempre visible a la derecha. Coordina a los demás con bloques de código cercados con la etiqueta `dragon`, un comando JSON por bloque, que la app ejecuta cuando el bloque está completo y solo si salen del propio orquestador:
+**Escritura en Enrage.** Mientras escribes a una instancia o al orquestador, la entrada acepta el mismo cursor que el chat: `Izquierda`/`Derecha`, `Inicio`/`Fin`, `Supr`, `Ctrl`/`Alt` con flechas para mover por palabra, `Arriba`/`Abajo` entre filas, y `Ctrl`/`Alt` con `Backspace` para borrar palabra. `Enter` envía y `Esc` sale del modo escritura.
+
+**Orquestador.** Al activar Enrage se enlaza la conversación activa como orquestador, o se crea la instancia Orquestador si no hay conversación activa. La configuración sale de Ajustes > Orquestador, guardada en `enrage.orchestrator {agent, model, permission_mode, extra_args}` de `config.json`. Por defecto usa Claude Code con `sonnet`, o el primer adaptador disponible (Claude Code, Codex, Pi, Opencode, Strata). Los campos vacíos usan los defaults del adaptador y un modo no soportado por el agente se ignora (Default). La config aplica al relanzar el orquestador con `r`; el panel muestra agente, modelo y la insignia ⚠ YOLO mientras corre. Su chat queda siempre visible a la derecha. Coordina a los demás con bloques de código cercados con la etiqueta `dragon`, un comando JSON por bloque, que la app ejecuta cuando el bloque está completo y solo si salen del propio orquestador:
 
 ```
 {"cmd":"spawn","role":"programador","agent":"claude-code","model":"haiku"}
@@ -288,17 +333,50 @@ Con el foco en el pipeline, el visor o el orquestador:
 
 Máximo 8 instancias; no puede cerrarse ni escribirse a sí mismo. Cada resultado (OK/ERR) se anota en su transcripción y se le devuelve como "resultados de comandos"; la app le envía además el estado (instancias y pipeline) al empezar y cuando cambia.
 
+Si una instancia está ocupada con su turno, el mensaje que le envías (o que le envía el orquestador) se encola, hasta 16 por instancia, y se entrega cuando termina su turno. Al empezar, el orquestador solo recibe el estado y espera tus instrucciones: no lanza ni asigna nada hasta que se lo pidas.
+
 En el formulario de nueva instancia: `Tab` / `Abajo` cambian de campo, `Shift+Tab` / `Arriba` vuelven, `Izquierda` / `Derecha` cambian el valor, `Backspace` borra el modelo, `Enter` crea y `Esc` cancela.
 
 En modo escritura, `Enter` envía el mensaje a la instancia y `Esc` sale del modo escritura.
 
-La rueda del ratón no tiene acción asignada.
+### Ratón en Enrage
+
+- **Pipeline**: clic en una columna o tarjeta la selecciona y da el foco al pipeline.
+- **Tabs del visor**: clic en la barra de tabs selecciona la tab pulsada.
+- **Panel del orquestador**: clic lo enfoca, abre la escritura y coloca el cursor donde has pulsado.
+- **Caja de un agente en el visor**: clic entra en modo escritura con el cursor en ese punto.
+- **Clic fuera de la caja que estás escribiendo**: sale del modo escritura.
+- **Bloques plegables**: clic en la fila de un bloque lo pliega o despliega.
+- **Rueda**: desplaza el panel del orquestador si está bajo el cursor; si no, la tab de archivo o sesión del visor.
+
+### Bloques plegables
+
+El razonamiento, las herramientas y los resultados se muestran como bloques plegables en el chat, en el panel del orquestador y en las tabs de agente de Enrage.
+
+- Foco: `Arriba` / `Abajo` (o `k` / `j` con el foco en un bloque) mueven el foco entre bloques. En el chat normal solo funcionan con la entrada vacía. `Esc` quita el foco.
+- `Enter` pliega o despliega el bloque enfocado.
+- `+` / `=` despliegan todos, `-` pliega todos.
+- Con un bloque enfocado y desplegado: `v` Ver, `g` Guardar, `o` Abrir y `c` Copiar.
+
+Caveats en Enrage: mientras hay bloques en el chat que tiene el foco, `Arriba` / `Abajo` mueven el foco entre bloques en lugar de cambiar de tarjeta o desplazar. Y `o` ejecuta *Abrir* sobre el bloque enfocado y desplegado, así que para escribir al orquestador con un bloque enfocado hay que quitar antes el foco con `Esc` o usar el clic.
+
+## Ratón
+
+- **Clic izquierdo**: selecciona la fila de conversaciones o agentes y da el foco al panel. En el chat, coloca el cursor en la entrada o pliega/despliega un bloque. En Enrage, ver [Ratón en Enrage](#ratón-en-enrage).
+- **Clic en el ✕**: pide confirmación para borrar la conversación o el agente de esa fila.
+- **Rueda**: desplaza el chat 3 líneas; en el detalle de agente, el razonamiento; en Ajustes, mueve la fila seleccionada; en el visor de archivos, el texto; en Enrage, la zona bajo el cursor. Con un diálogo o confirmación abiertos, la rueda no hace nada.
 
 ## Ajustes
 
-`F2` abre la pantalla **Ajustes > Adaptadores**. Muestra la lista de adaptadores (Strata, Claude Code, Codex, Pi, Opencode) con su estado: conectado, no instalado o error, junto con un detalle del seleccionado. Las comprobaciones se hacen en segundo plano: Strata por HTTP con un timeout de 2 segundos y los CLI buscando su ejecutable en el `PATH`.
+`F2` abre **Ajustes**. La lista de arriba muestra los adaptadores (Strata, Claude Code, Codex, Pi, Opencode) con su estado: conectado, no instalado o error, junto con un detalle del seleccionado. Las comprobaciones se hacen en segundo plano: Strata por HTTP con un timeout de 2 segundos y los CLI buscando su ejecutable en el `PATH`.
 
-La fila **Orquestador** (Enrage) permite editar agente, modelo, permisos y args extra del orquestador; cada cambio se guarda al instante y aplica al relanzar el orquestador. Cambiar de agente reinicia modelo y permisos a los defaults de ese agente.
+Debajo hay tres filas que se pueden editar:
+
+- **Orquestador** (Enrage): agente, modelo, permisos y args extra del orquestador. Cada cambio se guarda al instante y aplica al relanzar el orquestador. Cambiar de agente reinicia modelo y permisos a los defaults de ese agente.
+- **Adaptador seleccionado** (Claude Code, Codex y Pi): permisos y args extra para todas sus instancias. Strata y Opencode muestran *no aplica* en estos campos, porque no usan opciones de lanzamiento.
+- **General**: *Reducir animacion*. Quita el barrido de transición al entrar o salir de Enrage. `DRAGON_REDUCED_MOTION=1` la fuerza.
+
+La insignia **⚠ YOLO** aparece en el panel de agentes y en el panel del orquestador mientras corre en modo YOLO, es decir, sin pedir permiso.
 
 ## Pruebas
 
@@ -306,7 +384,7 @@ La fila **Orquestador** (Enrage) permite editar agente, modelo, permisos y args 
 cargo test
 ```
 
-Ejecuta las pruebas unitarias del crate (más de 290). Los adaptadores se sustituyen por fakes (`FakeAdapter` y `AdapterFactory`), así que estas pruebas no abren red ni lanzan procesos.
+Ejecuta las pruebas del crate: unas 690 en total, de las que 687 se ejecutan por defecto y 4 de humo se omiten. Los adaptadores se sustituyen por fakes (`FakeAdapter` y `AdapterFactory`), así que estas pruebas no abren red ni lanzan procesos.
 
 Las pruebas de humo contra los adaptadores reales están marcadas como `#[ignore]` y necesitan los agentes instalados y en marcha. Se ejecutan a mano:
 
@@ -324,39 +402,51 @@ Módulos principales (no exhaustivo):
 src/
   main.rs          Arranque, bucle principal y terminal (crossterm)
   app.rs           Estado de la aplicación y enrutado de teclas y ratón
+  app/lifecycle.rs Cerrar y borrar conversaciones y agentes
   ui.rs            Layout de tres columnas y barra de estado
   live.rs          Hub: adaptadores por conversación y canal hacia la UI
   dialog.rs        Diálogo "Nueva conversación"
-  settings.rs      Pantalla de Ajustes (estado de adaptadores)
+  settings.rs      Pantalla de Ajustes (adaptadores, orquestador y general)
   enrage.rs        Modo Enrage: pipeline y visor inferior
   enrage_viewer.rs Visor de Enrage: tabs de agentes y archivos
   pipeline.rs      Vista del pipeline de features
+  orchestrator.rs  Orquestador: comandos dragon, cola de mensajes y estado
   interact.rs      Interacción con las instancias de Enrage
+  blocks.rs        Bloques plegables (razonamiento, herramientas, resultados)
+  chat_filter.rs   Filtro de ruido del chat del orquestador
+  text_input.rs    Caja de texto con cursor (chat y Enrage)
+  picker.rs        Selector de preguntas del agente
+  skills.rs        Skills con / (Claude Code, Pi, Opencode) y $ (Codex)
+  usage.rs         Barra de uso (Claude Code y Codex)
+  stitch.rs        Enlaces y miniaturas de pantallas de Stitch
+  config.rs        Configuración (config.json), permisos y args
+  actions.rs       Acciones de bloques y apertura de archivos
   transition.rs    Animación de transición al entrar y salir de Enrage
-  stitch.rs        Enlaces y miniaturas de pantallas de Stitch (módulo preparado)
   theme.rs         Paleta de colores del tema
   agent/           Adaptadores y eventos normalizados
   session/         Almacenamiento de sesiones (JSONL)
   panels/          Paneles: agentes, detalle y roles
   roles/           Roles y pool de instancias de Enrage
+  harness/         Lectura del flujo de features (watcher y parser)
 docs/design/       Referencia de diseño (DESIGN.md)
 ```
 
 ## Estado del proyecto
 
-**Alfa, v0.1.0.** Funciona en Windows 11 con los adaptadores descritos, pero la interfaz y los formatos pueden cambiar sin aviso.
+**Alfa, v0.1.0.** Funciona en Windows 11 con los adaptadores descritos, pero la interfaz y los formatos pueden cambiar sin aviso. Hay tags de prueba (`v0.1.0-alpha.*` y `v0.1.0-canary.*`).
 
 Limitaciones conocidas:
 
 - Solo Windows 11.
-- Las miniaturas de Stitch en el chat están implementadas como módulo, pero todavía no están conectadas a la interfaz.
-- La pantalla de Ajustes solo edita la configuración del orquestador; el resto es solo estado.
+- Las miniaturas de Stitch se muestran como texto por defecto; como imagen solo con `DRAGON_IMAGES=1`. La app lee `stitch/<id>.png` del almacenamiento de sesiones, pero todavía no hay descarga de esas imágenes.
+- La etapa de Kanban por tarjeta no tiene fuente de datos: el pipeline usa el estado de la feature.
+- La pantalla de Ajustes edita la configuración del orquestador, los permisos y args extra de Claude Code, Codex y Pi, y la opción de animación; el resto es solo estado.
 - El adaptador de Opencode necesita que el servidor esté arrancado a mano.
 
 Hoja de ruta a corto plazo:
 
-- Conectar las miniaturas de Stitch al chat, con fallback a recuadro con título y enlace.
-- Publicar la primera versión con capturas de pantalla.
+- Fuente de datos para la etapa Kanban de cada tarjeta.
+- Descarga de las imágenes de Stitch para las miniaturas.
 
 ## Capturas
 
