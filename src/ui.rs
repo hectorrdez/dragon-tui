@@ -469,10 +469,40 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
     }
     drop(hits);
 
+    let thumbs = layout.thumbs;
     frame.render_widget(
         Paragraph::new(layout.lines).scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
         area,
     );
+    render_thumbs(frame, area, app, &thumbs, top);
+}
+
+/// Draws the Stitch thumbnails that fit entirely in the viewport. Loading is
+/// requested here (once per reference) and runs off the UI thread.
+fn render_thumbs(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    thumbs: &[crate::blocks::ThumbSlot],
+    top: usize,
+) {
+    let mut cache = app.thumbs.borrow_mut();
+    for slot in thumbs {
+        let bottom = slot.row + crate::blocks::THUMB_ROWS;
+        if slot.row < top || bottom > top + area.height as usize {
+            continue;
+        }
+        cache.request(&slot.reference, app.thumb_source.clone());
+        let rect = Rect::new(
+            area.x + 2,
+            area.y + (slot.row - top) as u16,
+            area.width.saturating_sub(2).min(40),
+            crate::blocks::THUMB_ROWS as u16,
+        );
+        if let Some(thumb) = cache.get_mut(&slot.reference) {
+            crate::stitch::render_thumbnail(frame, rect, thumb, &app.image_support);
+        }
+    }
 }
 
 fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
@@ -574,6 +604,43 @@ mod tests {
         let text = buffer_text(&render(&App::seeded()));
         assert!(text.contains("revisa el adaptador de Codex"));
         assert!(text.contains("Listo: 2 tests nuevos en verde."));
+    }
+
+    struct NoImages;
+    impl crate::stitch::ImageSource for NoImages {
+        fn fetch(&self, _: &crate::stitch::StitchRef) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[test]
+    fn stitch_ref_shows_link_and_placeholder_then_failure_fallback() {
+        let id = "7b29f9118529466283748adc659fbfd4";
+        let mut app = App::seeded();
+        app.thumb_source = std::sync::Arc::new(NoImages);
+        app.messages = vec![crate::app::ChatMessage::new(
+            Role::Agent,
+            format!("diseno https://stitch.withgoogle.com/screens/{id}"),
+        )];
+        let text = buffer_text(&render(&app));
+        assert!(text.contains("Pantalla de Stitch"));
+        assert!(text.contains("Cargando"));
+        for _ in 0..200 {
+            if app.thumbs.borrow_mut().poll() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let text = buffer_text(&render(&app));
+        assert!(text.contains("Miniatura no disponible"));
+    }
+
+    #[test]
+    fn message_without_stitch_ref_draws_no_thumbnail() {
+        let app = App::seeded();
+        let text = buffer_text(&render(&app));
+        assert!(!text.contains("Cargando"));
+        assert!(!text.contains("Stitch"));
     }
 
     #[test]

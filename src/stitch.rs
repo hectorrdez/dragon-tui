@@ -277,6 +277,7 @@ impl ThumbCache {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn get(&self, r: &StitchRef) -> Option<&Thumbnail> {
         self.entries.get(&r.key())
     }

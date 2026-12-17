@@ -183,6 +183,12 @@ pub struct App {
     pub chat_hits: RefCell<Vec<ScreenHit>>,
     /// Width and height of the chat message area of the last render.
     pub chat_view: Cell<(u16, u16)>,
+    /// Stitch thumbnails of the chat; loaded on worker threads (057).
+    pub thumbs: RefCell<crate::stitch::ThumbCache>,
+    /// Where thumbnail PNGs come from (`<store_root>/stitch/<id>.png`).
+    pub thumb_source: std::sync::Arc<dyn crate::stitch::ImageSource>,
+    /// How the terminal shows images; text fallback unless the host sets it.
+    pub image_support: crate::stitch::ImageSupport,
     /// Events of the conversation bound as orchestrator, waiting for `drive` (046).
     bound_events: Vec<(String, AgentEvent)>,
     /// Yes/No modal for destructive actions (feature 037); takes every key while open.
@@ -211,6 +217,7 @@ impl App {
     /// App with an injected live hub (tests pass fake adapters).
     pub fn with_hub(store_root: PathBuf, hub: Hub) -> Self {
         let interact = Interact::with_real_adapters_in(store_root.clone());
+        let stitch_dir = store_root.join("stitch");
         let reduced_motion_env =
             reduced_motion_from_env(std::env::var("DRAGON_REDUCED_MOTION").ok().as_deref());
         let reduced_motion_config = AppConfig::load(&store_root).0.reduced_motion;
@@ -264,6 +271,9 @@ impl App {
             temp_dir: actions::app_temp_dir(),
             chat_hits: RefCell::new(Vec::new()),
             chat_view: Cell::new((60, 20)),
+            thumbs: RefCell::new(crate::stitch::ThumbCache::new()),
+            thumb_source: std::sync::Arc::new(crate::stitch::DirSource(stitch_dir)),
+            image_support: crate::stitch::ImageSupport::None,
             bound_events: Vec::new(),
         }
     }
@@ -289,6 +299,8 @@ impl App {
     /// Drains live events without blocking and applies them. Call once per loop turn.
     pub fn tick(&mut self) {
         self.skills.poll();
+        // The loop redraws every turn, so applying loads is all a refresh needs.
+        self.thumbs.get_mut().poll();
         if let Some((agent, cwd)) = self.skill_target()
             && crate::skills::query_of(self.input.as_str()).is_some()
         {

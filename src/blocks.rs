@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::actions::{self, Action};
 use crate::app::{ChatMessage, Role};
 use crate::icons::{self, Icon};
+use crate::stitch::{self, StitchRef};
 use crate::theme;
 
 /// Tallest expanded body (in rows) before "ver mas" cuts it.
@@ -527,9 +528,21 @@ pub struct Hit {
     pub target: HitTarget,
 }
 
+/// Rows reserved under a Stitch link line for its thumbnail box.
+pub const THUMB_ROWS: usize = 5;
+
+/// Blank rows of the layout where a Stitch thumbnail is drawn over (057).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbSlot {
+    /// First reserved row; the box spans `THUMB_ROWS` rows.
+    pub row: usize,
+    pub reference: StitchRef,
+}
+
 pub struct ChatLayout {
     pub lines: Vec<Line<'static>>,
     pub hits: Vec<Hit>,
+    pub thumbs: Vec<ThumbSlot>,
     /// Row of each block's summary line.
     pub block_rows: Vec<(String, usize)>,
 }
@@ -731,6 +744,7 @@ struct Builder {
     width: usize,
     lines: Vec<Line<'static>>,
     hits: Vec<Hit>,
+    thumbs: Vec<ThumbSlot>,
     block_rows: Vec<(String, usize)>,
 }
 
@@ -743,6 +757,34 @@ impl Builder {
         for row in wrap_words(text, self.width) {
             self.lines
                 .push(Line::styled(row, Style::new().fg(theme::TEXT)));
+        }
+    }
+
+    /// Text rows plus, for each Stitch reference in `text`, a highlighted link
+    /// line and (when the reference has an id) blank rows for its thumbnail.
+    fn text_with_refs(&mut self, text: &str) {
+        self.text_rows(text);
+        for r in stitch::extract_refs(text) {
+            let shown = r.link.clone().or_else(|| r.id.clone()).unwrap_or_default();
+            let label = if shown.is_empty() { r.title() } else { shown };
+            self.lines.push(Line::from(vec![
+                Span::styled("  ", Style::new()),
+                Span::styled(
+                    truncate(&label, self.width.saturating_sub(2)),
+                    Style::new()
+                        .fg(theme::ACCENT)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+            ]));
+            if r.id.is_some() {
+                self.thumbs.push(ThumbSlot {
+                    row: self.lines.len(),
+                    reference: r,
+                });
+                for _ in 0..THUMB_ROWS {
+                    self.blank();
+                }
+            }
         }
     }
 
@@ -917,6 +959,7 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
         width: input.width.max(8),
         lines: Vec::new(),
         hits: Vec::new(),
+        thumbs: Vec::new(),
         block_rows: Vec::new(),
     };
     for (mi, message) in input.messages.iter().enumerate() {
@@ -936,7 +979,7 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
                 Block::Text(text) if message.role == Role::Agent => {
                     for (pi, piece) in split_fences(text).into_iter().enumerate() {
                         match piece {
-                            Piece::Text(t) => b.text_rows(&t),
+                            Piece::Text(t) => b.text_with_refs(&t),
                             Piece::Code { lang, text, .. } => b.item(
                                 block_key(input.session, mi, bi, pi),
                                 &Block::Code { lang, text },
@@ -946,7 +989,7 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
                         }
                     }
                 }
-                Block::Text(text) => b.text_rows(text),
+                Block::Text(text) => b.text_with_refs(text),
                 other => b.item(
                     block_key(input.session, mi, bi, 0),
                     other,
@@ -959,6 +1002,7 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
     ChatLayout {
         lines: b.lines,
         hits: b.hits,
+        thumbs: b.thumbs,
         block_rows: b.block_rows,
     }
 }
@@ -976,6 +1020,7 @@ pub fn transcript_layout(
         width: width.max(8),
         lines: Vec::new(),
         hits: Vec::new(),
+        thumbs: Vec::new(),
         block_rows: Vec::new(),
     };
     for (index, entry) in entries.iter().enumerate() {
@@ -1004,6 +1049,7 @@ pub fn transcript_layout(
     ChatLayout {
         lines: b.lines,
         hits: b.hits,
+        thumbs: b.thumbs,
         block_rows: b.block_rows,
     }
 }
@@ -1165,6 +1211,39 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect()
+    }
+
+    const STITCH_ID: &str = "7b29f9118529466283748adc659fbfd4";
+
+    #[test]
+    fn stitch_ref_adds_link_line_and_reserved_rows() {
+        let url = format!("https://stitch.withgoogle.com/screens/{STITCH_ID}");
+        let msgs = vec![agent(vec![Block::Text(format!("mira {url} ya"))])];
+        let l = lay(&msgs, &BlockState::default(), 80);
+        // header, text, link line, reserved rows
+        assert_eq!(l.lines.len(), 3 + THUMB_ROWS);
+        assert!(row_text(&l, 2).contains(&url));
+        assert_eq!(l.thumbs.len(), 1);
+        assert_eq!(l.thumbs[0].row, 3);
+        assert_eq!(l.thumbs[0].reference.id.as_deref(), Some(STITCH_ID));
+    }
+
+    #[test]
+    fn stitch_link_without_id_has_no_reserved_rows() {
+        let msgs = vec![agent(vec![Block::Text(
+            "https://stitch.google.com/".into(),
+        )])];
+        let l = lay(&msgs, &BlockState::default(), 80);
+        assert_eq!(l.lines.len(), 3);
+        assert!(l.thumbs.is_empty());
+    }
+
+    #[test]
+    fn message_without_stitch_ref_is_unchanged() {
+        let msgs = vec![agent(vec![Block::Text("hola mundo".into())])];
+        let l = lay(&msgs, &BlockState::default(), 80);
+        assert_eq!(l.lines.len(), 2);
+        assert!(l.thumbs.is_empty());
     }
 
     #[test]
