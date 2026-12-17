@@ -5,6 +5,10 @@ use futures::stream::Stream;
 
 use super::event::AgentEvent;
 
+/// Error text of `send` while the previous turn is still alive. The interaction
+/// layer queues the message and retries instead of surfacing it.
+pub const TURN_BUSY: &str = "previous turn still running; call stop() first";
+
 pub type EventStream = Pin<Box<dyn Stream<Item = AgentEvent> + Send>>;
 
 #[async_trait]

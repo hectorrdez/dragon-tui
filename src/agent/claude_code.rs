@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
-use super::adapter::{AgentAdapter, EventStream};
+use super::adapter::{AgentAdapter, EventStream, TURN_BUSY};
 use super::event::{AgentEvent, questions_from_args};
 use crate::config::PermissionMode;
 
@@ -140,7 +140,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 .map_err(|e| format!("failed to poll claude: {e}"))?
                 .is_none();
             if still_running {
-                return Err("previous turn still running; call stop() first".to_string());
+                return Err(TURN_BUSY.to_string());
             }
         }
 

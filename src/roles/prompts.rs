@@ -19,7 +19,12 @@ pub fn for_role(role: Role) -> &'static str {
              Máximo 8 instancias. No puedes cerrarte ni escribirte a ti mismo. La aplicación \
              ejecuta cada bloque cuando está completo y te responde con \"resultados de \
              comandos\" (OK o ERR con el motivo). También te envía el estado actual \
-             (instancias vivas y features del pipeline por estado) al empezar y cuando cambia."
+             (instancias vivas y features del pipeline por estado) al empezar y cuando cambia. \
+             Si un destino aún está trabajando, el mensaje queda en cola y se entrega al \
+             acabar su turno.\n\n\
+             Al empezar solo recibes el estado: espera las instrucciones del usuario. NO lances \
+             instancias (spawn), ni asignes features (assign), ni escribas a nadie (say) hasta \
+             que el usuario lo pida."
         }
         Role::Refinador => {
             "Eres el refinador del proyecto. Entiendes el proyecto y la petición, cierras los \
@@ -44,5 +49,17 @@ pub fn for_role(role: Role) -> &'static str {
              verificas que el despliegue responde. No cambias código ni features. Si la \
              verificación falla, informas del fallo y no das el despliegue por bueno."
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orchestrator_prompt_says_to_wait_for_the_user() {
+        let text = for_role(Role::Orquestador);
+        assert!(text.contains("espera las instrucciones del usuario"));
+        assert!(text.contains("NO lances"));
     }
 }

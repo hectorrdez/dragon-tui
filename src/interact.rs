@@ -6,7 +6,7 @@
 //! in the Enrage role panels (`EnrageState::selected_instance_id`).
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -21,7 +21,7 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinHandle;
 
-use crate::agent::adapter::{AgentAdapter, EventStream};
+use crate::agent::adapter::{AgentAdapter, EventStream, TURN_BUSY};
 use crate::agent::event::AgentEvent;
 use crate::blocks::{self, Block, BlockState, ChatLayout, Entry, HitTarget};
 use crate::chat_filter;
@@ -39,6 +39,9 @@ use crate::roles::pool::{AdapterFactory, RolePool};
 use crate::session::store::SessionMeta;
 use crate::text_input::TextInput;
 use crate::theme::{self, Status};
+
+/// Most messages kept per instance while its turn is still running.
+pub const MAX_QUEUED: usize = 16;
 
 const ROLES: [Role; 5] = [
     Role::Orquestador,
@@ -199,6 +202,8 @@ pub struct Interact {
     rx: Receiver<(String, AgentEvent)>,
     forwards: HashMap<String, JoinHandle<()>>,
     stopped: HashSet<String>,
+    /// Messages waiting for the running turn of an instance to end (feature 060).
+    queued: HashMap<String, VecDeque<String>>,
     pub details: HashMap<String, AgentDetail>,
     pub chats: HashMap<String, Vec<ChatLine>>,
     pub input: TextInput,
@@ -232,6 +237,7 @@ impl Interact {
             rx,
             forwards: HashMap::new(),
             stopped: HashSet::new(),
+            queued: HashMap::new(),
             details: HashMap::new(),
             chats: HashMap::new(),
             input: TextInput::new(),
@@ -453,8 +459,56 @@ impl Interact {
         if !self.pool.is_launched(id) {
             return Err(format!("{id} esta detenido: r para reanudar"));
         }
+        if self.queued.get(id).is_some_and(|q| !q.is_empty()) {
+            return self.enqueue(id, text);
+        }
         let handle = self.handle()?;
-        handle.block_on(self.pool.send(id, text.to_string()))
+        match handle.block_on(self.pool.send(id, text.to_string())) {
+            Err(err) if err == TURN_BUSY => self.enqueue(id, text),
+            other => other,
+        }
+    }
+
+    /// Keeps `text` until the running turn of `id` ends (feature 060).
+    fn enqueue(&mut self, id: &str, text: &str) -> Result<(), String> {
+        let queue = self.queued.entry(id.to_string()).or_default();
+        if queue.len() >= MAX_QUEUED {
+            return Err(format!("{id}: cola llena ({MAX_QUEUED} mensajes)"));
+        }
+        queue.push_back(text.to_string());
+        Ok(())
+    }
+
+    /// Messages of `id` still waiting for its turn to end.
+    #[cfg(test)]
+    pub fn queued_len(&self, id: &str) -> usize {
+        self.queued.get(id).map_or(0, VecDeque::len)
+    }
+
+    /// Delivers the oldest queued message of each instance once its turn ended
+    /// (the adapter stops answering busy). Other errors drop the message.
+    fn flush_queues(&mut self) {
+        let ids: Vec<String> = self
+            .queued
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if !self.pool.is_launched(&id) {
+                continue;
+            }
+            let Ok(handle) = self.handle() else { return };
+            let Some(text) = self.queued.get(&id).and_then(|q| q.front()).cloned() else {
+                continue;
+            };
+            // One message per call: a delivered one starts a turn, the next waits.
+            let busy =
+                matches!(handle.block_on(self.pool.send(&id, text)), Err(e) if e == TURN_BUSY);
+            if !busy && let Some(q) = self.queued.get_mut(&id) {
+                q.pop_front();
+            }
+        }
     }
 
     /// Interrupts `id`: stops its adapter and its event forwarding.
@@ -462,6 +516,7 @@ impl Interact {
         if self.pool.get(id).is_none() {
             return Err(format!("no existe la instancia {id}"));
         }
+        self.queued.remove(id);
         let handle = self.handle()?;
         let result = handle.block_on(self.pool.stop_adapter(id));
         if let Some(task) = self.forwards.remove(id) {
@@ -517,6 +572,7 @@ impl Interact {
 
     /// Closes `id`: stops it and removes it from the pool.
     pub fn close(&mut self, id: &str) -> Result<(), String> {
+        self.queued.remove(id);
         let handle = self.handle()?;
         let result = handle.block_on(self.pool.close(id));
         if let Some(task) = self.forwards.remove(id) {
@@ -536,6 +592,7 @@ impl Interact {
     }
 
     fn pump_with(&mut self, extra: Vec<(String, AgentEvent)>) -> Vec<(String, AgentEvent)> {
+        self.flush_queues();
         let mut batch: Vec<(String, AgentEvent)> = self.rx.try_iter().collect();
         batch.extend(extra);
         for (id, event) in &batch {
@@ -1112,6 +1169,96 @@ mod tests {
 
     fn selected(enrage: &EnrageState) -> String {
         enrage.selected_instance_id().unwrap_or_default()
+    }
+
+    struct BusyAdapter {
+        busy: Arc<std::sync::atomic::AtomicBool>,
+        log: Log,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for BusyAdapter {
+        async fn start(&mut self) -> Result<EventStream, String> {
+            Ok(Box::pin(futures::stream::iter(Vec::new())))
+        }
+        async fn send(&mut self, message: String) -> Result<(), String> {
+            if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(TURN_BUSY.to_string());
+            }
+            self.log.lock().unwrap().push(message);
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct BusyFactory(Arc<std::sync::atomic::AtomicBool>, Log);
+
+    impl AdapterFactory for BusyFactory {
+        fn make(&self, _kind: &str, _model: &str) -> Box<dyn AgentAdapter> {
+            Box::new(BusyAdapter {
+                busy: self.0.clone(),
+                log: self.1.clone(),
+            })
+        }
+    }
+
+    fn busy_setup() -> (Interact, Arc<std::sync::atomic::AtomicBool>, Log) {
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let log: Log = Arc::default();
+        let mut it = Interact::new(Arc::new(BusyFactory(busy.clone(), log.clone())));
+        it.spawn(Role::Programador, "claude-code", "m1").unwrap();
+        (it, busy, log)
+    }
+
+    #[test]
+    fn busy_instance_queues_instead_of_erring() {
+        let (mut it, _busy, log) = busy_setup();
+        assert!(it.send("programador-1", "uno").is_ok());
+        assert!(it.send("programador-1", "dos").is_ok());
+        assert_eq!(it.queued_len("programador-1"), 2);
+        assert!(entries(&log).is_empty());
+    }
+
+    #[test]
+    fn queued_messages_arrive_in_order_after_turn_end() {
+        let (mut it, busy, log) = busy_setup();
+        it.send("programador-1", "uno").unwrap();
+        it.send("programador-1", "dos").unwrap();
+        it.pump();
+        assert!(entries(&log).is_empty(), "turn still running");
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        it.pump();
+        assert_eq!(entries(&log), ["uno"]);
+        // Order is kept even for a message sent while the queue is not empty.
+        it.send("programador-1", "tres").unwrap();
+        assert_eq!(entries(&log), ["uno"]);
+        it.pump();
+        it.pump();
+        assert_eq!(entries(&log), ["uno", "dos", "tres"]);
+        assert_eq!(it.queued_len("programador-1"), 0);
+    }
+
+    #[test]
+    fn queue_is_bounded() {
+        let (mut it, _busy, _log) = busy_setup();
+        for n in 0..MAX_QUEUED {
+            it.send("programador-1", &format!("m{n}")).unwrap();
+        }
+        assert!(it.send("programador-1", "extra").is_err());
+    }
+
+    #[test]
+    fn close_and_interrupt_clear_the_queue() {
+        let (mut it, _busy, _log) = busy_setup();
+        it.send("programador-1", "uno").unwrap();
+        it.interrupt("programador-1").unwrap();
+        assert_eq!(it.queued_len("programador-1"), 0);
+        it.resume("programador-1").unwrap();
+        it.send("programador-1", "dos").unwrap();
+        it.close("programador-1").unwrap();
+        assert_eq!(it.queued_len("programador-1"), 0);
     }
 
     #[test]
