@@ -369,7 +369,7 @@ pub fn render(
 
     match viewer.active_tab().map(|t| &t.content) {
         None => frame.render_widget(
-            Paragraph::new(Line::styled(
+            crate::wrap::paragraph(Line::styled(
                 " Sin elementos: v abre la tarjeta, Ctrl+O una ruta, [ ] elige un agente",
                 theme::dim(),
             )),
