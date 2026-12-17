@@ -250,7 +250,7 @@ Verificados contra `src/app.rs`, `src/app/lifecycle.rs`, `src/interact.rs`, `src
 | `RePág` / `AvPág` | Desplazar el chat 5 líneas. |
 | `/` | Abre el selector de skills al empezar la entrada o tras un espacio o salto de línea (la consulta es la palabra actual). Funciona con todos los agentes, también Strata (que usa las skills de Claude Code), y en el chat del orquestador y en las entradas de Enrage. `Ctrl+J` / `Ctrl+K` mueven la selección, `Enter` o `Tab` la insertan (solo reemplazan esa palabra), `Esc` lo cierra. |
 | `@` | Abre un selector de archivos del directorio de trabajo con filtro difuso, con las mismas teclas que el de skills. Inserta `@ruta/relativa` (no lee el contenido; para un directorio inserta `@dir/` y sigue navegando). Ignora `.git`, `target`, `node_modules` y lo que liste el `.gitignore` de la raíz; máximo 5000 entradas y profundidad 8. La lista se cachea por directorio, así que los archivos creados durante la sesión no aparecen hasta cambiar de sesión. |
-| `AltGr` + tecla | Inserta el carácter (`@ # [ ] { } \ |` en teclado español). Windows lo entrega como Ctrl+Alt; `Ctrl` o `Alt` solos con una letra no escriben texto. |
+| `AltGr` + tecla | Inserta el carácter (`@ # [ ] { }` y `\|` en teclado español). Windows lo entrega como Ctrl+Alt; `Ctrl` o `Alt` solos con una letra no escriben texto. |
 
 Al elegir un skill se inserta su prefijo según el agente: `/` en Claude Code, Pi, Opencode y Strata, y `$` en Codex.
 
