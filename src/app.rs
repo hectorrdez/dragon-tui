@@ -2702,7 +2702,10 @@ mod tests {
         feed_scenario(&mut fx.app);
         let text = all_text(&fx.app);
         assert!(text.contains("a.txt"), "edit path in summary");
-        assert!(text.contains("ls -la"), "bash command in summary");
+        assert!(
+            text.contains("Archivos listados"),
+            "listing outcome in summary"
+        );
         assert!(text.contains("rust") && text.contains("1 lineas"));
         assert!(text.contains("+2") && text.contains("-1"), "line counts");
         assert!(!text.contains("fn a()"), "code body hidden while collapsed");
@@ -2715,7 +2718,7 @@ mod tests {
         let mut fx = fixture("click");
         feed_scenario(&mut fx.app);
         let buf = screen(&fx.app);
-        let y = find_row(&buf, "ls -la").expect("bash row");
+        let y = find_row(&buf, "Archivos listados").expect("listing row");
         click(&mut fx.app, 40, y);
         let text = all_text(&fx.app);
         assert!(text.contains("total 0"), "result visible once expanded");

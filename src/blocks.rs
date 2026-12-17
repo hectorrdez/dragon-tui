@@ -135,13 +135,19 @@ enum Kind {
     Shell,
     Read,
     Search,
+    List,
+    Skill,
     Other,
 }
 
 fn kind_of(name: &str) -> Kind {
     let lower = name.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
-    if has(&["edit", "patch", "replace"]) {
+    if lower == "skill" {
+        Kind::Skill
+    } else if matches!(lower.as_str(), "ls" | "list" | "list_directory") {
+        Kind::List
+    } else if has(&["edit", "patch", "replace"]) {
         Kind::Edit
     } else if has(&["write", "create"]) {
         Kind::Write
@@ -226,6 +232,91 @@ fn one_line(s: &str, max: usize) -> String {
     truncate(&flat, max)
 }
 
+/// Recognize simple commands emitted by shell-only adapters. Compound commands
+/// keep their command preview because a single action would hide other work.
+fn shell_action(command: &str) -> Option<(Kind, String)> {
+    let command = command.trim();
+    let (program, rest) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    let rest = rest.trim();
+    let program = program
+        .trim_matches(['"', '\''])
+        .rsplit(['/', '\\'])
+        .next()?;
+    let program = program.to_ascii_lowercase();
+    let program = program.trim_end_matches(".exe");
+    if matches!(program, "rtk" | "powershell" | "pwsh" | "bash" | "sh") {
+        let rest = rest.strip_prefix("proxy ").unwrap_or(rest);
+        let script = ["-Command ", "-c ", "-lc "]
+            .iter()
+            .find_map(|prefix| rest.strip_prefix(prefix));
+        if let Some(script) = script {
+            let script = script.trim();
+            let script = script
+                .strip_prefix('"')
+                .and_then(|inner| inner.strip_suffix('"'))
+                .unwrap_or(script);
+            return shell_action(script);
+        }
+        return (program == "rtk").then(|| shell_action(rest)).flatten();
+    }
+    if rest.contains([';', '|', '&', '<', '>', '`', '$', '\r', '\n']) {
+        return None;
+    }
+    let kind = match program {
+        "get-content" | "gc" | "cat" | "type" | "head" | "tail" => Kind::Read,
+        "rg" | "grep" | "select-string" | "findstr" => Kind::Search,
+        "ls" | "dir" | "get-childitem" => Kind::List,
+        _ => return None,
+    };
+    let target = rest
+        .strip_prefix("-LiteralPath ")
+        .or_else(|| rest.strip_prefix("-Path "))
+        .or_else(|| rest.strip_prefix("-- "))
+        .unwrap_or(rest)
+        .trim();
+    let target = match target.as_bytes() {
+        [quote @ (b'"' | b'\''), .., last] if quote == last => &target[1..target.len() - 1],
+        _ => target,
+    };
+    Some((kind, target.to_string()))
+}
+
+fn action_label(kind: Kind, status: ToolStatus) -> &'static str {
+    let labels = match kind {
+        Kind::Read => ["Leyendo archivo", "Archivo leído", "Error al leer archivo"],
+        Kind::Write => [
+            "Escribiendo archivo",
+            "Archivo escrito",
+            "Error al escribir archivo",
+        ],
+        Kind::Edit => [
+            "Editando archivo",
+            "Archivo editado",
+            "Error al editar archivo",
+        ],
+        Kind::Search => ["Buscando", "Búsqueda completada", "Error en la búsqueda"],
+        Kind::List => [
+            "Listando archivos",
+            "Archivos listados",
+            "Error al listar archivos",
+        ],
+        Kind::Skill => ["Cargando skill", "Skill cargada", "Error al cargar skill"],
+        Kind::Shell => [
+            "Ejecutando comando",
+            "Comando completado",
+            "Error al ejecutar comando",
+        ],
+        Kind::Other => ["Ejecutando", "Tool completada", "Error en tool"],
+    };
+    labels[match status {
+        ToolStatus::Running => 0,
+        ToolStatus::Ok => 1,
+        ToolStatus::Error => 2,
+    }]
+}
+
 /// Collapsed-row summary of a block.
 pub fn summary(block: &Block) -> Summary {
     match block {
@@ -281,15 +372,38 @@ pub fn summary(block: &Block) -> Summary {
                 ),
                 Kind::Read => path.or(pattern).unwrap_or_default(),
                 Kind::Search => pattern.or(path).unwrap_or_default(),
+                Kind::List => path.unwrap_or_default(),
+                Kind::Skill => arg_str(args, &["skill", "name"]).unwrap_or_default(),
                 Kind::Other => args
                     .as_object()
                     .and_then(|o| o.values().find_map(|v| v.as_str().map(str::to_string)))
                     .map(|s| one_line(&s, 80))
                     .unwrap_or_default(),
             };
+            let (mut kind, mut text) = if kind == Kind::Shell {
+                arg_str(args, &["command", "cmd", "script"])
+                    .and_then(|command| shell_action(&command))
+                    .unwrap_or((kind, text))
+            } else {
+                (kind, text)
+            };
+            if kind == Kind::Read {
+                let mut parts = text.rsplit(['/', '\\']);
+                if parts
+                    .next()
+                    .is_some_and(|file| file.eq_ignore_ascii_case("SKILL.md"))
+                    && let Some(skill) = parts.next().filter(|part| !part.is_empty())
+                {
+                    kind = Kind::Skill;
+                    text = skill.to_string();
+                }
+            }
+            if kind == Kind::Other {
+                text = format!("{name} {text}").trim_end().to_string();
+            }
             Summary {
                 icon: icons::tool_icon(name),
-                name: name.clone(),
+                name: action_label(kind, block.status().expect("tool status")).into(),
                 text,
                 added,
                 removed,
@@ -652,12 +766,12 @@ impl Builder {
         let mut right = String::new();
         let mut right_spans: Vec<Span<'static>> = Vec::new();
         if let Some(status) = status {
-            let (icon, label, color) = match status {
-                ToolStatus::Running => (Icon::Running, "ejecutando", theme::STATUS_IDLE),
-                ToolStatus::Ok => (Icon::Ok, "ok", theme::STATUS_RUNNING),
-                ToolStatus::Error => (Icon::Error, "error", theme::STATUS_ERROR),
+            let (icon, color) = match status {
+                ToolStatus::Running => (Icon::Running, theme::STATUS_IDLE),
+                ToolStatus::Ok => (Icon::Ok, theme::STATUS_RUNNING),
+                ToolStatus::Error => (Icon::Error, theme::STATUS_ERROR),
             };
-            let t = format!("  {} {label}", icons::g(icon));
+            let t = format!("  {}", icons::g(icon));
             right.push_str(&t);
             right_spans.push(Span::styled(t, Style::new().fg(color)));
         }
@@ -987,9 +1101,50 @@ mod tests {
         let l = lay(&msgs, &state, 60);
         assert_eq!(l.lines.len(), 3); // header, text, summary
         let row = l.block_rows[0].1;
-        assert!(row_text(&l, row).contains("ls"));
+        assert!(row_text(&l, row).contains("Archivos listados"));
         assert_eq!(l.hit_at(5, row), Some(&HitTarget::Toggle("s/0/1/0".into())));
         assert_eq!(l.hit_at(5, 1), None);
+    }
+
+    #[test]
+    fn collapsed_read_describes_action_and_result() {
+        let cases = [
+            (
+                "Read",
+                json!({"file_path": "Cargo.toml"}),
+                None,
+                "Leyendo archivo Cargo.toml",
+            ),
+            (
+                "read-file",
+                json!({"path": "Cargo.toml"}),
+                Some(("", true)),
+                "Error al leer archivo Cargo.toml",
+            ),
+            (
+                "shell",
+                json!({"command": "powershell.exe -Command \"Get-Content 'notas de hoy.md'\""}),
+                Some(("", false)),
+                "Archivo leído notas de hoy.md",
+            ),
+            (
+                "shell",
+                json!({"command": "rtk proxy cat .agents/skills/caveman/SKILL.md"}),
+                Some(("", false)),
+                "Skill cargada caveman",
+            ),
+            (
+                "shell",
+                json!({"command": "cat a; cargo test"}),
+                Some(("", false)),
+                "Comando completado cat a; cargo test",
+            ),
+        ];
+        for (name, args, result, expected) in cases {
+            let msgs = vec![agent(vec![tool(name, args, result)])];
+            let layout = lay(&msgs, &BlockState::default(), 100);
+            assert!(row_text(&layout, layout.block_rows[0].1).contains(expected));
+        }
     }
 
     #[test]
