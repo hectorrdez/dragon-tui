@@ -37,7 +37,7 @@ use crate::panels::roles::label;
 use crate::roles::Role;
 use crate::roles::pool::{AdapterFactory, RolePool};
 use crate::session::store::SessionMeta;
-use crate::text_input::TextInput;
+use crate::text_input::{TextInput, is_text_key};
 use crate::theme::{self, Status};
 
 /// Most messages kept per instance while its turn is still running.
@@ -818,7 +818,7 @@ impl Interact {
             KeyCode::End => self.input.end(),
             KeyCode::Up => self.input.up(),
             KeyCode::Down => self.input.down(),
-            KeyCode::Char(c) if !word => self.input.insert(c),
+            KeyCode::Char(c) if !word || is_text_key(&key).is_some() => self.input.insert(c),
             KeyCode::Enter if !self.input.as_str().trim().is_empty() => {
                 let Some(id) = selected else {
                     self.typing = false;
@@ -846,10 +846,7 @@ impl Interact {
                 prompt.model.pop();
             }
             KeyCode::Char(c)
-                if prompt.field == PromptField::Model
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if prompt.field == PromptField::Model && is_text_key(&key).is_some() =>
             {
                 prompt.model.push(c)
             }

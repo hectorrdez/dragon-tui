@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -19,6 +19,7 @@ use ratatui::widgets::Paragraph;
 use crate::actions::resolve_in_cwd;
 use crate::icons::{self, Icon};
 use crate::interact::{self, Interact};
+use crate::text_input::is_text_key;
 use crate::theme;
 
 /// Biggest file shown; longer files are cut and flagged.
@@ -310,13 +311,7 @@ impl EnrageViewer {
             KeyCode::Backspace => {
                 text.pop();
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                text.push(c)
-            }
+            KeyCode::Char(c) if is_text_key(&key).is_some() => text.push(c),
             _ => {}
         }
         PromptOutcome::Pending

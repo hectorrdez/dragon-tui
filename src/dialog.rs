@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -14,6 +14,7 @@ use ratatui::widgets::{Clear, Paragraph};
 use crate::icons::{self, Icon};
 use crate::models::{self, ModelCache, ModelList};
 use crate::session::store::SessionMeta;
+use crate::text_input::is_text_key;
 use crate::theme;
 
 /// Title used when the user leaves the title field empty.
@@ -236,9 +237,6 @@ impl NewConversationDialog {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
         self.sync_models();
-        let ctrl_or_alt = key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => return DialogResult::Cancel,
             KeyCode::Tab => self.field = self.field.next(),
@@ -263,7 +261,7 @@ impl NewConversationDialog {
                     text.pop();
                 }
             }
-            KeyCode::Char(c) if !ctrl_or_alt => {
+            KeyCode::Char(c) if is_text_key(&key).is_some() => {
                 if let Some(text) = self.text_mut() {
                     text.push(c);
                 }
@@ -449,6 +447,7 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &NewConversationDialog) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;

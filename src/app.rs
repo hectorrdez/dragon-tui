@@ -19,7 +19,7 @@ use crate::orchestrator;
 use crate::panels::agents::{AgentInfo, AgentsPanel};
 use crate::panels::detail::AgentDetail;
 use crate::picker::{Picker, PickerQuestion, PickerResult};
-use crate::text_input::TextInput;
+use crate::text_input::{TextInput, is_text_key};
 use crate::theme::Status;
 use crate::ui;
 use crate::viewer::Viewer;
@@ -1460,7 +1460,7 @@ impl App {
         match key.code {
             KeyCode::Enter if newline => self.input.insert('\n'),
             KeyCode::Enter => self.send(),
-            KeyCode::Char(c) if !word => self.input.insert(c),
+            KeyCode::Char(c) if !word || is_text_key(&key).is_some() => self.input.insert(c),
             KeyCode::Backspace if word => self.input.delete_word_back(),
             KeyCode::Backspace => self.input.backspace(),
             KeyCode::Delete => self.input.delete(),
@@ -2053,6 +2053,26 @@ mod tests {
         type_str(&mut app, "c");
         assert_eq!(app.input.as_str(), "a\nb\nc");
         assert!(app.messages.is_empty(), "newline must not send");
+    }
+
+    #[test]
+    fn altgr_chars_are_typed_into_chat_input() {
+        let mut app = App::new();
+        app.on_key(with_mods(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.on_key(with_mods(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(app.input.as_str(), "@A");
+    }
+
+    #[test]
+    fn ctrl_or_alt_alone_with_a_letter_is_not_typed_into_chat_input() {
+        let mut app = App::new();
+        type_str(&mut app, "x");
+        app.on_key(with_mods(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.on_key(with_mods(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(app.input.as_str(), "x");
     }
 
     #[test]

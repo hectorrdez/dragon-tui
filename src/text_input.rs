@@ -8,12 +8,27 @@
 use std::cell::Cell;
 use std::ops::Range;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// The character a key types into a text field, if it types one.
+///
+/// Plain or Shift+letter types its char. Ctrl and Alt both set is AltGr on
+/// European keyboards (`@ # [ ] { } \ | ~ €`), so it types too. Ctrl alone or
+/// Alt alone is a shortcut, not text.
+pub fn is_text_key(key: &KeyEvent) -> Option<char> {
+    let KeyCode::Char(c) = key.code else {
+        return None;
+    };
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    (ctrl == alt).then_some(c)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TextInput {
@@ -498,5 +513,45 @@ mod tests {
             .unwrap();
         let y = terminal.backend_mut().get_cursor_position().unwrap().y;
         assert_eq!(y, 1, "the cursor row is the last visible row");
+    }
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn altgr_ctrl_alt_types_its_char() {
+        let key = press(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(is_text_key(&key), Some('@'));
+    }
+
+    #[test]
+    fn ctrl_alone_or_alt_alone_is_not_text() {
+        let ctrl = press(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let alt = press(KeyCode::Char('b'), KeyModifiers::ALT);
+        assert_eq!(is_text_key(&ctrl), None);
+        assert_eq!(is_text_key(&alt), None);
+    }
+
+    #[test]
+    fn shift_and_plain_chars_are_text() {
+        let shift = press(KeyCode::Char('A'), KeyModifiers::SHIFT);
+        let plain = press(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(is_text_key(&shift), Some('A'));
+        assert_eq!(is_text_key(&plain), Some('x'));
+    }
+
+    #[test]
+    fn non_char_keys_are_not_text() {
+        let enter = press(KeyCode::Enter, KeyModifiers::NONE);
+        let backspace = press(
+            KeyCode::Backspace,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(is_text_key(&enter), None);
+        assert_eq!(is_text_key(&backspace), None);
     }
 }
