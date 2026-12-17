@@ -1,6 +1,4 @@
-#[allow(dead_code)]
 mod actions;
-#[allow(dead_code)]
 mod agent;
 mod app;
 mod art;
@@ -11,29 +9,22 @@ mod confirm;
 mod dialog;
 mod enrage;
 mod enrage_viewer;
-#[allow(dead_code)]
 mod harness;
 mod icons;
 mod interact;
 mod live;
 mod models;
 mod orchestrator;
-#[allow(dead_code)]
 mod panels;
 mod picker;
-#[allow(dead_code)]
 mod pipeline;
-#[allow(dead_code)]
 mod roles;
-#[allow(dead_code)]
 mod session;
 mod settings;
 mod skills;
 mod stitch;
 mod text_input;
-#[allow(dead_code)]
 mod theme;
-#[allow(dead_code)]
 mod transition;
 mod ui;
 mod usage;

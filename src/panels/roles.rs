@@ -81,6 +81,7 @@ impl RolePanel {
     }
 
     /// Events recorded for `instance_id`, or None when it is not in this panel.
+    #[cfg(test)]
     pub fn events(&self, instance_id: &str) -> Option<&[AgentEvent]> {
         self.instances
             .iter()
@@ -124,24 +125,6 @@ impl RolePanel {
             (self.selected + len - 1) % len
         };
         self.scroll = 0;
-    }
-
-    /// Selects the tab under column offset `x` (0 = first column of the tabs row).
-    /// Returns true when a tab was hit.
-    pub fn select_tab_at(&mut self, x: u16) -> bool {
-        let mut start = 0usize;
-        for (index, instance) in self.instances.iter().enumerate() {
-            let width = instance.id.chars().count() + 2;
-            if (x as usize) >= start && (x as usize) < start + width {
-                if self.selected != index {
-                    self.selected = index;
-                    self.scroll = 0;
-                }
-                return true;
-            }
-            start += width + 1;
-        }
-        false
     }
 
     /// Selects the previous (-1) or next (+1) instance, clamped to the list.
@@ -447,6 +430,8 @@ fn role_icon(role: Role) -> Icon {
     }
 }
 
+// The app does not mount this panel yet (the Enrage viewer draws roles); its tests cover it.
+#[allow(dead_code)]
 pub fn render(frame: &mut Frame, area: Rect, panel: &RolePanel, focused: bool) {
     let title = theme::panel_title(
         role_icon(panel.role),
@@ -484,7 +469,6 @@ mod tests {
             model: "haiku".into(),
             launch: None,
             feature: None,
-            session_id: None,
         }
     }
 

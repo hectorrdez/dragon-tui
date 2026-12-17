@@ -35,6 +35,7 @@ pub fn accent_gradient(t: f32) -> Color {
 
 /// Left accent bar drawn on the selected row.
 /// Same glyph as `Icon::Bar`; the UI draws it through `icons::g(Icon::Bar)`.
+#[cfg(test)]
 pub const SELECTED_BAR: &str = "▌";
 
 /// Selected-row bar for the active icon mode.
@@ -304,11 +305,41 @@ mod tests {
         assert_eq!(border_color(false), BORDER_UNFOCUSED);
     }
 
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
     #[test]
     fn ui_source_has_no_color_literals() {
-        // The palette above is the only place colors are defined.
-        let ui = include_str!("ui.rs");
-        assert!(!ui.contains("Rgb("), "ui.rs must use theme consts");
-        assert!(!ui.contains("Color::"), "ui.rs must use theme consts");
+        // The palette above is the only place colors are defined: every other
+        // source file under src/ must use theme consts, not `Color::`/`Rgb(`.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src, &mut files);
+        assert!(files.len() > 10, "expected src/**/*.rs, found {files:?}");
+
+        let mut offenders = Vec::new();
+        for file in &files {
+            if file.file_name().is_some_and(|name| name == "theme.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(file).expect("read source");
+            for (number, line) in text.lines().enumerate() {
+                if line.contains("Rgb(") || line.contains("Color::") {
+                    offenders.push(format!("{}:{}", file.display(), number + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "use theme consts instead of color literals: {offenders:#?}"
+        );
     }
 }

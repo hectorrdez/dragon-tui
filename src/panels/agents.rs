@@ -95,6 +95,7 @@ impl AgentsPanel {
     }
 
     /// Three fake agents until the session layer feeds real ones.
+    #[cfg(test)]
     pub fn seeded() -> Self {
         Self::new(vec![
             AgentInfo::new("claude-1", "claude-1", "claude-sonnet", Status::Running),
@@ -238,6 +239,7 @@ impl AgentsPanel {
 
     /// Selects the row under a left click at (`column`, `row`) inside `area`,
     /// the panel's full rect. Returns true when a row was hit.
+    #[cfg(test)]
     pub fn handle_click(&mut self, area: Rect, column: u16, row: u16) -> bool {
         match self.hit_test(area, column, row) {
             Some(hit) => {
@@ -280,6 +282,7 @@ fn inside(inner: Rect, column: u16, row: u16) -> bool {
 
 /// Index of the agent drawn at (`column`, `row`) when the panel occupies `area`
 /// and no agent has subagent rows.
+#[cfg(test)]
 pub fn agent_at(area: Rect, agent_count: usize, column: u16, row: u16) -> Option<usize> {
     let inner = theme::panel_block(TITLE, false).inner(area);
     if !inside(inner, column, row) {

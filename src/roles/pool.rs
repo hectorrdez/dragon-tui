@@ -56,7 +56,6 @@ impl RolePool {
             model: model.to_string(),
             launch: None,
             feature: None,
-            session_id: None,
         });
         Ok(id)
     }
@@ -223,6 +222,30 @@ mod tests {
         pool.assign_feature(&id, "019").unwrap();
         assert_eq!(pool.get(&id).unwrap().feature.as_deref(), Some("019"));
         assert!(pool.assign_feature("programador-9", "019").is_err());
+    }
+
+    /// Replacement for the 019 criterion that the routers used to cover: two
+    /// instances of one role coexist, each with the feature assigned by id.
+    #[test]
+    fn two_instances_of_same_role_keep_their_own_features() {
+        let mut pool = RolePool::new();
+        let first = pool.spawn(Role::Programador, "claude", "haiku").unwrap();
+        let second = pool.spawn(Role::Programador, "codex", "gpt").unwrap();
+        pool.assign_feature(&first, "019").unwrap();
+        pool.assign_feature(&second, "059").unwrap();
+
+        assert_eq!(first, "programador-1");
+        assert_eq!(second, "programador-2");
+        let instances = pool.by_role(Role::Programador);
+        assert_eq!(instances.len(), 2);
+        assert_eq!(pool.get(&first).unwrap().feature.as_deref(), Some("019"));
+        assert_eq!(pool.get(&second).unwrap().feature.as_deref(), Some("059"));
+        assert_eq!(pool.get(&second).unwrap().agent_kind, "codex");
+
+        // Reassigning one instance leaves the other untouched.
+        pool.assign_feature(&first, "060").unwrap();
+        assert_eq!(pool.get(&first).unwrap().feature.as_deref(), Some("060"));
+        assert_eq!(pool.get(&second).unwrap().feature.as_deref(), Some("059"));
     }
 
     #[tokio::test]

@@ -66,12 +66,6 @@ impl OpencodeAdapter {
         }
     }
 
-    /// Reuse an existing session instead of creating a new one on `start`.
-    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.session_id = Some(session_id.into());
-        self
-    }
-
     /// Model in `provider/model` form, e.g. `anthropic/claude-sonnet-4`.
     pub fn with_model(
         mut self,

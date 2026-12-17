@@ -21,8 +21,10 @@ pub const TITLE_TOOLS: &str = "Herramientas";
 pub const TITLE_SUBAGENTS: &str = "Subagentes";
 
 /// Marker of a collapsed tool call.
+#[cfg(test)]
 pub const COLLAPSED: &str = "▸";
 /// Marker of an expanded tool call.
+#[cfg(test)]
 pub const EXPANDED: &str = "▾";
 
 /// One tool call, paired with its result once the matching `ToolResult` arrives.
@@ -285,6 +287,7 @@ fn push_subagent(
 
 /// Fake event sequence seeding the detail view of each mock agent until the
 /// session layer feeds real events.
+#[cfg(test)]
 pub fn fake_events() -> Vec<AgentEvent> {
     vec![
         AgentEvent::Thinking("Revisar el adaptador de Codex: el ToolCall llega sin id.\n".into()),

@@ -44,7 +44,6 @@ pub struct RoleInstance {
     /// Launch overrides (orchestrator only); `None` = adapter config alone.
     pub launch: Option<LaunchOverride>,
     pub feature: Option<String>,
-    pub session_id: Option<String>,
 }
 
 #[cfg(test)]

@@ -14,16 +14,19 @@ pub trait AgentAdapter: Send {
     async fn stop(&mut self) -> Result<(), String>;
 }
 
+#[cfg(test)]
 pub struct FakeAdapter {
     events: Vec<AgentEvent>,
 }
 
+#[cfg(test)]
 impl FakeAdapter {
     pub fn new(events: Vec<AgentEvent>) -> Self {
         Self { events }
     }
 }
 
+#[cfg(test)]
 #[async_trait]
 impl AgentAdapter for FakeAdapter {
     async fn start(&mut self) -> Result<EventStream, String> {

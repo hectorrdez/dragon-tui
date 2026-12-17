@@ -462,6 +462,83 @@ mod tests {
         assert!(adapter.start().await.is_err());
     }
 
+    /// Serves one HTTP request with `body` as `text/event-stream`. Returns the
+    /// base URL and the raw request text (head + body) it received.
+    async fn spawn_sse_mock(
+        body: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= head_end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let _ = request_tx.send(String::from_utf8_lossy(&buf).into_owned());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}"), request_rx)
+    }
+
+    #[tokio::test]
+    async fn run_turn_streams_sse_events_from_server() {
+        let (base, request_rx) = spawn_sse_mock(FIXTURE).await;
+        let adapter = StrataAdapter::with_base_url(base);
+        let body = build_request_body(
+            &adapter.model,
+            &[ChatMessage {
+                role: "user".into(),
+                content: "hola".into(),
+            }],
+        );
+        let endpoint = adapter.endpoint();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let text = run_turn(&adapter.client, &endpoint, &body, &tx)
+            .await
+            .expect("run_turn");
+        drop(tx);
+
+        assert_eq!(text, "Hola mundo");
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        assert_eq!(events, expected_events());
+
+        let request = request_rx.await.expect("request captured");
+        assert!(
+            request.starts_with("POST /v1/chat/completions "),
+            "{request}"
+        );
+        assert!(request.contains("\"stream\":true"), "{request}");
+        assert!(request.contains("\"content\":\"hola\""), "{request}");
+    }
+
     #[tokio::test]
     async fn send_after_stop_fails_without_network() {
         let mut adapter = StrataAdapter::with_base_url("http://127.0.0.1:1");
