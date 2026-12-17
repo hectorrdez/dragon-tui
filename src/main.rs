@@ -4,6 +4,7 @@ mod app;
 mod art;
 mod blocks;
 mod chat_filter;
+mod completion;
 mod config;
 mod confirm;
 mod dialog;

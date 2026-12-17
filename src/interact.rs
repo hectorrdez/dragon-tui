@@ -903,6 +903,12 @@ pub(crate) fn session_areas(area: Rect) -> [Rect; 3] {
     .areas(area)
 }
 
+/// Message box (border included) of a session view drawn in `area`.
+pub(crate) fn session_input_box(area: Rect) -> Rect {
+    let [_, _, input_area] = session_areas(area);
+    input_area
+}
+
 /// Text box inside the message box of a session view drawn in `area`.
 pub(crate) fn session_input_text(area: Rect) -> Rect {
     let [_, _, input_area] = session_areas(area);

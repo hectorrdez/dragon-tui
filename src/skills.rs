@@ -58,10 +58,18 @@ pub struct Skill {
     pub origin: Origin,
 }
 
-/// Invocation prefix of `agent`; `None` for agents without skills (Strata).
+/// Agent whose skill folders `agent` reads: Strata uses the Claude Code set (063).
+pub fn skill_source(agent: AgentKind) -> AgentKind {
+    match agent {
+        AgentKind::Strata => AgentKind::ClaudeCode,
+        other => other,
+    }
+}
+
+/// Invocation prefix of `agent`.
 pub fn prefix(agent: AgentKind) -> Option<char> {
     match agent {
-        AgentKind::Strata => None,
+        AgentKind::Strata => Some(PREFIX_CLAUDE),
         AgentKind::ClaudeCode => Some(PREFIX_CLAUDE),
         AgentKind::Codex => Some(PREFIX_CODEX),
         AgentKind::Pi => Some(PREFIX_PI),
@@ -224,7 +232,7 @@ pub fn scan_plugins(root: &Path, max_depth: usize) -> Vec<Skill> {
 /// Project-relative skill folders of `agent`.
 fn local_subdirs(agent: AgentKind) -> &'static [&'static str] {
     match agent {
-        AgentKind::Strata => &[],
+        AgentKind::Strata => &[".claude/skills"],
         AgentKind::ClaudeCode => &[".claude/skills"],
         AgentKind::Codex => &[".codex/skills", ".agents/skills"],
         AgentKind::Pi => &[".pi/skills"],
@@ -235,7 +243,7 @@ fn local_subdirs(agent: AgentKind) -> &'static [&'static str] {
 /// Home-relative skill folders of `agent`.
 fn global_subdirs(agent: AgentKind) -> &'static [&'static str] {
     match agent {
-        AgentKind::Strata => &[],
+        AgentKind::Strata => &[".claude/skills"],
         AgentKind::ClaudeCode => &[".claude/skills"],
         AgentKind::Codex => &[".codex/skills", ".agents/skills"],
         AgentKind::Pi => &[".pi/agent/skills"],
@@ -263,6 +271,7 @@ pub fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
 /// All skills of `agent` visible from `cwd`, sorted by name. Local beats global
 /// beats plugin on equal names; nearer folders beat farther ones.
 pub fn discover(agent: AgentKind, cwd: &Path, home: Option<&Path>) -> Vec<Skill> {
+    let agent = skill_source(agent);
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Skill> = Vec::new();
     let mut add = |skills: Vec<Skill>| {
@@ -467,15 +476,6 @@ fn truncate(text: &str, max: usize) -> String {
     cut
 }
 
-pub fn query_of(input: &str) -> Option<&str> {
-    let q = input.strip_prefix('/')?;
-    if q.chars().any(char::is_whitespace) {
-        None
-    } else {
-        Some(q)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,7 +554,11 @@ mod tests {
         assert_eq!(names(AgentKind::Codex), vec!["x1", "x2"]);
         assert_eq!(names(AgentKind::Opencode), vec!["o1"]);
         assert_eq!(names(AgentKind::Pi), vec!["p1"]);
-        assert!(names(AgentKind::Strata).is_empty());
+        assert_eq!(
+            names(AgentKind::Strata),
+            vec!["c1"],
+            "Strata reads the Claude set"
+        );
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&cwd);
     }
@@ -651,13 +655,23 @@ mod tests {
 
     #[test]
     fn prefix_per_agent() {
-        assert_eq!(prefix(AgentKind::Strata), None);
-        for agent in [AgentKind::ClaudeCode, AgentKind::Pi, AgentKind::Opencode] {
+        for agent in [
+            AgentKind::Strata,
+            AgentKind::ClaudeCode,
+            AgentKind::Pi,
+            AgentKind::Opencode,
+        ] {
             assert_eq!(prefix(agent), Some('/'));
         }
         assert_eq!(prefix(AgentKind::Codex), Some('$'));
         assert_eq!(agent_from_id("claude-code"), Some(AgentKind::ClaudeCode));
         assert_eq!(agent_from_id("nope"), None);
+    }
+
+    #[test]
+    fn strata_uses_the_claude_skill_source() {
+        assert_eq!(skill_source(AgentKind::Strata), AgentKind::ClaudeCode);
+        assert_eq!(skill_source(AgentKind::Codex), AgentKind::Codex);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
-use crate::app::{App, Focus, Role};
+use crate::app::{App, Focus, Role, SkillField};
 use crate::art::ArtSize;
 use crate::enrage::{self, MODE_NAME};
 use crate::icons::{self, Icon};
@@ -41,6 +41,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     frame.render_widget(Block::new().style(Style::new().bg(theme::CANVAS_BG)), area);
 
     let ([left, center, right], status_bar) = layout(area);
+    let columns = [left, center, right];
     // Settings and the agent detail view take the whole main area (all three columns).
     let main = Rect::new(left.x, left.y, right.right() - left.x, left.height);
 
@@ -61,6 +62,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
         orchestrator::render_panel(frame, right, &app.interact, orch_focused, enrage.dir());
         if let Some(prompt) = &app.interact.prompt {
             interact::render_prompt(frame, area, prompt);
+        }
+        if let Some(view) = app.skill_menu(SkillField::Interact)
+            && let Some(anchor) = app.enrage_skill_anchor(columns)
+        {
+            crate::skills::render(frame, anchor, &view);
         }
         if selected.is_some() || app.interact.captures_input() {
             interact::key_hints(&app.interact, selected.is_some())
@@ -329,7 +335,7 @@ fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
         render_messages(frame, messages_area, app);
     }
     render_input(frame, input_area, app, focused);
-    if let Some(view) = app.skill_menu() {
+    if let Some(view) = app.skill_menu(SkillField::Chat) {
         crate::skills::render(frame, input_area, &view);
     }
 }

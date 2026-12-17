@@ -60,9 +60,22 @@ impl TextInput {
     }
 
     /// Replaces the text; the cursor goes to its end.
+    #[allow(dead_code)] // tests set whole texts; the menus replace words instead
     pub fn set(&mut self, text: &str) {
         self.text = text.to_string();
         self.cursor = self.text.len();
+    }
+
+    /// Text before the cursor.
+    pub fn before_cursor(&self) -> &str {
+        &self.text[..self.cursor]
+    }
+
+    /// Replaces the text from byte `start` up to the cursor with `insert`; the
+    /// cursor goes to the end of `insert` and the text after it stays.
+    pub fn replace_before_cursor(&mut self, start: usize, insert: &str) {
+        self.text.replace_range(start..self.cursor, insert);
+        self.cursor = start + insert.len();
     }
 
     #[allow(dead_code)] // part of the API; the chat and prompts clear through `take`
@@ -513,6 +526,18 @@ mod tests {
             .unwrap();
         let y = terminal.backend_mut().get_cursor_position().unwrap().y;
         assert_eq!(y, 1, "the cursor row is the last visible row");
+    }
+
+    #[test]
+    fn replace_before_cursor_touches_only_the_word() {
+        let mut input = at("hola /de tail", 8);
+        input.replace_before_cursor(5, "/deploy ");
+        assert_eq!(input.as_str(), "hola /deploy  tail");
+        assert_eq!(input.before_cursor(), "hola /deploy ");
+        let mut plain = at("/dep", 4);
+        plain.replace_before_cursor(0, "/deploy ");
+        assert_eq!(plain.as_str(), "/deploy ");
+        assert_eq!(plain.before_cursor(), "/deploy ");
     }
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
