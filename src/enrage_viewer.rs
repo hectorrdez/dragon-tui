@@ -56,16 +56,25 @@ impl Doc {
         self.lines.len().saturating_sub(self.height.get().max(1))
     }
 
+    /// Moves the view `lines` towards the top, never above line 0.
+    pub fn scroll_up(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    /// Moves the view `lines` towards the end, never past the last page.
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_add(lines).min(self.max_scroll());
+    }
+
     fn handle_key(&mut self, code: KeyCode) {
         let page = self.height.get().max(1);
-        let max = self.max_scroll();
         match code {
-            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::Down => self.scroll = (self.scroll + 1).min(max),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
-            KeyCode::PageDown => self.scroll = (self.scroll + page).min(max),
+            KeyCode::Up => self.scroll_up(1),
+            KeyCode::Down => self.scroll_down(1),
+            KeyCode::PageUp => self.scroll_up(page),
+            KeyCode::PageDown => self.scroll_down(page),
             KeyCode::Home => self.scroll = 0,
-            KeyCode::End => self.scroll = max,
+            KeyCode::End => self.scroll = self.max_scroll(),
             _ => {}
         }
     }

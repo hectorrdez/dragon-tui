@@ -34,6 +34,9 @@ use crate::transition::{Direction, Transition};
 /// Lines moved by one PageUp / PageDown press.
 pub const PAGE_LINES: u16 = 5;
 
+/// Lines moved by one mouse wheel notch (feature 048).
+pub const WHEEL_LINES: u16 = 3;
+
 /// Panel that currently receives focus. Tab cycles it forward, BackTab backward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -992,16 +995,24 @@ impl App {
         }
     }
 
-    /// Left click inside the Agents panel selects the row under the cursor and
-    /// focuses the panel. `screen` is the full terminal area.
+    /// Mouse entry point. A left click selects what is under the cursor; the
+    /// wheel scrolls the view (feature 048). `screen` is the full terminal area.
     pub fn on_mouse(&mut self, mouse: MouseEvent, screen: Rect) {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left)
-            || self.confirm.is_some()
-            || self.dialog.is_some()
-        {
+        if self.confirm.is_some() || self.dialog.is_some() {
             return;
         }
         let (columns, _) = ui::layout(screen);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.on_left_click(mouse, columns),
+            MouseEventKind::ScrollUp => self.on_wheel(mouse, columns, true),
+            MouseEventKind::ScrollDown => self.on_wheel(mouse, columns, false),
+            _ => {}
+        }
+    }
+
+    /// Left click inside the Agents panel selects the row under the cursor and
+    /// focuses the panel.
+    fn on_left_click(&mut self, mouse: MouseEvent, columns: [Rect; 3]) {
         if self.enrage_active {
             self.on_enrage_click(mouse, columns);
             return;
@@ -1015,22 +1026,106 @@ impl App {
         self.on_lifecycle_click(mouse, columns);
     }
 
+    /// Mouse wheel (`up` = towards older content, like PageUp). Routed in the
+    /// same order as `on_key`: the full-screen viewer, settings, the agent
+    /// detail, then the Enrage view under the cursor or else the chat.
+    /// Confirm and dialog block it (see `on_mouse`).
+    fn on_wheel(&mut self, mouse: MouseEvent, columns: [Rect; 3], up: bool) {
+        let lines = usize::from(WHEEL_LINES);
+        if let Some(viewer) = self.viewer.as_mut() {
+            if up {
+                viewer.scroll_up(lines);
+            } else {
+                viewer.scroll_down(lines);
+            }
+            return;
+        }
+        if self.save_prompt.is_some() {
+            return;
+        }
+        if let Some(settings) = self.settings.as_mut() {
+            // Same as the Up/Down arrows, one row per line of the step.
+            if !settings.is_editing() {
+                for _ in 0..WHEEL_LINES {
+                    if up {
+                        settings.select_prev();
+                    } else {
+                        settings.select_next();
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(id) = self.open_detail.as_ref() {
+            if let Some(detail) = self.details.get_mut(id) {
+                if up {
+                    detail.scroll_reasoning_up(lines);
+                } else {
+                    detail.scroll_reasoning_down(lines);
+                }
+            }
+            return;
+        }
+        if self.enrage_active {
+            self.on_enrage_wheel(mouse, columns, up);
+            return;
+        }
+        self.scroll_chat(up, WHEEL_LINES);
+    }
+
+    /// Wheel in Enrage: scrolls the orchestrator panel when it is under the
+    /// cursor, else the file or session tab of the viewer. Focus and selection do
+    /// not change; nothing moves anywhere else.
+    fn on_enrage_wheel(&mut self, mouse: MouseEvent, columns: [Rect; 3], up: bool) {
+        if self.interact.prompt.is_some() {
+            return;
+        }
+        let lines = usize::from(WHEEL_LINES);
+        let point = ratatui::layout::Position::new(mouse.column, mouse.row);
+        if orchestrator_panel(columns).contains(point) {
+            // Up = older rows (offset grows); down = newer, never below the tail.
+            let offset = self.interact.orch_scroll.get();
+            self.interact.orch_scroll.set(if up {
+                offset.saturating_add(lines)
+            } else {
+                offset.saturating_sub(lines)
+            });
+            return;
+        }
+        let Some(state) = self.enrage.as_mut() else {
+            return;
+        };
+        let Some(id) = state.wheel(enrage_view(columns), mouse.column, mouse.row, up, lines) else {
+            return;
+        };
+        if let Some(detail) = self.interact.details.get_mut(&id) {
+            if up {
+                detail.scroll_reasoning_up(lines);
+            } else {
+                detail.scroll_reasoning_down(lines);
+            }
+        }
+    }
+
+    /// Moves the chat view `lines` towards older messages (`up`) or towards the
+    /// newest ones. Never below the bottom.
+    fn scroll_chat(&mut self, up: bool, lines: u16) {
+        self.scroll = if up {
+            self.scroll.saturating_add(lines)
+        } else {
+            self.scroll.saturating_sub(lines)
+        };
+    }
+
     /// Left click in Enrage: focuses the pipeline or role panel and selects the clicked instance.
     fn on_enrage_click(&mut self, mouse: MouseEvent, columns: [Rect; 3]) {
         if self.interact.prompt.is_some() {
             return;
         }
-        let main = Rect::new(
-            columns[0].x,
-            columns[0].y,
-            columns[2].right() - columns[0].x,
-            columns[0].height,
-        );
         let Some(state) = self.enrage.as_mut() else {
             return;
         };
-        let (view, _) = interact::split_main(main);
-        state.click(view, mouse.column, mouse.row);
+        state.click(enrage_view(columns), mouse.column, mouse.row);
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
@@ -1064,8 +1159,8 @@ impl App {
             KeyCode::Backspace => {
                 self.input.pop();
             }
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(PAGE_LINES),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE_LINES),
+            KeyCode::PageUp => self.scroll_chat(true, PAGE_LINES),
+            KeyCode::PageDown => self.scroll_chat(false, PAGE_LINES),
             _ => {}
         }
         if !self.input.starts_with('/') {
@@ -1444,6 +1539,26 @@ impl Default for App {
     }
 }
 
+/// Main area of the Enrage mode (all three columns).
+fn enrage_main(columns: [Rect; 3]) -> Rect {
+    Rect::new(
+        columns[0].x,
+        columns[0].y,
+        columns[2].right() - columns[0].x,
+        columns[0].height,
+    )
+}
+
+/// Left part of the Enrage view (pipeline and viewer) for the three-column layout.
+fn enrage_view(columns: [Rect; 3]) -> Rect {
+    interact::split_main(enrage_main(columns)).0
+}
+
+/// Right part of the Enrage mode: the orchestrator panel.
+fn orchestrator_panel(columns: [Rect; 3]) -> Rect {
+    interact::split_main(enrage_main(columns)).1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1756,6 +1871,205 @@ mod tests {
         app.on_mouse(click, screen);
         assert_eq!(app.agents.selected, 0);
         assert_eq!(app.focus, Focus::Chat);
+    }
+
+    fn wheel_screen() -> Rect {
+        Rect::new(0, 0, 120, 40)
+    }
+
+    /// One wheel notch at (`x`, `y`): `up` = ScrollUp, else ScrollDown.
+    fn turn(app: &mut App, up: bool, x: u16, y: u16) {
+        let kind = if up {
+            MouseEventKind::ScrollUp
+        } else {
+            MouseEventKind::ScrollDown
+        };
+        let mouse = MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(mouse, wheel_screen());
+    }
+
+    #[test]
+    fn wheel_scrolls_chat_up_and_never_below_bottom() {
+        let mut app = App::new();
+        turn(&mut app, true, 60, 10);
+        assert_eq!(app.scroll, WHEEL_LINES);
+        turn(&mut app, true, 60, 10);
+        assert_eq!(app.scroll, WHEEL_LINES * 2);
+        turn(&mut app, false, 60, 10);
+        assert_eq!(app.scroll, WHEEL_LINES);
+        for _ in 0..3 {
+            turn(&mut app, false, 60, 10);
+        }
+        assert_eq!(app.scroll, 0, "scroll never goes below the bottom");
+    }
+
+    #[test]
+    fn wheel_moves_full_screen_viewer_within_both_ends() {
+        let mut app = App::new();
+        let text = (0..30)
+            .map(|i| format!("linea {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.viewer = Some(Viewer::new("notas", &text));
+        // 30 lines and 20 rows shown: the last page starts at line 10.
+        for _ in 0..10 {
+            turn(&mut app, false, 60, 10);
+        }
+        assert_eq!(
+            app.viewer.as_ref().unwrap().scroll,
+            10,
+            "clamped at the end"
+        );
+        for _ in 0..10 {
+            turn(&mut app, true, 60, 10);
+        }
+        assert_eq!(app.viewer.as_ref().unwrap().scroll, 0, "clamped at the top");
+        assert_eq!(app.scroll, 0, "chat untouched while the viewer is open");
+    }
+
+    #[test]
+    fn wheel_moves_open_agent_detail_reasoning() {
+        let mut app = App::seeded();
+        app.open_detail = Some("claude-1".into());
+        turn(&mut app, true, 60, 10);
+        assert_eq!(
+            app.details["claude-1"].reasoning_scroll,
+            usize::from(WHEEL_LINES)
+        );
+        for _ in 0..3 {
+            turn(&mut app, false, 60, 10);
+        }
+        assert_eq!(app.details["claude-1"].reasoning_scroll, 0);
+        assert_eq!(app.scroll, 0, "chat untouched while the detail is open");
+    }
+
+    #[test]
+    fn wheel_moves_settings_selection_like_arrows() {
+        let root = temp_store_root("wheel-settings");
+        let mut app = App::new();
+        app.settings = Some(SettingsScreen::open(root.clone()));
+        turn(&mut app, false, 60, 10);
+        assert_eq!(
+            app.settings.as_ref().unwrap().selected,
+            usize::from(WHEEL_LINES)
+        );
+        for _ in 0..30 {
+            turn(&mut app, false, 60, 10);
+        }
+        assert_eq!(
+            app.settings.as_ref().unwrap().selected,
+            crate::settings::ORCH_ROW,
+            "clamped at the last row"
+        );
+        turn(&mut app, true, 60, 10);
+        assert!(app.settings.as_ref().unwrap().selected < crate::settings::ORCH_ROW);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn wheel_is_blocked_by_confirm_and_dialog() {
+        let mut app = App::new();
+        app.dialog = Some(NewConversationDialog::new());
+        turn(&mut app, true, 60, 10);
+        assert_eq!(app.scroll, 0);
+        app.dialog = None;
+        app.confirm = Some(ConfirmModal::new(
+            crate::confirm::ConfirmAction::DeleteAgent("x".into()),
+            "Borrar",
+            "¿seguro?",
+        ));
+        turn(&mut app, true, 60, 10);
+        assert_eq!(app.scroll, 0);
+        assert!(app.confirm.is_some(), "the wheel does not answer the modal");
+    }
+
+    #[test]
+    fn wheel_in_enrage_scrolls_only_the_viewer_under_the_cursor() {
+        let fx = FakeHarness::new("wheel-enrage", HISTORY);
+        let mut app = enrage_app("wheel-enrage", &fx);
+        app.interact
+            .spawn(crate::roles::Role::Programador, "claude", "haiku")
+            .unwrap();
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
+        app.enrage_active = true;
+
+        let (columns, _) = ui::layout(wheel_screen());
+        let [_, pipeline, viewer] = crate::enrage::areas(enrage_view(columns));
+        let on_pipeline = (pipeline.x + 1, pipeline.y + 1);
+        let on_viewer = (viewer.x + 1, viewer.y + 1);
+
+        let text = (0..60)
+            .map(|i| format!("fila {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.enrage.as_mut().unwrap().open_text("doc.txt", &text);
+        let doc_scroll = |app: &App| match &app.enrage.as_ref().unwrap().viewer.tabs[0].content {
+            crate::enrage_viewer::Content::File(doc) => doc.scroll,
+            crate::enrage_viewer::Content::Agent(_) => panic!("expected a file tab"),
+        };
+        let focus_before = app.enrage.as_ref().unwrap().focus;
+
+        turn(&mut app, false, on_pipeline.0, on_pipeline.1);
+        assert_eq!(doc_scroll(&app), 0, "pipeline has no scroll");
+
+        turn(&mut app, false, on_viewer.0, on_viewer.1);
+        assert_eq!(doc_scroll(&app), usize::from(WHEEL_LINES));
+        turn(&mut app, true, on_viewer.0, on_viewer.1);
+        assert_eq!(doc_scroll(&app), 0);
+        assert_eq!(app.scroll, 0, "chat is not shown in Enrage");
+        assert_eq!(
+            app.enrage.as_ref().unwrap().focus,
+            focus_before,
+            "focus kept"
+        );
+
+        // An agent tab scrolls its session reasoning instead.
+        app.enrage.as_mut().unwrap().open_instance("programador-1");
+        app.enrage.as_mut().unwrap().focus_viewer();
+        let info = AgentInfo::new("programador-1", "programador-1", "haiku", Status::Idle);
+        app.interact
+            .details
+            .insert("programador-1".into(), AgentDetail::new(&info));
+        turn(&mut app, true, on_viewer.0, on_viewer.1);
+        assert_eq!(
+            app.interact.details["programador-1"].reasoning_scroll,
+            usize::from(WHEEL_LINES)
+        );
+    }
+
+    #[test]
+    fn wheel_over_orchestrator_panel_moves_only_its_offset() {
+        let fx = FakeHarness::new("wheel-orch", HISTORY);
+        let mut app = enrage_app("wheel-orch", &fx);
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
+        app.enrage_active = true;
+
+        let (columns, _) = ui::layout(wheel_screen());
+        let panel = orchestrator_panel(columns);
+        let on_panel = (panel.x + 1, panel.y + 1);
+        let [_, pipeline, viewer] = crate::enrage::areas(enrage_view(columns));
+        let offset = |app: &App| app.interact.orch_scroll.get();
+
+        turn(&mut app, true, on_panel.0, on_panel.1);
+        assert_eq!(offset(&app), usize::from(WHEEL_LINES), "up = older");
+        turn(&mut app, true, on_panel.0, on_panel.1);
+        assert_eq!(offset(&app), usize::from(WHEEL_LINES) * 2);
+        turn(&mut app, false, on_panel.0, on_panel.1);
+        assert_eq!(offset(&app), usize::from(WHEEL_LINES), "down = newer");
+        for _ in 0..3 {
+            turn(&mut app, false, on_panel.0, on_panel.1);
+        }
+        assert_eq!(offset(&app), 0, "never below the tail");
+
+        turn(&mut app, true, pipeline.x + 1, pipeline.y + 1);
+        turn(&mut app, true, viewer.x + 1, viewer.y + 1);
+        assert_eq!(offset(&app), 0, "wheel elsewhere does not move the panel");
+        assert_eq!(app.scroll, 0, "chat untouched");
     }
 
     use crate::agent::adapter::{AgentAdapter, FakeAdapter};

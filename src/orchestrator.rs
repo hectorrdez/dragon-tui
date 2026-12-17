@@ -697,7 +697,13 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
 
     let lines = interact::chat_lines(it.orchestrator_chat().map_or(&[], Vec::as_slice), true);
-    interact::render_chat(frame, chat_area, lines);
+    // Keeps the clamped offset, so the next wheel step starts from what is shown.
+    it.orch_scroll.set(interact::render_chat(
+        frame,
+        chat_area,
+        lines,
+        it.orch_scroll.get(),
+    ));
     let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
     let text = if typing_here {
         format!("> {}_", it.input)
@@ -1152,6 +1158,53 @@ mod tests {
         assert!(text.contains("Orquestador"));
         assert!(text.contains("OK spawn programador-1"));
         assert!(text.contains("o para escribir"));
+    }
+
+    #[test]
+    fn panel_offset_is_clamped_to_the_rows_and_zero_follows_the_tail() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, mut enrage, _log) = fixture("offset");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        for i in 0..20 {
+            it.system_line("orquestador-1", &format!("linea {i:02}"));
+        }
+        // 10 rows: 2 border rows and the input line leave 7 rows of transcript.
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        let mut draw = |it: &Interact| {
+            terminal
+                .draw(|f| render_panel(f, f.area(), it, true))
+                .unwrap();
+            buffer_rows(terminal.backend())
+        };
+
+        it.orch_scroll.set(1000);
+        draw(&it);
+        let top = it.orch_scroll.get();
+        assert!(
+            top > 0 && top < 1000,
+            "clamped to the rows that exist, got {top}"
+        );
+
+        let tail = draw(&it); // same offset: same view
+        assert_eq!(it.orch_scroll.get(), top);
+        assert!(
+            tail.contains("linea 00"),
+            "clamped offset reaches the first line"
+        );
+
+        it.orch_scroll.set(0);
+        let follow = draw(&it);
+        assert!(
+            follow.contains("linea 19"),
+            "offset 0 follows the newest line"
+        );
+        assert!(!follow.contains("linea 00"));
+
+        it.orch_scroll.set(1);
+        let one_up = draw(&it);
+        assert!(one_up.contains("linea 18"), "one row up from the tail");
+        assert!(!one_up.contains("linea 19"));
     }
 
     type Made = Arc<Mutex<Vec<(String, String, Option<LaunchOverride>)>>>;

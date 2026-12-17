@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::agent::event::AgentEvent;
-use crate::enrage_viewer::{self, EnrageViewer};
+use crate::enrage_viewer::{self, Content, EnrageViewer};
 use crate::harness::watcher::HarnessEvent;
 use crate::harness::{self, HarnessState};
 use crate::icons::{self, Icon};
@@ -291,6 +291,36 @@ impl EnrageState {
             return true;
         }
         false
+    }
+
+    /// Mouse wheel at (`col`, `row`) over the Enrage view drawn in `area` (same
+    /// geometry as `click`). A file tab under the cursor scrolls in place, with
+    /// no change of focus or selection. An agent tab is shown by the session
+    /// view, so its id is returned for the caller to scroll the session. Nothing
+    /// is returned for points outside the viewer.
+    pub fn wheel(
+        &mut self,
+        area: Rect,
+        col: u16,
+        row: u16,
+        up: bool,
+        lines: usize,
+    ) -> Option<String> {
+        let [_, _, viewer_area] = areas(area);
+        if !viewer_area.contains(ratatui::layout::Position::new(col, row)) {
+            return None;
+        }
+        match self
+            .viewer
+            .tabs
+            .get_mut(self.viewer.active)
+            .map(|t| &mut t.content)?
+        {
+            Content::File(doc) if up => doc.scroll_up(lines),
+            Content::File(doc) => doc.scroll_down(lines),
+            Content::Agent(id) => return Some(id.clone()),
+        }
+        None
     }
 
     /// Moves the focus pipeline -> viewer -> orchestrator -> pipeline (or the

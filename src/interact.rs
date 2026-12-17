@@ -5,6 +5,7 @@
 //! by instance id and the per-instance session views. Selection itself lives
 //! in the Enrage role panels (`EnrageState::selected_instance_id`).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -206,6 +207,10 @@ pub struct Interact {
     /// Directory of `config.json`, read fresh when the orchestrator relaunches
     /// (feature 043). `None` = no config (tests): instances keep their values.
     config_dir: Option<std::path::PathBuf>,
+    /// Rows the orchestrator panel is scrolled up from its tail (0 = follow the
+    /// newest output). Set by the wheel; clamped to the rows that exist by the
+    /// render (feature 048).
+    pub orch_scroll: Cell<usize>,
 }
 
 impl Interact {
@@ -227,6 +232,7 @@ impl Interact {
             prompt: None,
             orch: OrchState::default(),
             config_dir: None,
+            orch_scroll: Cell::new(0),
         }
     }
 
@@ -769,7 +775,7 @@ pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &s
     let inner = block.inner(chat_area);
     frame.render_widget(block, chat_area);
     let lines = chat_lines(interact.chats.get(id).map_or(&[], Vec::as_slice), false);
-    render_chat(frame, inner, lines);
+    render_chat(frame, inner, lines, 0);
 
     let block = theme::panel_block(
         theme::panel_title(Icon::Prompt, "Mensaje", None, interact.typing),
@@ -815,13 +821,23 @@ pub fn chat_lines(chat: &[ChatLine], hide_noise: bool) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Paints `lines` wrapped, scrolled to the last row ratatui really renders
-/// (feature 044: same `Paragraph`, same wrap, same row count).
-pub fn render_chat(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
+/// Paints `lines` wrapped. `from_bottom` rows are skipped from the tail (0 = the
+/// newest row is the last one shown). Rows are counted as ratatui really wraps
+/// them (feature 044: same `Paragraph`, same wrap, same row count). Returns the
+/// offset actually used, clamped to the rows that exist.
+pub fn render_chat(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    from_bottom: usize,
+) -> usize {
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let rows = paragraph.line_count(area.width);
-    let overflow = u16::try_from(rows.saturating_sub(area.height as usize)).unwrap_or(u16::MAX);
-    frame.render_widget(paragraph.scroll((overflow, 0)), area);
+    let max = rows.saturating_sub(area.height as usize);
+    let from_bottom = from_bottom.min(max);
+    let top = u16::try_from(max - from_bottom).unwrap_or(u16::MAX);
+    frame.render_widget(paragraph.scroll((top, 0)), area);
+    from_bottom
 }
 
 /// Input line: wraps, and keeps the tail (the cursor) visible when it is longer
