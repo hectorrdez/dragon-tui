@@ -143,6 +143,7 @@ mod tests {
             role: "backend".to_string(),
             commit: None,
             title: None,
+            board_stage: None,
         }
     }
 

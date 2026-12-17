@@ -34,6 +34,9 @@ pub struct FeatureInfo {
     pub commit: Option<String>,
     /// Front-matter `title` of `features/{id}_{slug}.md`, when the file is readable.
     pub title: Option<String>,
+    /// Board stage key (a `stages` key of `kanban.json`, e.g. `testing`) of the
+    /// card, when known. No local file records it yet, so it stays `None`.
+    pub board_stage: Option<String>,
 }
 
 /// One board stage from `kanban.json`. Missing fields become empty strings.

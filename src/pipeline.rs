@@ -62,23 +62,64 @@ impl Stage {
     }
 }
 
-/// Maps a feature to its pipeline stage.
+/// Column of a board stage key from `kanban.json` (`stages` keys): idea and
+/// ready -> Refinar, doing -> Implementar, testing -> Testear, pre, review, pro
+/// and done -> Desplegar. Unknown keys return `None`.
+pub fn board_column(key: &str) -> Option<Stage> {
+    match key {
+        "idea" | "ready" => Some(Stage::Refinar),
+        "doing" => Some(Stage::Implementar),
+        "testing" => Some(Stage::Testear),
+        "pre" | "review" | "pro" | "done" => Some(Stage::Desplegar),
+        _ => None,
+    }
+}
+
+/// Column of a feature from its `history.md` state and, optionally, the column
+/// of its board stage (see `board_column`). This is the whole rule table:
 ///
-/// From `history.md` state: PENDING -> Refinar, IN_PROCESS -> Implementar,
-/// TESTING -> Testear, ENDED -> Desplegar. States the harness does not define
-/// (`Other`) return `None` and are left off the board.
+/// - `PENDING` -> Refinar and `ENDED` -> Desplegar always; `history.md` wins.
+/// - `IN_PROCESS` -> Implementar and `TESTING` -> Testear, but a board stage
+///   that is one of those two columns refines them (the card moved on the
+///   board before the history was rewritten). A board stage in any other
+///   column contradicts the history and is ignored.
+/// - `Other` (state the harness does not define) -> `None`, left off the board.
 ///
-/// `kanban` is where a refinement by the card's board stage (e.g. `pre`, `pro`)
-/// would go. The read-only model does not carry a per-card stage yet, so today
-/// the history state alone decides and `kanban` is ignored.
-pub fn stage_of(feature: &FeatureInfo, _kanban: Option<&KanbanConfig>) -> Option<Stage> {
-    match feature.state {
+/// `board` = `None` gives the history-only mapping.
+pub fn column_for(state: FeatureState, board: Option<Stage>) -> Option<Stage> {
+    match state {
         FeatureState::Pending => Some(Stage::Refinar),
-        FeatureState::InProcess => Some(Stage::Implementar),
-        FeatureState::Testing => Some(Stage::Testear),
         FeatureState::Ended => Some(Stage::Desplegar),
+        FeatureState::InProcess => refine(Stage::Implementar, board),
+        FeatureState::Testing => refine(Stage::Testear, board),
         FeatureState::Other => None,
     }
+}
+
+/// Board column when it is one of the two columns history can name, else the
+/// history column.
+fn refine(history: Stage, board: Option<Stage>) -> Option<Stage> {
+    match board {
+        Some(Stage::Implementar) | Some(Stage::Testear) => board,
+        _ => Some(history),
+    }
+}
+
+/// Maps a feature to its pipeline stage.
+///
+/// Without a board (`kanban` is `None`) this is the history-only mapping of
+/// `column_for`. With a board, the card's `board_stage` is looked up in
+/// `kanban.stages` (unknown keys are ignored) and fed to `column_for`.
+pub fn stage_of(feature: &FeatureInfo, kanban: Option<&KanbanConfig>) -> Option<Stage> {
+    let board = kanban.and_then(|config| {
+        let key = feature.board_stage.as_deref()?;
+        config
+            .stages
+            .contains_key(key)
+            .then(|| board_column(key))
+            .flatten()
+    });
+    column_for(feature.state, board)
 }
 
 /// One feature shown as a card.
@@ -307,7 +348,149 @@ mod tests {
             role: "backend".into(),
             commit: None,
             title: None,
+            board_stage: None,
         }
+    }
+
+    /// Kanban config whose `stages` are the real board keys of this repo.
+    fn board() -> KanbanConfig {
+        let keys = [
+            "idea", "ready", "doing", "testing", "pre", "review", "pro", "done",
+        ];
+        KanbanConfig {
+            stages: keys
+                .iter()
+                .map(|k| (k.to_string(), Default::default()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn on_board(mut f: FeatureInfo, key: &str) -> FeatureInfo {
+        f.board_stage = Some(key.into());
+        f
+    }
+
+    #[test]
+    fn board_column_maps_every_stage_key() {
+        let cases = [
+            ("idea", Some(Stage::Refinar)),
+            ("ready", Some(Stage::Refinar)),
+            ("doing", Some(Stage::Implementar)),
+            ("testing", Some(Stage::Testear)),
+            ("pre", Some(Stage::Desplegar)),
+            ("review", Some(Stage::Desplegar)),
+            ("pro", Some(Stage::Desplegar)),
+            ("done", Some(Stage::Desplegar)),
+            ("nope", None),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(board_column(key), expected, "key {key}");
+        }
+    }
+
+    #[test]
+    fn column_for_history_only_without_board() {
+        assert_eq!(
+            column_for(FeatureState::Pending, None),
+            Some(Stage::Refinar)
+        );
+        assert_eq!(
+            column_for(FeatureState::InProcess, None),
+            Some(Stage::Implementar)
+        );
+        assert_eq!(
+            column_for(FeatureState::Testing, None),
+            Some(Stage::Testear)
+        );
+        assert_eq!(
+            column_for(FeatureState::Ended, None),
+            Some(Stage::Desplegar)
+        );
+        assert_eq!(column_for(FeatureState::Other, None), None);
+    }
+
+    #[test]
+    fn column_for_board_refines_only_in_process_and_testing() {
+        // Board moved an in-process or testing card to a column history can name.
+        assert_eq!(
+            column_for(FeatureState::InProcess, Some(Stage::Testear)),
+            Some(Stage::Testear)
+        );
+        assert_eq!(
+            column_for(FeatureState::Testing, Some(Stage::Implementar)),
+            Some(Stage::Implementar)
+        );
+        // Contradicting board stages are ignored: history wins.
+        assert_eq!(
+            column_for(FeatureState::InProcess, Some(Stage::Desplegar)),
+            Some(Stage::Implementar)
+        );
+        assert_eq!(
+            column_for(FeatureState::Testing, Some(Stage::Refinar)),
+            Some(Stage::Testear)
+        );
+        // PENDING and ENDED are authoritative.
+        assert_eq!(
+            column_for(FeatureState::Pending, Some(Stage::Implementar)),
+            Some(Stage::Refinar)
+        );
+        assert_eq!(
+            column_for(FeatureState::Ended, Some(Stage::Testear)),
+            Some(Stage::Desplegar)
+        );
+        // Unknown history state stays off the board even with a board stage.
+        assert_eq!(column_for(FeatureState::Other, Some(Stage::Testear)), None);
+    }
+
+    #[test]
+    fn stage_of_without_kanban_ignores_board_stage() {
+        let f = on_board(feature("001", "a", FeatureState::InProcess), "testing");
+        assert_eq!(stage_of(&f, None), Some(Stage::Implementar));
+    }
+
+    #[test]
+    fn stage_of_with_kanban_uses_board_stage_when_consistent() {
+        let kanban = board();
+        let testing = on_board(feature("001", "a", FeatureState::InProcess), "testing");
+        assert_eq!(stage_of(&testing, Some(&kanban)), Some(Stage::Testear));
+
+        let contradicting = on_board(feature("002", "b", FeatureState::Ended), "doing");
+        assert_eq!(
+            stage_of(&contradicting, Some(&kanban)),
+            Some(Stage::Desplegar)
+        );
+
+        let no_card_stage = feature("003", "c", FeatureState::Testing);
+        assert_eq!(
+            stage_of(&no_card_stage, Some(&kanban)),
+            Some(Stage::Testear)
+        );
+    }
+
+    #[test]
+    fn stage_of_with_kanban_ignores_keys_not_in_board() {
+        let kanban = KanbanConfig {
+            stages: [("doing".to_string(), Default::default())].into(),
+            ..Default::default()
+        };
+        let f = on_board(feature("001", "a", FeatureState::InProcess), "testing");
+        assert_eq!(stage_of(&f, Some(&kanban)), Some(Stage::Implementar));
+    }
+
+    #[test]
+    fn view_with_kanban_places_card_by_board_stage() {
+        let state = HarnessState {
+            features: vec![on_board(
+                feature("002", "event-model", FeatureState::InProcess),
+                "testing",
+            )],
+            kanban: Some(board()),
+            handoff: None,
+        };
+        let view = PipelineView::from_state(&state);
+        assert!(ids(&view, Stage::Implementar.index()).is_empty());
+        assert_eq!(ids(&view, Stage::Testear.index()), ["002"]);
     }
 
     fn state_with(features: Vec<FeatureInfo>) -> HarnessState {
