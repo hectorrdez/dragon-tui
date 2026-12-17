@@ -884,8 +884,8 @@ pub fn key_hints(interact: &Interact, selected: bool) -> String {
     }
 }
 
-/// Splits the Enrage main area: the Enrage view on the left and, always, a
-/// right column for the orchestrator chat (and the selected session).
+/// Splits the Enrage main area: the left column (pipeline and orchestrator
+/// chat, see `enrage::areas`) and the right column for the viewer.
 pub fn split_main(main: Rect) -> (Rect, Rect) {
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(main);
@@ -1286,7 +1286,7 @@ mod tests {
     fn select_by_click_on_viewer_tab() {
         let (_fx, _it, mut enrage, _log) = setup("click");
         let area = Rect::new(0, 0, 120, 40);
-        let [_, _, viewer_area] = crate::enrage::areas(area);
+        let [_, _, _, viewer_area] = crate::enrage::areas(area);
         enrage.focus = 0;
         enrage.open_instance("programador-1");
         enrage.open_instance("tester-1");

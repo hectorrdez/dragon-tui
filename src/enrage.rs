@@ -1,5 +1,6 @@
 //! Modo Enrage: when the working directory holds a dev harness, the main area
-//! becomes the harness pipeline (top) and the viewer (bottom, feature 042).
+//! becomes the harness pipeline (top left), the orchestrator chat (below it,
+//! left) and the viewer (right, full height, feature 042).
 //!
 //! Read-only: the harness is read through `harness::detect` and kept in sync
 //! with `HarnessEvent`s from the watcher. Nothing here writes to the project.
@@ -31,7 +32,7 @@ pub const MODE_NAME: &str = "Enrage";
 /// Everything the Enrage view shows. Tab cycles pipeline -> viewer ->
 /// orchestrator. Role panels are not drawn; they keep the per-role selection
 /// and events. `focus` 0 is the pipeline, `i` (1-based) is `role_panels[i - 1]`;
-/// `viewer_focus` overrides it while the bottom viewer has the focus.
+/// `viewer_focus` overrides it while the right-hand viewer has the focus.
 pub struct EnrageState {
     dir: PathBuf,
     pub view: PipelineView,
@@ -272,12 +273,12 @@ impl EnrageState {
         };
     }
 
-    /// Left click at (`col`, `row`) inside the Enrage view drawn in `area`:
+    /// Left click at (`col`, `row`) inside the Enrage main area `area`:
     /// on a pipeline column selects it, on a card selects the card too, and
     /// focuses the pipeline; in the viewer it focuses the viewer and, on a
     /// viewer tab, selects it. Returns true when something was hit.
     pub fn click(&mut self, area: Rect, col: u16, row: u16) -> bool {
-        let [_, pipeline_area, viewer_area] = areas(area);
+        let [_, pipeline_area, _, viewer_area] = areas(area);
         let point = ratatui::layout::Position::new(col, row);
         if pipeline_area.contains(point) {
             self.focus_pipeline();
@@ -300,7 +301,7 @@ impl EnrageState {
         false
     }
 
-    /// Mouse wheel at (`col`, `row`) over the Enrage view drawn in `area` (same
+    /// Mouse wheel at (`col`, `row`) over the Enrage main area `area` (same
     /// geometry as `click`). A file tab under the cursor scrolls in place, with
     /// no change of focus or selection. An agent tab is shown by the session
     /// view, so its id is returned for the caller to scroll the session. Nothing
@@ -313,7 +314,7 @@ impl EnrageState {
         up: bool,
         lines: usize,
     ) -> Option<String> {
-        let [_, _, viewer_area] = areas(area);
+        let [_, _, _, viewer_area] = areas(area);
         if !viewer_area.contains(ratatui::layout::Position::new(col, row)) {
             return None;
         }
@@ -417,9 +418,11 @@ pub fn key_hints() -> String {
     )
 }
 
-/// Draws the Enrage view into `area`: header, pipeline on top, viewer below.
+/// Draws the Enrage view into the main area `area`: header and pipeline on the
+/// left, viewer on the right. The orchestrator panel is drawn by the caller
+/// (`ui.rs`) in the rect `areas` gives it.
 pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState, interact: &Interact) {
-    let [header, pipeline_area, viewer_area] = areas(area);
+    let [header, pipeline_area, _, viewer_area] = areas(area);
 
     let mut spans = vec![
         Span::styled(
@@ -453,14 +456,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState, interact: &Int
     );
 }
 
-/// Header, pipeline and viewer rectangles of the Enrage view.
-pub(crate) fn areas(area: Rect) -> [Rect; 3] {
-    Layout::vertical([
+/// Rectangles of the Enrage view inside the main area: header, pipeline and
+/// orchestrator panel stacked in the left column, viewer at the right (full height).
+pub(crate) fn areas(main: Rect) -> [Rect; 4] {
+    let (left, viewer) = crate::interact::split_main(main);
+    let [header, pipeline, orchestrator] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Percentage(50),
         Constraint::Min(0),
     ])
-    .areas(area)
+    .areas(left);
+    [header, pipeline, orchestrator, viewer]
 }
 
 #[cfg(test)]

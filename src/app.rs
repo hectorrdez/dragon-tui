@@ -1173,7 +1173,7 @@ impl App {
         let Some(state) = self.enrage.as_mut() else {
             return;
         };
-        let Some(id) = state.wheel(enrage_view(columns), mouse.column, mouse.row, up, lines) else {
+        let Some(id) = state.wheel(enrage_main(columns), mouse.column, mouse.row, up, lines) else {
             return;
         };
         if let Some(detail) = self.interact.details.get_mut(&id) {
@@ -1250,7 +1250,7 @@ impl App {
             self.place_typing_cursor(columns, mouse);
             return;
         }
-        if !state.click(enrage_view(columns), mouse.column, mouse.row) {
+        if !state.click(enrage_main(columns), mouse.column, mouse.row) {
             return;
         }
         let agent_box = self
@@ -1293,7 +1293,7 @@ impl App {
     /// the tab shows an agent session.
     fn viewer_agent_box(&self, columns: [Rect; 3]) -> Option<(String, Rect)> {
         let state = self.enrage.as_ref()?;
-        let [_, _, viewer] = crate::enrage::areas(enrage_view(columns));
+        let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
         let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
         match &state.viewer.active_tab()?.content {
             Content::Agent(id) => Some((id.clone(), interact::session_input_text(content))),
@@ -1474,7 +1474,7 @@ impl App {
         }
         let state = self.enrage.as_ref()?;
         let id = state.viewer.active_agent()?.to_string();
-        let [_, _, viewer] = crate::enrage::areas(enrage_view(columns));
+        let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
         let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
         let chat = interact::session_chat_area(content);
         chat.contains(point).then_some((id, chat, 0))
@@ -1614,7 +1614,7 @@ impl App {
         if state.viewer.active_agent() != Some(target) {
             return None;
         }
-        let [_, _, viewer] = crate::enrage::areas(enrage_view(columns));
+        let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
         let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
         Some(interact::session_input_box(content))
     }
@@ -1986,14 +1986,9 @@ fn enrage_main(columns: [Rect; 3]) -> Rect {
     )
 }
 
-/// Left part of the Enrage view (pipeline and viewer) for the three-column layout.
-fn enrage_view(columns: [Rect; 3]) -> Rect {
-    interact::split_main(enrage_main(columns)).0
-}
-
-/// Right part of the Enrage mode: the orchestrator panel.
+/// Orchestrator panel of the Enrage view: below the pipeline, left column.
 fn orchestrator_panel(columns: [Rect; 3]) -> Rect {
-    interact::split_main(enrage_main(columns)).1
+    crate::enrage::areas(enrage_main(columns))[2]
 }
 
 #[cfg(test)]
@@ -2499,7 +2494,7 @@ mod tests {
         app.enrage_active = true;
 
         let (columns, _) = ui::layout(wheel_screen());
-        let [_, pipeline, viewer] = crate::enrage::areas(enrage_view(columns));
+        let [_, pipeline, _, viewer] = crate::enrage::areas(enrage_main(columns));
         let on_pipeline = (pipeline.x + 1, pipeline.y + 1);
         let on_viewer = (viewer.x + 1, viewer.y + 1);
 
@@ -2552,7 +2547,7 @@ mod tests {
         let (columns, _) = ui::layout(wheel_screen());
         let panel = orchestrator_panel(columns);
         let on_panel = (panel.x + 1, panel.y + 1);
-        let [_, pipeline, viewer] = crate::enrage::areas(enrage_view(columns));
+        let [_, pipeline, _, viewer] = crate::enrage::areas(enrage_main(columns));
         let offset = |app: &App| app.interact.orch_scroll.get();
 
         turn(&mut app, true, on_panel.0, on_panel.1);
@@ -2610,8 +2605,53 @@ mod tests {
     /// Pipeline, viewer and orchestrator-panel areas of the wheel screen.
     fn enrage_areas() -> (Rect, Rect, Rect) {
         let (columns, _) = ui::layout(wheel_screen());
-        let [_, pipeline, viewer] = crate::enrage::areas(enrage_view(columns));
+        let [_, pipeline, _, viewer] = crate::enrage::areas(enrage_main(columns));
         (pipeline, viewer, orchestrator_panel(columns))
+    }
+
+    #[test]
+    fn enrage_layout_viewer_right_orchestrator_below_pipeline() {
+        let (mut app, _fx) = enrage_app_with(
+            "layout-066",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Orquestador],
+        );
+        app.enrage
+            .as_mut()
+            .unwrap()
+            .open_text("doc.txt", "uno\ndos");
+        let (columns, _) = ui::layout(wheel_screen());
+        let main = enrage_main(columns);
+        let (pipeline, viewer, panel) = enrage_areas();
+
+        // Left column: pipeline on top, orchestrator below it. Right: the viewer, full height.
+        assert_eq!(pipeline.x, main.x);
+        assert_eq!(pipeline.y, main.y + 1, "one header row above");
+        assert_eq!(panel.x, pipeline.x, "orchestrator in the left column");
+        assert_eq!(
+            panel.y,
+            pipeline.bottom(),
+            "orchestrator below the pipeline"
+        );
+        assert!(panel.height > 0 && panel.right() <= pipeline.right());
+        assert!(viewer.x >= pipeline.right(), "viewer right of the pipeline");
+        assert_eq!((viewer.y, viewer.height), (main.y, main.height));
+
+        // A click in each zone focuses that zone.
+        let cols = crate::pipeline::column_areas(pipeline);
+        left_click(&mut app, cols[0].x + 2, cols[0].y + 1);
+        let state = app.enrage.as_ref().unwrap();
+        assert!(!state.viewer_focus);
+        assert_eq!(state.focus, 0, "pipeline focused");
+
+        left_click(&mut app, viewer.x + 2, viewer.y + 1);
+        assert!(app.enrage.as_ref().unwrap().viewer_focus, "viewer focused");
+
+        left_click(&mut app, panel.x + 3, panel.y + 1);
+        let orch = app.interact.orchestrator_id();
+        assert!(app.interact.typing, "orchestrator panel types");
+        assert_eq!(app.interact.typing_target(), orch.as_deref());
+        assert!(!app.enrage.as_ref().unwrap().viewer_focus);
     }
 
     #[test]

@@ -54,12 +54,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
     } else if let Some(enrage) = app.enrage.as_ref().filter(|_| app.enrage_active) {
         let selected = enrage.selected_instance_id();
         let orch_id = app.interact.orchestrator_id();
-        let (view, right) = interact::split_main(main);
-        enrage::render(frame, view, enrage, &app.interact);
+        enrage::render(frame, main, enrage, &app.interact);
+        let [_, _, orch_area, _] = enrage::areas(main);
         let orch_focused = !enrage.viewer_focus && selected.is_some() && selected == orch_id
             || app.interact.bound_orchestrator()
                 && app.interact.typing_target() == orch_id.as_deref();
-        orchestrator::render_panel(frame, right, &app.interact, orch_focused, enrage.dir());
+        orchestrator::render_panel(frame, orch_area, &app.interact, orch_focused, enrage.dir());
         if let Some(prompt) = &app.interact.prompt {
             interact::render_prompt(frame, area, prompt);
         }
