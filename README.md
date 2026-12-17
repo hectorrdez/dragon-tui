@@ -175,6 +175,7 @@ Esto borra los dos ejecutables, quita la entrada del PATH y elimina la carpeta s
 
 **Alternativas**
 
+- Para generar el zip de release tú mismo: `powershell -ExecutionPolicy Bypass -File scripts/package.ps1` (deja `dist\dragon-tui-<versión>-windows-x64.zip` con ejecutable, instalador y README).
 - Con Rust instalado, `cargo install --path .` deja `dragon-tui.exe` en `~/.cargo/bin`, que suele estar ya en el PATH.
 - Si prefieres un nombre corto sin copiar el ejecutable, añade un alias en tu perfil de PowerShell (`$PROFILE`):
 
