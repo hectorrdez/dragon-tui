@@ -78,7 +78,10 @@ pub enum Field {
 
 /// Model choice that opens the text input of the orchestrator model.
 const OTHER_MODEL: &str = "Otro...";
+/// Fields of an adapter row whose launch options apply (feature 055). Strata
+/// and Opencode rows have none: Tab and the arrows skip them.
 const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
+const NO_FIELDS: [Field; 0] = [];
 const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
 const GENERAL_FIELDS: [Field; 1] = [Field::ReducedMotion];
 
@@ -159,28 +162,38 @@ impl SettingsScreen {
             &ORCH_FIELDS
         } else if self.on_general() {
             &GENERAL_FIELDS
-        } else {
+        } else if config::applies_launch_options(self.adapter_id()) {
             &ADAPTER_FIELDS
+        } else {
+            &NO_FIELDS
         }
     }
 
-    /// Moves focus to the next field of the selected row (Tab).
+    /// Moves focus to the next field of the selected row (Tab). Rows with no
+    /// editable field (Strata, Opencode) do nothing.
     pub fn toggle_field(&mut self) {
         let fields = self.row_fields();
+        if fields.is_empty() {
+            return;
+        }
         let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
         self.field = fields[(at + 1) % fields.len()];
     }
 
     /// True when Left/Right change the focused value.
     pub fn arrows_cycle(&self) -> bool {
-        matches!(
-            self.field,
-            Field::Permission | Field::Agent | Field::Model | Field::ReducedMotion
-        )
+        self.row_fields().contains(&self.field)
+            && matches!(
+                self.field,
+                Field::Permission | Field::Agent | Field::Model | Field::ReducedMotion
+            )
     }
 
     /// Left/Right (`step` -1/+1) on the focused value.
     pub fn step(&mut self, step: isize) {
+        if !self.row_fields().contains(&self.field) {
+            return;
+        }
         match self.field {
             Field::Permission => self.cycle_mode(step),
             Field::Agent => self.cycle_agent(step),
@@ -208,7 +221,7 @@ impl SettingsScreen {
             self.cycle_orch_mode(step);
             return;
         }
-        if !self.is_adapter_row() {
+        if !self.is_adapter_row() || !config::applies_launch_options(self.adapter_id()) {
             return;
         }
         let id = self.adapter_id();
@@ -326,6 +339,9 @@ impl SettingsScreen {
 
     /// Enter on a row: cycles the value, or starts editing text.
     pub fn activate(&mut self) {
+        if !self.row_fields().contains(&self.field) {
+            return;
+        }
         match self.field {
             Field::Permission | Field::Agent | Field::Model | Field::ReducedMotion => self.step(1),
             Field::Args => {
@@ -613,8 +629,27 @@ fn warnings(screen: &SettingsScreen, yolo: bool) -> Vec<Line<'static>> {
 }
 
 /// "Permisos" and "Args extra" rows of the selected adapter, plus notices.
+/// Adapters that ignore launch options show "no aplica" instead (feature 055).
 fn adapter_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
     let id = config::ADAPTER_IDS[screen.selected];
+    if !config::applies_launch_options(id) {
+        let mut lines = vec![
+            Line::raw(""),
+            Line::styled(
+                format!(
+                    "Permisos:   no aplica ({} no usa opciones de lanzamiento)",
+                    ADAPTER_NAMES[screen.selected]
+                ),
+                Style::new().fg(theme::TEXT_SECONDARY),
+            ),
+            Line::styled(
+                "Args extra: no aplica",
+                Style::new().fg(theme::TEXT_SECONDARY),
+            ),
+        ];
+        lines.extend(warnings(screen, false));
+        return lines;
+    }
     let mode = screen.config.mode(id);
     let choices = config::supported_modes(id).len();
     let args = shown(screen, Field::Args, args_text(screen.config.extra_args(id)));
@@ -1202,6 +1237,86 @@ mod tests {
             seen,
             [Field::Args, Field::Agent, Field::Model, Field::Permission]
         );
+    }
+
+    #[test]
+    fn tab_cycles_permission_and_args_on_launch_adapters() {
+        let mut screen = SettingsScreen::pending(temp_dir("tab-launch"));
+        for selected in [1, 2, 3] {
+            screen.selected = selected;
+            screen.field = Field::Permission;
+            screen.toggle_field();
+            assert_eq!(screen.field, Field::Args, "row {selected}");
+            screen.toggle_field();
+            assert_eq!(screen.field, Field::Permission, "row {selected}");
+        }
+    }
+
+    #[test]
+    fn tab_skips_adapters_without_launch_options() {
+        let dir = temp_dir("tab-skip");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        for selected in [0, 4] {
+            screen.selected = selected;
+            screen.field = Field::Args;
+            screen.sync_field();
+            assert_eq!(screen.field, Field::Permission, "row {selected}");
+            let before = screen.config.clone();
+            screen.toggle_field();
+            assert_eq!(screen.field, Field::Permission, "Tab does nothing");
+            assert!(!screen.arrows_cycle(), "row {selected}");
+            screen.step(1);
+            screen.activate();
+            assert!(!screen.is_editing(), "Args is not editable on {selected}");
+            assert_eq!(screen.config, before, "no change on row {selected}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn strata_and_opencode_rows_show_no_aplica() {
+        for selected in [0, 4] {
+            let screen = seeded(selected, sample_statuses());
+            let text = buffer_text(&render_screen(&screen));
+            assert!(text.contains("Permisos:   no aplica"), "{text}");
+            assert!(text.contains("Args extra: no aplica"), "{text}");
+            assert!(!text.contains("sin otros modos"), "{text}");
+            assert!(!text.contains("(vacio)"), "{text}");
+        }
+        let claude = buffer_text(&render_screen(&seeded(1, sample_statuses())));
+        assert!(!claude.contains("no aplica"), "{claude}");
+    }
+
+    #[test]
+    fn saved_args_of_a_skipped_adapter_are_kept_untouched() {
+        let dir = temp_dir("skip-keep");
+        let mut config = AppConfig::default();
+        config.set_extra_args("opencode", vec!["--old".into()]);
+        config.save(&dir).unwrap();
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = 4;
+        screen.field = Field::Args;
+        screen.activate();
+        assert!(!screen.is_editing(), "no text input on a skipped row");
+        screen.edit_key(key(KeyCode::Char('x')));
+        screen.edit_key(key(KeyCode::Enter));
+        assert_eq!(screen.config.extra_args("opencode"), ["--old"]);
+        assert_eq!(AppConfig::load(&dir).0.extra_args("opencode"), ["--old"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn selecting_a_skipped_row_moves_focus_to_a_valid_field() {
+        let dir = temp_dir("skip-focus");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = 2;
+        screen.field = Field::Args;
+        screen.select_prev();
+        screen.select_prev();
+        assert_eq!(screen.selected, 0);
+        assert_eq!(screen.field, Field::Permission);
+        assert!(!screen.arrows_cycle());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

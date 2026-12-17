@@ -82,6 +82,16 @@ pub fn supported_modes(id: &str) -> Vec<PermissionMode> {
         .collect()
 }
 
+/// Adapters whose launch options (permission mode, "Args extra") reach the
+/// CLI. Strata and Opencode ignore them (feature 055): their rows are hidden
+/// in Ajustes and any value already in the file is left untouched.
+pub const LAUNCH_OPTION_IDS: [&str; 3] = ["claude-code", "codex", "pi"];
+
+/// True when the adapter applies the launch options (see `LAUNCH_OPTION_IDS`).
+pub fn applies_launch_options(id: &str) -> bool {
+    LAUNCH_OPTION_IDS.contains(&id)
+}
+
 /// Default mode of an adapter: always the CLI's own default (asks before
 /// acting). YOLO is never a shipped default; the user opts in from Ajustes.
 pub fn default_mode(_id: &str) -> PermissionMode {
@@ -380,6 +390,15 @@ mod tests {
         let mut config = AppConfig::default();
         config.set_mode("pi", PermissionMode::Plan);
         assert_eq!(config.mode("pi"), PermissionMode::Default);
+    }
+
+    #[test]
+    fn launch_options_apply_only_where_they_reach_the_cli() {
+        for id in ADAPTER_IDS {
+            let expected = !matches!(id, "strata" | "opencode");
+            assert_eq!(applies_launch_options(id), expected, "{id}");
+        }
+        assert!(!applies_launch_options("unknown"));
     }
 
     #[test]
