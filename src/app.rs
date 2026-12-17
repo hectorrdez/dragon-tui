@@ -654,6 +654,9 @@ impl App {
     /// Keys while Enrage is active: Esc leaves, Tab/BackTab move the focus,
     /// the rest goes to the focused pipeline column or role panel.
     fn on_enrage_key(&mut self, key: KeyEvent) {
+        if self.on_enrage_block_key(key) {
+            return;
+        }
         let Some(state) = self.enrage.as_mut() else {
             self.leave_enrage();
             return;
@@ -1154,6 +1157,18 @@ impl App {
             }
             self.interact.stop_typing();
         }
+        if let Some((id, chat, from_bottom)) = self.enrage_chat_at(columns, point) {
+            let cwd = self.enrage_cwd();
+            let layout = self
+                .interact
+                .transcript_layout(&id, usize::from(chat.width), &cwd);
+            if let Some(target) =
+                interact::hit_target(&layout, chat, from_bottom, mouse.column, mouse.row)
+            {
+                self.on_enrage_block_hit(&id, target, &cwd);
+                return;
+            }
+        }
         let Some(state) = self.enrage.as_mut() else {
             return;
         };
@@ -1214,6 +1229,185 @@ impl App {
             Content::Agent(id) => Some((id.clone(), interact::session_input_text(content))),
             Content::File(_) => None,
         }
+    }
+
+    /// Directory of the Enrage harness: where Enrage block buttons act.
+    fn enrage_cwd(&self) -> PathBuf {
+        self.enrage
+            .as_ref()
+            .map_or_else(|| self.session_cwd(), |state| state.dir().to_path_buf())
+    }
+
+    /// Transcript the block keys act on in Enrage: the orchestrator panel when it
+    /// has the focus, else the agent of the viewer's active tab (feature 051).
+    fn enrage_block_target(&self) -> Option<String> {
+        let state = self.enrage.as_ref()?;
+        if state.viewer_focus {
+            return state.viewer.active_agent().map(str::to_string);
+        }
+        let slot = state
+            .role_panels
+            .iter()
+            .position(|p| p.role == crate::roles::Role::Orquestador)?;
+        if state.focus != slot + 1 {
+            return None;
+        }
+        self.interact.orchestrator_id()
+    }
+
+    /// Block keys in Enrage (feature 051), same keys as the chat: Up/Down move
+    /// the focus, Enter toggles it, Esc clears it, `+`/`-` expand and collapse all,
+    /// and v/g/o/c run the buttons of an expanded block. Never while typing, so
+    /// letters always reach the input. False when the key is not a block key.
+    fn on_enrage_block_key(&mut self, key: KeyEvent) -> bool {
+        if self.interact.typing || self.interact.prompt.is_some() {
+            return false;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return false;
+        }
+        if self.enrage.as_ref().is_none_or(|s| s.viewer.prompting()) {
+            return false;
+        }
+        let Some(id) = self.enrage_block_target() else {
+            return false;
+        };
+        let cwd = self.enrage_cwd();
+        let items = blocks::transcript_items(&self.interact.transcript(&id), &id);
+        let focused = self
+            .interact
+            .blocks
+            .focus
+            .clone()
+            .filter(|f| items.iter().any(|(k, _)| k == f));
+        match key.code {
+            KeyCode::Up if !items.is_empty() => self.step_enrage_focus(&id, &items, -1, &cwd),
+            KeyCode::Down if !items.is_empty() => self.step_enrage_focus(&id, &items, 1, &cwd),
+            KeyCode::Esc if focused.is_some() => self.interact.blocks.focus = None,
+            KeyCode::Enter => match focused {
+                Some(key) => self.interact.blocks.toggle(&key),
+                None => return false,
+            },
+            KeyCode::Char(c) => {
+                let Some(key) = focused else {
+                    return false;
+                };
+                match c {
+                    'j' => self.step_enrage_focus(&id, &items, 1, &cwd),
+                    'k' => self.step_enrage_focus(&id, &items, -1, &cwd),
+                    '+' | '=' => self
+                        .interact
+                        .blocks
+                        .expand_all(items.iter().map(|(k, _)| k.clone())),
+                    '-' => self.interact.blocks.collapse_all(),
+                    _ => match Action::from_key(c) {
+                        Some(action) if self.interact.blocks.is_expanded(&key) => {
+                            if let Some((_, block)) = items.iter().find(|(k, _)| *k == key) {
+                                self.run_block_action_in(block, action, &cwd);
+                            }
+                        }
+                        _ => return false,
+                    },
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Moves the block focus by `delta` (from the first or last block when none
+    /// is focused) and scrolls the panel so it stays on screen.
+    fn step_enrage_focus(&mut self, id: &str, items: &[(String, Block)], delta: isize, cwd: &Path) {
+        let current = self
+            .interact
+            .blocks
+            .focus
+            .as_ref()
+            .and_then(|f| items.iter().position(|(k, _)| k == f));
+        let next = match current {
+            None if delta < 0 => items.len() - 1,
+            None => 0,
+            Some(i) => (i as isize + delta).clamp(0, items.len() as isize - 1) as usize,
+        };
+        self.interact.blocks.focus = Some(items[next].0.clone());
+        self.reveal_enrage_focus(id, cwd);
+    }
+
+    /// Keeps the focused block row on screen in the orchestrator panel (the only
+    /// Enrage transcript with a scroll offset).
+    fn reveal_enrage_focus(&mut self, id: &str, cwd: &Path) {
+        if self.interact.orchestrator_id().as_deref() != Some(id) {
+            return;
+        }
+        let Some(key) = self.interact.blocks.focus.clone() else {
+            return;
+        };
+        let (width, height) = self.interact.orch_view.get();
+        if height == 0 {
+            return;
+        }
+        let layout = self.interact.transcript_layout(id, usize::from(width), cwd);
+        let Some(row) = layout
+            .block_rows
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, row)| *row)
+        else {
+            return;
+        };
+        let visible = usize::from(height);
+        let total = layout.lines.len();
+        let top = interact::chat_top(total, visible, self.interact.orch_scroll.get());
+        let new_top = if row < top {
+            row
+        } else if row >= top + visible {
+            row + 1 - visible
+        } else {
+            top
+        };
+        let max = total.saturating_sub(visible);
+        self.interact.orch_scroll.set(max - new_top.min(max));
+    }
+
+    /// Applies a click on a block row of an Enrage transcript (feature 051).
+    fn on_enrage_block_hit(&mut self, id: &str, target: blocks::HitTarget, cwd: &Path) {
+        let items = blocks::transcript_items(&self.interact.transcript(id), id);
+        let key = match &target {
+            HitTarget::Toggle(k) | HitTarget::More(k) | HitTarget::Action(k, _) => k.clone(),
+        };
+        self.interact.blocks.focus = Some(key.clone());
+        match target {
+            HitTarget::Toggle(_) => self.interact.blocks.toggle(&key),
+            HitTarget::More(_) => self.interact.blocks.toggle_full(&key),
+            HitTarget::Action(_, action) => {
+                if let Some((_, block)) = items.iter().find(|(k, _)| *k == key) {
+                    self.run_block_action_in(block, action, cwd);
+                }
+            }
+        }
+    }
+
+    /// Transcript under a click in Enrage with its chat rect and the rows skipped
+    /// from its tail: the orchestrator panel, or the viewer's active agent tab.
+    fn enrage_chat_at(&self, columns: [Rect; 3], point: Position) -> Option<(String, Rect, usize)> {
+        let panel = orchestrator_panel(columns);
+        if panel.contains(point) {
+            let [chat, _] = orchestrator::panel_parts(panel);
+            if !chat.contains(point) {
+                return None;
+            }
+            let id = self.interact.orchestrator_id()?;
+            return Some((id, chat, self.interact.orch_scroll.get()));
+        }
+        let state = self.enrage.as_ref()?;
+        let id = state.viewer.active_agent()?.to_string();
+        let [_, _, viewer] = crate::enrage::areas(enrage_view(columns));
+        let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
+        let chat = interact::session_chat_area(content);
+        chat.contains(point).then_some((id, chat, 0))
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
@@ -1493,17 +1687,23 @@ impl App {
             return;
         };
         let cwd = self.session_cwd();
-        if !actions::available(&block, &cwd).contains(&action) {
+        self.run_block_action_in(&block, action, &cwd);
+    }
+
+    /// Runs `action` on `block`, paths relative to `cwd`; a button that does not
+    /// apply becomes a notice (shared by the chat and Enrage, feature 051).
+    fn run_block_action_in(&mut self, block: &Block, action: Action, cwd: &Path) {
+        if !actions::available(block, cwd).contains(&action) {
             self.notice = Some(format!("{} no disponible en este bloque", action.label()));
             return;
         }
         let ctx = actions::Ctx {
-            cwd: &cwd,
+            cwd,
             temp_dir: &self.temp_dir,
             launcher: self.launcher.as_ref(),
             save_dir: self.save_dir.as_deref(),
         };
-        match actions::run(action, &block, &ctx) {
+        match actions::run(action, block, &ctx) {
             Ok(actions::Outcome::View { title, text }) => {
                 match self.enrage.as_mut().filter(|_| self.enrage_active) {
                     Some(enrage) => enrage.open_text(&title, &text),
@@ -3809,5 +4009,82 @@ mod tests {
         fx.app.activate("s2");
         fx.app.activate("s1");
         assert!(fx.app.blocks.is_expanded(&k));
+    }
+
+    /// Orchestrator with a finished tool call in its panel (feature 051): the
+    /// app, the orchestrator id and the index the tool line has in its chat.
+    fn enrage_with_orchestrator_tool(tag: &str) -> (App, FakeHarness, String, usize) {
+        use crate::roles::Role;
+        let (mut app, fx) = enrage_app_with(tag, PIPELINE_CARDS, vec![Role::Orquestador]);
+        let id = app.interact.orchestrator_id().expect("orchestrator");
+        let index = app.interact.chats.get(&id).map_or(0, Vec::len);
+        app.interact
+            .chats
+            .entry(id.clone())
+            .or_default()
+            .push(crate::interact::ChatLine {
+                user: false,
+                system: false,
+                text: String::new(),
+                block: Some(Block::Tool {
+                    id: "t1".into(),
+                    name: "Bash".into(),
+                    args: serde_json::json!({"command": "cargo test"}),
+                    result: Some(("ok".into(), false)),
+                }),
+            });
+        (app, fx, id, index)
+    }
+
+    #[test]
+    fn click_on_a_block_row_of_the_orchestrator_panel_toggles_it() {
+        let (mut app, _fx, id, index) = enrage_with_orchestrator_tool("block-click");
+        let (_, _, panel) = enrage_areas();
+        let [chat, _] = orchestrator::panel_parts(panel);
+        let key = blocks::block_key(&id, index, 0, 0);
+        left_click(&mut app, chat.x + 1, chat.y);
+        assert!(
+            app.interact.blocks.is_expanded(&key),
+            "click opens the block"
+        );
+        assert_eq!(app.interact.blocks.focus.as_deref(), Some(key.as_str()));
+        left_click(&mut app, chat.x + 1, chat.y);
+        assert!(
+            !app.interact.blocks.is_expanded(&key),
+            "second click folds it"
+        );
+    }
+
+    #[test]
+    fn block_keys_act_on_the_focused_block_when_not_typing() {
+        let (mut app, _fx, id, index) = enrage_with_orchestrator_tool("block-keys");
+        let key = blocks::block_key(&id, index, 0, 0);
+        app.enrage
+            .as_mut()
+            .expect("enrage")
+            .focus_role(crate::roles::Role::Orquestador);
+        app.on_enrage_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(app.interact.blocks.focus.as_deref(), Some(key.as_str()));
+        app.on_enrage_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.interact.blocks.is_expanded(&key));
+        app.on_enrage_key(KeyEvent::from(KeyCode::Char('-')));
+        assert!(!app.interact.blocks.is_expanded(&key));
+        app.on_enrage_key(KeyEvent::from(KeyCode::Char('+')));
+        assert!(app.interact.blocks.is_expanded(&key));
+        assert!(!app.interact.typing, "block keys never start typing");
+    }
+
+    #[test]
+    fn block_keys_do_not_steal_letters_while_typing() {
+        let (mut app, _fx, id, index) = enrage_with_orchestrator_tool("block-typing");
+        let key = blocks::block_key(&id, index, 0, 0);
+        app.interact.blocks.focus = Some(key.clone());
+        app.interact.start_typing(Some(id.clone()));
+        for c in ['j', 'k', '+', '-', 'o', 'v', 'c', 'g'] {
+            app.on_enrage_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert_eq!(app.interact.input.as_str(), "jk+-ovcg");
+        assert!(!app.interact.blocks.is_expanded(&key));
+        assert_eq!(app.interact.blocks.focus.as_deref(), Some(key.as_str()));
     }
 }

@@ -477,6 +477,38 @@ pub fn items(messages: &[ChatMessage], session: &str) -> Vec<(String, Block)> {
     out
 }
 
+// ---------------------------------------------------------------- transcript
+
+/// One entry of a flat transcript (feature 051): the Enrage orchestrator panel
+/// and the session view. `Plain` rows are already filtered and prefixed by the
+/// caller; `Agent` text has its fences turned into code blocks; `Block` is a
+/// tool call. Keys follow the chat: entry index as the message, 0 as the block.
+#[derive(Debug, Clone)]
+pub enum Entry {
+    Plain { text: String, style: Style },
+    Agent(String),
+    Block(Block),
+}
+
+/// Every collapsible block of a flat transcript, in order, with its key.
+pub fn transcript_items(entries: &[Entry], session: &str) -> Vec<(String, Block)> {
+    let mut out = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        match entry {
+            Entry::Plain { .. } => {}
+            Entry::Agent(text) => {
+                for (pi, piece) in split_fences(text).into_iter().enumerate() {
+                    if let Piece::Code { lang, text, .. } = piece {
+                        out.push((block_key(session, index, 0, pi), Block::Code { lang, text }));
+                    }
+                }
+            }
+            Entry::Block(block) => out.push((block_key(session, index, 0, 0), block.clone())),
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------- layout
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,7 +536,6 @@ pub struct ChatLayout {
 
 impl ChatLayout {
     /// Target of a click at (`col`, `row`) of the layout.
-    #[cfg(test)]
     pub fn hit_at(&self, col: u16, row: usize) -> Option<&HitTarget> {
         self.hits
             .iter()
@@ -932,6 +963,51 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
     }
 }
 
+/// Rows of a flat transcript, same rules as `layout` (feature 051): plain rows
+/// and agent text are wrapped to `width`, blocks are collapsible rows.
+pub fn transcript_layout(
+    entries: &[Entry],
+    session: &str,
+    width: usize,
+    state: &BlockState,
+    cwd: &Path,
+) -> ChatLayout {
+    let mut b = Builder {
+        width: width.max(8),
+        lines: Vec::new(),
+        hits: Vec::new(),
+        block_rows: Vec::new(),
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        match entry {
+            Entry::Plain { text, style } => {
+                for row in wrap_words(text, b.width) {
+                    b.lines.push(Line::styled(row, *style));
+                }
+            }
+            Entry::Agent(text) => {
+                for (pi, piece) in split_fences(text).into_iter().enumerate() {
+                    match piece {
+                        Piece::Text(t) => b.text_rows(&t),
+                        Piece::Code { lang, text, .. } => b.item(
+                            block_key(session, index, 0, pi),
+                            &Block::Code { lang, text },
+                            state,
+                            cwd,
+                        ),
+                    }
+                }
+            }
+            Entry::Block(block) => b.item(block_key(session, index, 0, 0), block, state, cwd),
+        }
+    }
+    ChatLayout {
+        lines: b.lines,
+        hits: b.hits,
+        block_rows: b.block_rows,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,5 +1312,48 @@ mod tests {
     fn truncate_adds_ellipsis() {
         icons::with_ascii(true, || assert_eq!(truncate("abcdefghij", 6), "abc..."));
         assert_eq!(truncate("abc", 6), "abc");
+    }
+
+    #[test]
+    fn transcript_keys_and_rows_match_the_chat_rules() {
+        let entries = vec![
+            Entry::Plain {
+                text: "> hola".into(),
+                style: Style::new(),
+            },
+            Entry::Block(tool("Bash", json!({"command": "ls"}), Some(("out", false)))),
+            Entry::Agent("texto\n```rust\nfn a() {}\n```".into()),
+        ];
+        let state = BlockState::default();
+        let l = transcript_layout(&entries, "s", 40, &state, Path::new("."));
+        assert_eq!(row_text(&l, 0), "> hola");
+        assert!(row_text(&l, 1).contains("listados"), "{}", row_text(&l, 1));
+        assert_eq!(
+            l.hit_at(2, 1),
+            Some(&HitTarget::Toggle("s/1/0/0".into())),
+            "tool row toggles its entry"
+        );
+        let items: Vec<String> = transcript_items(&entries, "s")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(items, vec!["s/1/0/0", "s/2/0/1"]);
+        assert!(l.block_rows.iter().any(|(k, _)| k == "s/2/0/1"));
+    }
+
+    #[test]
+    fn transcript_tool_unfolds_with_its_result() {
+        let entries = vec![Entry::Block(tool(
+            "Bash",
+            json!({"command": "ls"}),
+            Some(("SALIDA", false)),
+        ))];
+        let mut state = BlockState::default();
+        let folded = transcript_layout(&entries, "s", 40, &state, Path::new("."));
+        assert_eq!(folded.lines.len(), 1);
+        state.toggle("s/0/0/0");
+        let open = transcript_layout(&entries, "s", 40, &state, Path::new("."));
+        assert!(open.lines.len() > 1);
+        assert!((0..open.lines.len()).any(|r| row_text(&open, r).contains("SALIDA")));
     }
 }

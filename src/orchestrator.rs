@@ -6,6 +6,7 @@
 //! and only yields a command once its closing fence arrived. Text of any other
 //! instance is never interpreted (see `drive`).
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -667,7 +668,7 @@ fn orchestrator_runs_yolo(it: &Interact, inst: &RoleInstance) -> bool {
         && crate::config::permission_args(&inst.agent_kind, PermissionMode::Yolo).is_some()
 }
 
-pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool) {
+pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool, cwd: &Path) {
     let id = it.orchestrator_id();
     let mut name = "Orquestador".to_string();
     let instance = it.pool.by_role(Role::Orquestador).first().copied();
@@ -695,12 +696,13 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool)
     frame.render_widget(theme::panel_block(title, focused), area);
     let [chat_area, input_area] = panel_parts(area);
 
-    let lines = interact::chat_lines(it.orchestrator_chat().map_or(&[], Vec::as_slice), true);
+    let layout = it.panel_layout(chat_area.width as usize, cwd);
+    it.orch_view.set((chat_area.width, chat_area.height));
     // Keeps the clamped offset, so the next wheel step starts from what is shown.
     it.orch_scroll.set(interact::render_chat(
         frame,
         chat_area,
-        lines,
+        layout.lines,
         it.orch_scroll.get(),
     ));
     let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
@@ -1169,7 +1171,7 @@ mod tests {
         it.system_line("orquestador-1", "OK spawn programador-1");
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true))
+            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
             .unwrap();
         let text: String = terminal
             .backend()
@@ -1196,7 +1198,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         let mut draw = |it: &Interact| {
             terminal
-                .draw(|f| render_panel(f, f.area(), it, true))
+                .draw(|f| render_panel(f, f.area(), it, true, Path::new(".")))
                 .unwrap();
             buffer_rows(terminal.backend())
         };
@@ -1283,10 +1285,11 @@ mod tests {
             user: false,
             system: false,
             text: text.into(),
+            block: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true))
+            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
             .unwrap();
         buffer_rows(terminal.backend())
     }
@@ -1343,15 +1346,16 @@ mod tests {
             user: false,
             system: false,
             text,
+            block: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true))
+            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
         terminal.backend_mut().resize(24, 10);
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true))
+            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
     }
@@ -1410,7 +1414,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
         let text = |terminal: &mut Terminal<TestBackend>, it: &Interact| {
             terminal
-                .draw(|f| render_panel(f, f.area(), it, true))
+                .draw(|f| render_panel(f, f.area(), it, true, Path::new(".")))
                 .unwrap();
             terminal
                 .backend()
@@ -1519,22 +1523,28 @@ mod tests {
                 user: true,
                 system: false,
                 text: "hola".into(),
+                block: None,
             },
             ChatLine {
                 user: false,
                 system: false,
                 text: "que tal".into(),
+                block: None,
             },
             ChatLine {
                 user: false,
                 system: true,
                 text: "OK spawn x".into(),
+                block: None,
             },
         ];
         // Same component; the orchestrator only adds the noise filter.
+        let plain = interact::transcript_entries(&chat, false);
+        let filtered = interact::transcript_entries(&chat, true);
         assert_eq!(
-            interact::chat_lines(&chat, true),
-            interact::chat_lines(&chat, false)
+            panel_rows(&plain, 40),
+            panel_rows(&filtered, 40),
+            "no noise to hide"
         );
         // The orchestrator input wraps like any other input and keeps its tail visible.
         use ratatui::Terminal;
@@ -1547,8 +1557,92 @@ mod tests {
             .set(&format!("{} FINAL-DEL-INPUT", "palabra ".repeat(30)));
         let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true))
+            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains("FINAL-DEL-INPUT"));
+    }
+
+    /// Text of every row of a transcript laid out at `width`.
+    fn panel_rows(entries: &[crate::blocks::Entry], width: usize) -> Vec<String> {
+        crate::blocks::transcript_layout(
+            entries,
+            "orq",
+            width,
+            &crate::blocks::BlockState::default(),
+            Path::new("."),
+        )
+        .lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+    }
+
+    /// Finished `Bash` tool call with output `out`, as the chat stores it.
+    fn tool_line(out: &str) -> ChatLine {
+        ChatLine {
+            user: false,
+            system: false,
+            text: String::new(),
+            block: Some(crate::blocks::Block::Tool {
+                id: "t1".into(),
+                name: "Bash".into(),
+                args: serde_json::json!({"command": "cargo test"}),
+                result: Some((out.to_string(), false)),
+            }),
+        }
+    }
+
+    #[test]
+    fn panel_tool_block_folds_and_unfolds() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, mut enrage, _log) = fixture("panel-block");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        let id = it.orchestrator_id().unwrap();
+        let index = it.chats.get(&id).map_or(0, Vec::len);
+        it.chats
+            .entry(id.clone())
+            .or_default()
+            .push(tool_line("SALIDA-LARGA"));
+        let draw = |it: &Interact| {
+            let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+            terminal
+                .draw(|f| render_panel(f, f.area(), it, true, Path::new(".")))
+                .unwrap();
+            buffer_rows(terminal.backend())
+        };
+        let folded = draw(&it);
+        assert!(folded.contains("cargo test"), "{folded}");
+        assert!(!folded.contains("SALIDA-LARGA"), "{folded}");
+        it.blocks
+            .toggle(&crate::blocks::block_key(&id, index, 0, 0));
+        let open = draw(&it);
+        assert!(open.contains("SALIDA-LARGA"), "{open}");
+        assert!(open.contains("resultado:"), "{open}");
+    }
+
+    #[test]
+    fn panel_filters_text_and_keeps_blocks() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, mut enrage, _log) = fixture("panel-filter-block");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        let id = it.orchestrator_id().unwrap();
+        let chat = it.chats.entry(id.clone()).or_default();
+        chat.push(ChatLine {
+            user: false,
+            system: false,
+            text: "<system-reminder>SECRETO</system-reminder>\nHola de nuevo".into(),
+            block: None,
+        });
+        chat.push(tool_line("ok"));
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        terminal
+            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
+            .unwrap();
+        let text = buffer_rows(terminal.backend());
+        assert!(!text.contains("SECRETO"), "{text}");
+        assert!(text.contains("Hola de nuevo"), "{text}");
+        assert!(text.contains("cargo test"), "{text}");
     }
 }

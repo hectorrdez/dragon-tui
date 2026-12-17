@@ -347,6 +347,7 @@ pub fn render(
     viewer: &EnrageViewer,
     interact: &Interact,
     focused: bool,
+    cwd: &Path,
 ) {
     let block = theme::panel_block(
         theme::panel_title(Icon::View, "Visor", Some(viewer.tabs.len()), focused),
@@ -379,7 +380,7 @@ pub fn render(
             )),
             content,
         ),
-        Some(Content::Agent(id)) => interact::render_session(frame, content, interact, id),
+        Some(Content::Agent(id)) => interact::render_session(frame, content, interact, id, cwd),
         Some(Content::File(doc)) => render_doc(frame, content, doc),
     }
 

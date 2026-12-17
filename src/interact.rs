@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use futures::StreamExt;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph, Wrap};
@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::adapter::{AgentAdapter, EventStream};
 use crate::agent::event::AgentEvent;
+use crate::blocks::{self, Block, BlockState, ChatLayout, Entry, HitTarget};
 use crate::chat_filter;
 use crate::config::{AppConfig, LaunchOverride};
 use crate::dialog::AgentKind;
@@ -149,13 +150,15 @@ impl SpawnPrompt {
     }
 }
 
-/// One line of an instance's chat transcript.
+/// One line of an instance's chat transcript. A tool call is a line with a
+/// `block` (feature 051) and no text; its result is filled in by id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatLine {
     pub user: bool,
     /// App-generated note (command results), neither user nor agent.
     pub system: bool,
     pub text: String,
+    pub block: Option<Block>,
 }
 
 /// What `Interact::handle_key` did with a key.
@@ -212,6 +215,10 @@ pub struct Interact {
     /// newest output). Set by the wheel; clamped to the rows that exist by the
     /// render (feature 048).
     pub orch_scroll: Cell<usize>,
+    /// Collapse and focus state of the transcript blocks (feature 051).
+    pub blocks: BlockState,
+    /// Size of the orchestrator panel's chat area at the last render (feature 051).
+    pub orch_view: Cell<(u16, u16)>,
 }
 
 impl Interact {
@@ -234,6 +241,8 @@ impl Interact {
             orch: OrchState::default(),
             config_dir: None,
             orch_scroll: Cell::new(0),
+            blocks: BlockState::default(),
+            orch_view: Cell::new((0, 0)),
         }
     }
 
@@ -265,6 +274,26 @@ impl Interact {
         self.orch.unbind();
     }
 
+    /// Transcript entries of instance `id` as they are painted (feature 051).
+    pub fn transcript(&self, id: &str) -> Vec<Entry> {
+        let hide_noise = self.orchestrator_id().as_deref() == Some(id);
+        let chat = self.chats.get(id).map_or(&[][..], Vec::as_slice);
+        transcript_entries(chat, hide_noise)
+    }
+
+    /// Rows and hit-map of instance `id` at `width` columns.
+    pub fn transcript_layout(&self, id: &str, width: usize, cwd: &std::path::Path) -> ChatLayout {
+        blocks::transcript_layout(&self.transcript(id), id, width, &self.blocks, cwd)
+    }
+
+    /// Rows and hit-map of the orchestrator panel at `width`; empty without one.
+    pub fn panel_layout(&self, width: usize, cwd: &std::path::Path) -> ChatLayout {
+        match self.orchestrator_id() {
+            Some(id) => self.transcript_layout(&id, width, cwd),
+            None => blocks::transcript_layout(&[], "", width, &self.blocks, cwd),
+        }
+    }
+
     /// Instance that receives the line being typed.
     pub fn typing_target(&self) -> Option<&str> {
         self.typing_for.as_deref()
@@ -287,6 +316,7 @@ impl Interact {
 
     /// Transcript of the orchestrator: the instance chat, or the one of the
     /// bound session when it acts as orchestrator without an instance (046).
+    #[cfg(test)]
     pub fn orchestrator_chat(&self) -> Option<&Vec<ChatLine>> {
         self.orchestrator_id()
             .as_deref()
@@ -302,6 +332,7 @@ impl Interact {
                 user: false,
                 system: true,
                 text: text.to_string(),
+                block: None,
             });
     }
 
@@ -405,6 +436,7 @@ impl Interact {
                 user: true,
                 system: false,
                 text: text.to_string(),
+                block: None,
             });
         Ok(())
     }
@@ -510,16 +542,45 @@ impl Interact {
             if let Some(detail) = self.details.get_mut(id) {
                 detail.apply(event);
             }
-            if let AgentEvent::Text(text) = event {
-                let chat = self.chats.entry(id.clone()).or_default();
-                match chat.last_mut() {
-                    Some(last) if !last.user && !last.system => last.text.push_str(text),
+            let chat = self.chats.entry(id.clone()).or_default();
+            match event {
+                AgentEvent::Text(text) => match chat.last_mut() {
+                    Some(last) if !last.user && !last.system && last.block.is_none() => {
+                        last.text.push_str(text)
+                    }
                     _ => chat.push(ChatLine {
                         user: false,
                         system: false,
                         text: text.clone(),
+                        block: None,
                     }),
+                },
+                AgentEvent::ToolCall { id, name, args } => chat.push(ChatLine {
+                    user: false,
+                    system: false,
+                    text: String::new(),
+                    block: Some(Block::Tool {
+                        id: id.clone(),
+                        name: name.clone(),
+                        args: args.clone(),
+                        result: None,
+                    }),
+                }),
+                AgentEvent::ToolResult {
+                    id,
+                    output,
+                    is_error,
+                } => {
+                    let call = chat
+                        .iter_mut()
+                        .rev()
+                        .filter_map(|l| l.block.as_mut())
+                        .find(|b| matches!(b, Block::Tool { id: call, .. } if call == id));
+                    if let Some(Block::Tool { result, .. }) = call {
+                        *result = Some((output.clone(), *is_error));
+                    }
                 }
+                _ => {}
             }
         }
         batch
@@ -795,7 +856,14 @@ pub(crate) fn session_input_text(area: Rect) -> Rect {
 }
 
 /// Session view of instance `id`: agent detail on top, transcript and input below.
-pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &str) {
+/// `cwd` is where the block buttons act (feature 051).
+pub fn render_session(
+    frame: &mut Frame,
+    area: Rect,
+    interact: &Interact,
+    id: &str,
+    cwd: &std::path::Path,
+) {
     let [top, chat_area, input_area] = session_areas(area);
     if let Some(view) = interact.details.get(id) {
         detail::render(frame, top, view);
@@ -809,8 +877,8 @@ pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &s
     let block = theme::panel_block(theme::panel_title(Icon::Chat, &title, None, false), false);
     let inner = block.inner(chat_area);
     frame.render_widget(block, chat_area);
-    let lines = chat_lines(interact.chats.get(id).map_or(&[], Vec::as_slice), false);
-    render_chat(frame, inner, lines, 0);
+    let layout = interact.transcript_layout(id, inner.width as usize, cwd);
+    render_chat(frame, inner, layout.lines, 0);
 
     let block = theme::panel_block(
         theme::panel_title(Icon::Prompt, "Mensaje", None, interact.typing),
@@ -827,34 +895,65 @@ pub fn render_session(frame: &mut Frame, area: Rect, interact: &Interact, id: &s
     }
 }
 
-/// Rows of a transcript, shared by every chat view (viewer sessions and the
-/// orchestrator panel). With `hide_noise` the agent text goes through
-/// `chat_filter::clean` and lines left empty are dropped.
-pub fn chat_lines(chat: &[ChatLine], hide_noise: bool) -> Vec<Line<'static>> {
+/// Chat area inside a session view drawn in `area` (same rect `render_session` paints).
+pub(crate) fn session_chat_area(area: Rect) -> Rect {
+    let [_, chat_area, _] = session_areas(area);
+    theme::panel_block(Line::default(), false).inner(chat_area)
+}
+
+/// Transcript entries of `chat`. With `hide_noise` (the orchestrator only) agent
+/// text goes through `chat_filter::clean`; the blocks keep the original text
+/// for the parser, which never sees this view (feature 045, 051).
+pub fn transcript_entries(chat: &[ChatLine], hide_noise: bool) -> Vec<Entry> {
     chat.iter()
-        .filter_map(|l| {
-            if l.system {
+        .map(|l| {
+            if let Some(block) = &l.block {
+                Entry::Block(block.clone())
+            } else if l.system {
                 let style = if l.text.starts_with("ERR") {
                     theme::status_style(Status::Error)
                 } else {
                     Style::new().fg(theme::TEXT_SECONDARY)
                 };
-                Some(Line::styled(format!("# {}", l.text), style))
+                Entry::Plain {
+                    text: format!("# {}", l.text),
+                    style,
+                }
             } else if l.user {
-                Some(Line::styled(
-                    format!("> {}", l.text),
-                    Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
-                ))
+                Entry::Plain {
+                    text: format!("> {}", l.text),
+                    style: Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+                }
+            } else if hide_noise {
+                Entry::Agent(chat_filter::clean(&l.text))
             } else {
-                let text = if hide_noise {
-                    chat_filter::clean(&l.text)
-                } else {
-                    l.text.clone()
-                };
-                (!text.is_empty()).then(|| Line::styled(text, Style::new().fg(theme::TEXT)))
+                Entry::Agent(l.text.clone())
             }
         })
         .collect()
+}
+
+/// First visible row of a layout of `total` rows shown in `height` rows, with
+/// `from_bottom` rows skipped from the tail (clamped as `render_chat` does).
+pub(crate) fn chat_top(total: usize, height: usize, from_bottom: usize) -> usize {
+    let max = total.saturating_sub(height);
+    max - from_bottom.min(max)
+}
+
+/// Block under a click at (`col`, `row`) of a transcript painted in `area`.
+pub(crate) fn hit_target(
+    layout: &ChatLayout,
+    area: Rect,
+    from_bottom: usize,
+    col: u16,
+    row: u16,
+) -> Option<HitTarget> {
+    if !area.contains(Position::new(col, row)) {
+        return None;
+    }
+    let top = chat_top(layout.lines.len(), area.height as usize, from_bottom);
+    let line = top + usize::from(row - area.y);
+    layout.hit_at(col - area.x, line).cloned()
 }
 
 /// Paints `lines` wrapped. `from_bottom` rows are skipped from the tail (0 = the
@@ -1204,7 +1303,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
         terminal
             .draw(|f| {
-                render_session(f, f.area(), &it, "programador-1");
+                render_session(f, f.area(), &it, "programador-1", std::path::Path::new("."));
                 render_prompt(f, f.area(), it.prompt.as_ref().unwrap());
             })
             .unwrap();
@@ -1244,10 +1343,11 @@ mod tests {
                 user: false,
                 system: false,
                 text: text.into(),
+                block: None,
             });
         let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
         terminal
-            .draw(|f| render_session(f, f.area(), &it, "programador-1"))
+            .draw(|f| render_session(f, f.area(), &it, "programador-1", std::path::Path::new(".")))
             .unwrap();
         buffer_rows(terminal.backend())
     }
@@ -1299,15 +1399,16 @@ mod tests {
                 user: false,
                 system: false,
                 text,
+                block: None,
             });
         let mut terminal = Terminal::new(TestBackend::new(60, 40)).unwrap();
         terminal
-            .draw(|f| render_session(f, f.area(), &it, "programador-1"))
+            .draw(|f| render_session(f, f.area(), &it, "programador-1", std::path::Path::new(".")))
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
         terminal.backend_mut().resize(24, 40);
         terminal
-            .draw(|f| render_session(f, f.area(), &it, "programador-1"))
+            .draw(|f| render_session(f, f.area(), &it, "programador-1", std::path::Path::new(".")))
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
     }
@@ -1374,5 +1475,79 @@ mod tests {
         );
         assert_eq!(it.pool.get(&id).unwrap().agent_kind, "codex");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tool_events_become_blocks_and_results_fill_them() {
+        let (_fx, mut it, _enrage, _log) = setup("tool-blocks");
+        let send = |it: &Interact, e: AgentEvent| {
+            it.tx.send(("probe-1".to_string(), e)).unwrap();
+        };
+        send(&it, AgentEvent::Text("antes ".into()));
+        send(
+            &it,
+            AgentEvent::ToolCall {
+                id: "c1".into(),
+                name: "Bash".into(),
+                args: serde_json::json!({"command": "ls"}),
+            },
+        );
+        send(
+            &it,
+            AgentEvent::ToolResult {
+                id: "c1".into(),
+                output: "a.rs".into(),
+                is_error: false,
+            },
+        );
+        send(&it, AgentEvent::Text("despues".into()));
+        it.pump();
+        let chat = &it.chats["probe-1"];
+        assert_eq!(chat.len(), 3, "text, tool, text: {chat:?}");
+        assert_eq!(chat[0].text, "antes ");
+        assert!(chat[0].block.is_none());
+        assert_eq!(
+            chat[1].block,
+            Some(crate::blocks::Block::Tool {
+                id: "c1".into(),
+                name: "Bash".into(),
+                args: serde_json::json!({"command": "ls"}),
+                result: Some(("a.rs".into(), false)),
+            })
+        );
+        assert_eq!(chat[2].text, "despues");
+    }
+
+    #[test]
+    fn session_view_folds_tool_blocks() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, _enrage, _log) = setup("session-blocks");
+        it.chats
+            .entry("probe-1".into())
+            .or_default()
+            .push(ChatLine {
+                user: false,
+                system: false,
+                text: String::new(),
+                block: Some(crate::blocks::Block::Tool {
+                    id: "c1".into(),
+                    name: "Bash".into(),
+                    args: serde_json::json!({"command": "ls"}),
+                    result: Some(("SALIDA-LARGA".into(), false)),
+                }),
+            });
+        let draw = |it: &Interact| {
+            let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
+            terminal
+                .draw(|f| render_session(f, f.area(), it, "probe-1", std::path::Path::new(".")))
+                .unwrap();
+            buffer_rows(terminal.backend())
+        };
+        let folded = draw(&it);
+        assert!(folded.contains("listados"), "{folded}");
+        assert!(!folded.contains("SALIDA-LARGA"), "{folded}");
+        it.blocks.toggle("probe-1/0/0/0");
+        assert!(draw(&it).contains("SALIDA-LARGA"));
     }
 }

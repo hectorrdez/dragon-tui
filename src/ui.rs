@@ -58,7 +58,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         let orch_focused = !enrage.viewer_focus && selected.is_some() && selected == orch_id
             || app.interact.bound_orchestrator()
                 && app.interact.typing_target() == orch_id.as_deref();
-        orchestrator::render_panel(frame, right, &app.interact, orch_focused);
+        orchestrator::render_panel(frame, right, &app.interact, orch_focused, enrage.dir());
         if let Some(prompt) = &app.interact.prompt {
             interact::render_prompt(frame, area, prompt);
         }

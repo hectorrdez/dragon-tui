@@ -449,6 +449,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState, interact: &Int
         &state.viewer,
         interact,
         state.viewer_focus,
+        state.dir(),
     );
 }
 
@@ -789,6 +790,7 @@ mod tests {
                 user: false,
                 system: false,
                 text: "hola desde tester".into(),
+                block: None,
             }],
         );
         state.open_instance("tester-1");
