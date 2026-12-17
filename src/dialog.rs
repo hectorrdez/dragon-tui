@@ -28,7 +28,7 @@ const MODEL_WINDOW: usize = 5;
 const OTRO_LABEL: &str = "Otro…";
 
 /// Agents that can host a conversation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentKind {
     Strata,
     ClaudeCode,

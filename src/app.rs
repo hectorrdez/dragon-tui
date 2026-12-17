@@ -113,6 +113,7 @@ pub struct App {
     pub messages: Vec<ChatMessage>,
     /// Text being composed in the chat input box. May contain '\n'.
     pub input: String,
+    /// Skills cache and `/` dropdown state (feature 047).
     /// Lines scrolled up from the newest message (0 = bottom).
     pub scroll: u16,
     /// "Nueva conversacion" modal; while open it receives every key.
@@ -180,6 +181,12 @@ pub struct App {
     pub confirm: Option<ConfirmModal>,
     /// Sessions whose adapter was closed; their late live events are dropped.
     closed: HashSet<String>,
+    /// Skills found for the `/` dropdown, cached per (agent, cwd) (feature 047).
+    pub skills: crate::skills::SkillCache,
+    pub skill_selected: usize,
+    /// Highlighted row of the skills dropdown.
+    /// Esc closed the dropdown for the text being typed.
+    skill_dismissed: bool,
 }
 
 impl App {
@@ -208,6 +215,7 @@ impl App {
             store_root,
             messages: Vec::new(),
             input: String::new(),
+            skill_selected: 0,
             scroll: 0,
             agents: AgentsPanel::new(Vec::new()),
             details: HashMap::new(),
@@ -229,6 +237,8 @@ impl App {
             interact,
             confirm: None,
             closed: HashSet::new(),
+            skills: crate::skills::SkillCache::new(),
+            skill_dismissed: false,
             usage_claude: crate::usage::UsageMonitor::start(
                 std::sync::Arc::new(crate::usage::ClaudeCodeUsageSource::new()),
                 crate::usage::REFRESH_INTERVAL,
@@ -269,6 +279,12 @@ impl App {
 
     /// Drains live events without blocking and applies them. Call once per loop turn.
     pub fn tick(&mut self) {
+        self.skills.poll();
+        if let Some((agent, cwd)) = self.skill_target()
+            && crate::skills::query_of(&self.input).is_some()
+        {
+            self.skills.request(agent, &cwd);
+        }
         for (session_id, msg) in self.hub.poll() {
             self.on_live(&session_id, msg);
         }
@@ -464,6 +480,10 @@ impl App {
         }
         self.messages = self.chats.remove(id).unwrap_or_default();
         self.active = Some(id.to_string());
+        self.skills.invalidate();
+
+        self.skill_selected = 0;
+        self.skill_dismissed = false;
         self.scroll = 0;
         self.blocks.focus = None;
         self.ensure_agent(&meta);
@@ -847,6 +867,10 @@ impl App {
             return;
         }
 
+        if self.focus == Focus::Chat && self.on_skill_key(key) {
+            return;
+        }
+
         if self.on_lifecycle_key(key) {
             return;
         }
@@ -1010,6 +1034,17 @@ impl App {
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
+        let before = self.input.clone();
+        self.on_chat_key_inner(key);
+        if self.input != before {
+            if !self.input.starts_with('/') {
+                self.skill_dismissed = false;
+            }
+            self.skill_selected = 0;
+        }
+    }
+
+    fn on_chat_key_inner(&mut self, key: KeyEvent) {
         if self.on_block_key(key) {
             return;
         }
@@ -1033,6 +1068,82 @@ impl App {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE_LINES),
             _ => {}
         }
+        if !self.input.starts_with('/') {
+            self.skill_dismissed = false;
+        }
+        self.skill_selected = 0;
+    }
+
+    /// Agent id and cwd of the active conversation when its agent has skills.
+    fn skill_target(&self) -> Option<(crate::dialog::AgentKind, PathBuf)> {
+        let id = self.active.as_ref()?;
+        let agent = self
+            .conversations
+            .iter()
+            .find(|c| &c.id == id)?
+            .agent
+            .clone();
+        let agent = crate::skills::agent_from_id(&agent)?;
+        crate::skills::prefix(agent)?;
+        Some((agent, self.session_cwd()))
+    }
+
+    /// Skills matching the `/` query, when the dropdown is open.
+    pub fn skill_menu(&self) -> Option<crate::skills::MenuView> {
+        if self.skill_dismissed || self.enrage_active {
+            return None;
+        }
+        let query = crate::skills::query_of(&self.input)?;
+        let (agent, cwd) = self.skill_target()?;
+        let cached = self.skills.get(agent, &cwd);
+        let items = cached.map_or_else(Vec::new, |all| {
+            crate::skills::filter(all, query)
+                .into_iter()
+                .cloned()
+                .collect()
+        });
+        Some(crate::skills::MenuView {
+            selected: self.skill_selected.min(items.len().saturating_sub(1)),
+            loading: cached.is_none(),
+            items,
+            prefix: crate::skills::prefix(agent)?,
+        })
+    }
+
+    /// Keys for the open `/` dropdown. True when the key was consumed.
+    fn on_skill_key(&mut self, key: KeyEvent) -> bool {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+        {
+            return false;
+        }
+        let Some(view) = self.skill_menu() else {
+            return false;
+        };
+        let count = view.items.len();
+        let selected = view.selected;
+        let chosen = view.items.get(selected).map(|s| (*s).clone());
+        match key.code {
+            KeyCode::Esc => self.skill_dismissed = true,
+            KeyCode::Down if count > 0 => self.skill_selected = (selected + 1) % count,
+            KeyCode::Up if count > 0 => self.skill_selected = (selected + count - 1) % count,
+            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL && count > 0 => {
+                self.skill_selected = (selected + 1) % count
+            }
+            KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL && count > 0 => {
+                self.skill_selected = (selected + count - 1) % count
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                let Some(skill) = chosen else {
+                    return false;
+                };
+                self.input = format!("{}{} ", view.prefix, skill.name);
+                self.skill_selected = 0;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Session id used in block keys.
@@ -1689,6 +1800,58 @@ mod tests {
             app.tick();
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn skill_menu_filters_inserts_and_dismisses() {
+        let root = temp_store_root("skills-menu");
+        let skill = root.join(".claude/skills/deploy");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: deploy\ndescription: ship code\n---\n",
+        )
+        .unwrap();
+        let other = root.join(".claude/skills/debug");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("SKILL.md"),
+            "---\nname: debug\ndescription: diagnose\n---\n",
+        )
+        .unwrap();
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "claude-code".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        app.skills = crate::skills::SkillCache::with_home(None);
+        type_str(&mut app, "/");
+        tick_until(&mut app, |a| a.skill_menu().is_some_and(|m| !m.loading));
+        app.on_key(with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(app.skill_menu().unwrap().selected, 1);
+        app.on_key(with_mods(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.skill_menu().unwrap().selected, 0);
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.input, "/j");
+        app.input.clear();
+        type_str(&mut app, "/dep");
+        tick_until(&mut app, |a| a.skill_menu().is_some_and(|m| !m.loading));
+        assert_eq!(app.skill_menu().unwrap().items[0].name, "deploy");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.input, "/deploy ");
+        assert!(app.skill_menu().is_none());
+        app.input.clear();
+        type_str(&mut app, "/");
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.input, "/");
+        assert!(app.skill_menu().is_none());
+        app.on_key(key(KeyCode::Backspace));
+        type_str(&mut app, "/dep");
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.input, "/deploy ");
+        app.input = "/nomatch".into();
+        assert!(app.skill_menu().unwrap().items.is_empty());
+        app.conversations[0].agent = "strata".into();
+        assert!(app.skill_menu().is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

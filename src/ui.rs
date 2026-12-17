@@ -318,6 +318,9 @@ fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
         render_messages(frame, messages_area, app);
     }
     render_input(frame, input_area, app, focused, input_rows);
+    if let Some(view) = app.skill_menu() {
+        crate::skills::render(frame, input_area, &view);
+    }
 }
 
 /// Lines of the welcome card's text. `tour` includes the F2 and Tab hints;

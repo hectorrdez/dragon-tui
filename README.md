@@ -47,6 +47,15 @@ pub trait AgentAdapter: Send {
 
 Cada adaptador traduce el formato de su agente a estos eventos. La interfaz no conoce los detalles de ningún CLI.
 
+Antigravity aún no tiene adaptador. La CLI `agy` permite consultar modelos con
+`agy models`, listar conversaciones con `agy conversations list --limit 0` y
+reanudar una por ID con `agy --conversation <id>`; `agy --continue` recupera la
+más reciente. La salida de estos listados es texto y no se ha verificado un
+formato JSON estable. Para una integración futura, `agy acp` ofrece un servidor
+ACP por stdio, pero sus mensajes todavía no se han validado en este proyecto.
+Consulta la [referencia oficial](https://antigravity.google/docs/cli/reference/)
+y la [documentación de conversaciones](https://antigravity.google/docs/cli/conversations/).
+
 Adaptadores incluidos (`src/agent/`):
 
 | Agente | Adaptador | Cómo se conecta |
@@ -186,6 +195,7 @@ Verificados contra `src/app.rs`, `src/interact.rs`, `src/dialog.rs`, `src/panels
 | `Tab` / `Shift+Tab` | Cambiar el foco entre Conversaciones, Chat y Agentes. |
 | `F2` | Abrir o cerrar Ajustes. |
 | `Ctrl+N` | Abrir el diálogo "Nueva conversación". |
+| `Ctrl+J` / `Ctrl+K` | Con el selector de skills abierto, mover la selección abajo / arriba. Las letras sin Ctrl filtran la lista. |
 | `Ctrl+E` | Activar o desactivar Enrage (solo si hay un flujo de features en el directorio). |
 | `E` | Igual que `Ctrl+E`, pero solo cuando el foco no está en el chat. Dentro del chat, `E` escribe la letra. |
 

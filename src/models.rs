@@ -115,7 +115,10 @@ pub fn default_models(kind: AgentKind) -> Vec<String> {
 
 /// Whether the agent's list is fetched from the agent itself.
 pub fn discovers(kind: AgentKind) -> bool {
-    matches!(kind, AgentKind::Strata | AgentKind::Opencode)
+    matches!(
+        kind,
+        AgentKind::Strata | AgentKind::Opencode | AgentKind::Codex | AgentKind::Pi
+    )
 }
 
 /// Blocking discovery of one agent's models. Falls back to the static list.
@@ -124,6 +127,8 @@ pub fn discover(kind: AgentKind) -> Vec<String> {
     let found = match kind {
         AgentKind::Strata => fetch_strata(),
         AgentKind::Opencode => run_opencode(),
+        AgentKind::Codex => fetch_codex(),
+        AgentKind::Pi => run_pi(),
         other => return default_models(other),
     };
     if found.is_empty() {
@@ -131,6 +136,51 @@ pub fn discover(kind: AgentKind) -> Vec<String> {
     } else {
         found
     }
+}
+
+fn fetch_codex() -> Vec<String> {
+    let home = std::env::var_os("CODEX_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|home| std::path::PathBuf::from(home).join(".codex"))
+        });
+    home.and_then(|home| std::fs::read_to_string(home.join("models_cache.json")).ok())
+        .map(|raw| parse_codex_models(&raw))
+        .unwrap_or_default()
+}
+
+fn parse_codex_models(raw: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["visibility"].as_str() == Some("list"))
+        .filter_map(|model| model["slug"].as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn run_pi() -> Vec<String> {
+    run_model_command("pi", &["--offline", "--list-models"], parse_pi_models)
+}
+
+fn parse_pi_models(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.len() < 6 || fields[0] == "provider" {
+                return None;
+            }
+            Some(format!("{}/{}", fields[0], fields[1]))
+        })
+        .collect()
 }
 
 /// Model ids from a Strata `GET /v1/models` response: `data[].id`. The
@@ -196,11 +246,15 @@ fn fetch_strata() -> Vec<String> {
 
 /// Runs `opencode models` with a deadline; the child is killed on timeout.
 fn run_opencode() -> Vec<String> {
-    let Some(exe) = resolve_exe("opencode") else {
+    run_model_command("opencode", &["models"], parse_opencode_models)
+}
+
+fn run_model_command(program: &str, args: &[&str], parse: fn(&str) -> Vec<String>) -> Vec<String> {
+    let Some(exe) = resolve_exe(program) else {
         return Vec::new();
     };
     let Ok(mut child) = Command::new(exe)
-        .arg("models")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -209,17 +263,29 @@ fn run_opencode() -> Vec<String> {
         return Vec::new();
     };
     let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut output = String::new();
+        let result = stdout.read_to_string(&mut output).map(|_| output);
+        let _ = sender.send(result);
+    });
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return Vec::new();
                 }
-                let mut output = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut output);
-                }
-                return parse_opencode_models(&output);
+                return receiver
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|output| parse(&output))
+                    .unwrap_or_default();
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_STEP),
             _ => {
@@ -386,8 +452,30 @@ mod tests {
         assert!(discovers(AgentKind::Strata));
         assert!(discovers(AgentKind::Opencode));
         assert!(!discovers(AgentKind::ClaudeCode));
-        assert!(!discovers(AgentKind::Codex));
-        assert!(!discovers(AgentKind::Pi));
+        assert!(discovers(AgentKind::Codex));
+        assert!(discovers(AgentKind::Pi));
+    }
+
+    #[test]
+    fn codex_cache_excludes_hidden_models_and_invalid_data() {
+        assert_eq!(
+            parse_codex_models(
+                r#"{"models":[{"slug":"gpt-a","visibility":"list"},{"slug":"secret","visibility":"hide"}]}"#
+            ),
+            names(&["gpt-a"])
+        );
+        assert!(parse_codex_models("invalid").is_empty());
+    }
+
+    #[test]
+    fn pi_table_uses_provider_and_full_model_name() {
+        assert_eq!(
+            parse_pi_models(
+                "provider model context max-out thinking images\nopenai gpt-5.5 272K 32K yes yes\nlmstudio prism/bonsai 32K 4K no no"
+            ),
+            names(&["openai/gpt-5.5", "lmstudio/prism/bonsai"])
+        );
+        assert!(parse_pi_models("error").is_empty());
     }
 
     #[test]

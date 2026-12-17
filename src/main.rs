@@ -28,6 +28,7 @@ mod roles;
 #[allow(dead_code)]
 mod session;
 mod settings;
+mod skills;
 #[allow(dead_code)]
 mod stitch;
 #[allow(dead_code)]

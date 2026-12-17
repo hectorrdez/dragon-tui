@@ -13,7 +13,8 @@
 //! - Headless: `-p/--print` (alias `--prompt`) runs one prompt and exits;
 //!   `--output-format stream-json` plus `--input-format stream-json` gives an
 //!   NDJSON turn-by-turn protocol on stdin/stdout.
-//! - Resume: `--conversation <id>` / `-c`; `--model`, `--agent`, `--mode`
+//! - Resume: `--conversation <id>` / `-r`; `-c` continues the latest session.
+//!   `--model`, `--agent`, `--mode`
 //!   (accept-edits|auto|plan) and `--dangerously-skip-permissions` exist.
 //! - `agy acp` starts an Agent Client Protocol stdio server, which is probably
 //!   the cleanest integration path. Its message shapes are not verified yet.
