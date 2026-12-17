@@ -113,12 +113,29 @@ pub struct ScreenHit {
     pub target: HitTarget,
 }
 
-/// Text field that can open the `/` skills menu (063): the chat box, or the
-/// Enrage input being typed to.
+/// Text field that can open the `/` skills or `@` files menu (063, 064): the chat
+/// box, or the Enrage input being typed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkillField {
+pub enum MenuField {
     Chat,
     Interact,
+}
+
+/// Which dropdown a trigger word opens: `/` lists skills, `@` lists files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    Skills,
+    Files,
+}
+
+/// The word before the cursor when it is a menu trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuWord {
+    kind: MenuKind,
+    /// Byte index where the word starts.
+    start: usize,
+    /// Text typed after the trigger.
+    query: String,
 }
 
 pub struct App {
@@ -206,11 +223,12 @@ pub struct App {
     closed: HashSet<String>,
     /// Skills found for the `/` dropdown, cached per (agent, cwd) (feature 047).
     pub skills: crate::skills::SkillCache,
-    pub skill_selected: usize,
-    /// Highlighted row of the skills dropdown.
-    /// Esc closed the dropdown for the text being typed.
-    /// Field and word start of a `/` menu the user closed with Esc.
-    skill_dismissed: Option<(SkillField, usize)>,
+    /// File list for the `@` dropdown, cached per cwd (feature 064).
+    pub files: crate::files::FileCache,
+    /// Highlighted row of the open dropdown.
+    pub menu_selected: usize,
+    /// Field, word start and kind of a menu the user closed with Esc.
+    menu_dismissed: Option<(MenuField, usize, MenuKind)>,
 }
 
 impl App {
@@ -240,7 +258,7 @@ impl App {
             store_root,
             messages: Vec::new(),
             input: TextInput::new(),
-            skill_selected: 0,
+            menu_selected: 0,
             scroll: 0,
             agents: AgentsPanel::new(Vec::new()),
             details: HashMap::new(),
@@ -264,7 +282,8 @@ impl App {
             confirm: None,
             closed: HashSet::new(),
             skills: crate::skills::SkillCache::new(),
-            skill_dismissed: None,
+            files: crate::files::FileCache::new(),
+            menu_dismissed: None,
             usage_claude: crate::usage::UsageMonitor::start(
                 std::sync::Arc::new(crate::usage::ClaudeCodeUsageSource::new()),
                 crate::usage::REFRESH_INTERVAL,
@@ -309,13 +328,19 @@ impl App {
     /// Drains live events without blocking and applies them. Call once per loop turn.
     pub fn tick(&mut self) {
         self.skills.poll();
+        self.files.poll();
         // The loop redraws every turn, so applying loads is all a refresh needs.
         self.thumbs.get_mut().poll();
-        if let Some(field) = self.skill_field()
-            && self.skill_word(field).is_some()
+        if let Some(field) = self.menu_field()
+            && let Some(word) = self.menu_word(field)
         {
-            let (agent, cwd) = self.skill_target();
-            self.skills.request(agent, &cwd);
+            match word.kind {
+                MenuKind::Skills => {
+                    let (agent, cwd) = self.skill_target();
+                    self.skills.request(agent, &cwd);
+                }
+                MenuKind::Files => self.files.request(&self.session_cwd()),
+            }
         }
         for (session_id, msg) in self.hub.poll() {
             self.on_live(&session_id, msg);
@@ -513,9 +538,10 @@ impl App {
         self.messages = self.chats.remove(id).unwrap_or_default();
         self.active = Some(id.to_string());
         self.skills.invalidate();
+        self.files.invalidate();
 
-        self.skill_selected = 0;
-        self.skill_dismissed = None;
+        self.menu_selected = 0;
+        self.menu_dismissed = None;
         self.scroll = 0;
         self.blocks.focus = None;
         self.ensure_agent(&meta);
@@ -681,11 +707,11 @@ impl App {
     /// Keys while Enrage is active: Esc leaves, Tab/BackTab move the focus,
     /// the rest goes to the focused pipeline column or role panel.
     fn on_enrage_key(&mut self, key: KeyEvent) {
-        if self.on_skill_key(key) {
+        if self.on_menu_key(key) {
             return;
         }
         self.on_enrage_key_inner(key);
-        self.after_skill_key();
+        self.after_menu_key();
     }
 
     fn on_enrage_key_inner(&mut self, key: KeyEvent) {
@@ -910,7 +936,7 @@ impl App {
             return;
         }
 
-        if self.on_skill_key(key) {
+        if self.on_menu_key(key) {
             return;
         }
 
@@ -1456,7 +1482,7 @@ impl App {
 
     fn on_chat_key(&mut self, key: KeyEvent) {
         self.on_chat_key_inner(key);
-        self.after_skill_key();
+        self.after_menu_key();
     }
 
     fn on_chat_key_inner(&mut self, key: KeyEvent) {
@@ -1503,66 +1529,83 @@ impl App {
         (crate::skills::skill_source(agent), self.session_cwd())
     }
 
-    /// The input that takes the `/` menu: the chat box when it has focus, else
-    /// the Enrage input being typed to (orchestrator or instance).
-    fn skill_field(&self) -> Option<SkillField> {
+    /// The input that takes the `/` or `@` menu: the chat box when it has focus,
+    /// else the Enrage input being typed to (orchestrator or instance).
+    fn menu_field(&self) -> Option<MenuField> {
         if self.enrage_active {
-            (self.interact.typing && self.interact.prompt.is_none()).then_some(SkillField::Interact)
+            (self.interact.typing && self.interact.prompt.is_none()).then_some(MenuField::Interact)
         } else {
-            (self.focus == Focus::Chat).then_some(SkillField::Chat)
+            (self.focus == Focus::Chat).then_some(MenuField::Chat)
         }
     }
 
-    fn skill_text(&self, field: SkillField) -> &TextInput {
+    fn menu_text(&self, field: MenuField) -> &TextInput {
         match field {
-            SkillField::Chat => &self.input,
-            SkillField::Interact => &self.interact.input,
+            MenuField::Chat => &self.input,
+            MenuField::Interact => &self.interact.input,
         }
     }
 
-    fn skill_text_mut(&mut self, field: SkillField) -> &mut TextInput {
+    fn menu_text_mut(&mut self, field: MenuField) -> &mut TextInput {
         match field {
-            SkillField::Chat => &mut self.input,
-            SkillField::Interact => &mut self.interact.input,
+            MenuField::Chat => &mut self.input,
+            MenuField::Interact => &mut self.interact.input,
         }
     }
 
-    /// Start of the word before the cursor and the query after its `/`, when the
-    /// word is a skill trigger.
-    fn skill_word(&self, field: SkillField) -> Option<(usize, String)> {
-        let (start, query) =
-            completion::trigger_query(self.skill_text(field).before_cursor(), '/')?;
-        Some((start, query.to_string()))
+    /// The word before the cursor when it starts with `/` (skills) or `@` (files).
+    /// A word has one first character, so at most one menu is open.
+    fn menu_word(&self, field: MenuField) -> Option<MenuWord> {
+        let before = self.menu_text(field).before_cursor();
+        let (kind, (start, query)) = match completion::trigger_query(before, '/') {
+            Some(found) => (MenuKind::Skills, found),
+            None => (MenuKind::Files, completion::trigger_query(before, '@')?),
+        };
+        Some(MenuWord {
+            kind,
+            start,
+            query: query.to_string(),
+        })
     }
 
     /// Skills matching the `/` query of `field`, when that field's menu is open.
-    pub fn skill_menu(&self, field: SkillField) -> Option<crate::skills::MenuView> {
-        if self.skill_field() != Some(field) {
+    pub fn menu_view(&self, field: MenuField) -> Option<crate::skills::MenuView> {
+        if self.menu_field() != Some(field) {
             return None;
         }
-        let (start, query) = self.skill_word(field)?;
-        if self.skill_dismissed == Some((field, start)) {
+        let word = self.menu_word(field)?;
+        if self.menu_dismissed == Some((field, word.start, word.kind)) {
             return None;
         }
-        let (agent, cwd) = self.skill_target();
-        let cached = self.skills.get(agent, &cwd);
-        let items = cached.map_or_else(Vec::new, |all| {
-            crate::skills::filter(all, &query)
-                .into_iter()
-                .cloned()
-                .collect()
-        });
+        let (title, noun, loading, rows) = match word.kind {
+            MenuKind::Skills => {
+                let (agent, cwd) = self.skill_target();
+                let cached = self.skills.get(agent, &cwd);
+                let found =
+                    cached.map_or_else(Vec::new, |all| crate::skills::filter(all, &word.query));
+                let rows = crate::skills::skill_rows(crate::skills::prefix(agent)?, &found);
+                ("Skills", "skills", cached.is_none(), rows)
+            }
+            MenuKind::Files => {
+                let cached = self.files.get(&self.session_cwd());
+                let found =
+                    cached.map_or_else(Vec::new, |all| crate::files::filter(all, &word.query));
+                let rows = crate::files::menu_rows(&found);
+                ("Archivos", "archivos", cached.is_none(), rows)
+            }
+        };
         Some(crate::skills::MenuView {
-            selected: self.skill_selected.min(items.len().saturating_sub(1)),
-            loading: cached.is_none(),
-            items,
-            prefix: crate::skills::prefix(agent)?,
+            title,
+            noun,
+            selected: self.menu_selected.min(rows.len().saturating_sub(1)),
+            loading,
+            rows,
         })
     }
 
     /// Box the Enrage `/` menu opens above: the orchestrator's typing row, or the
     /// message box of the viewer's session tab. `None` when the input is not on screen.
-    pub fn enrage_skill_anchor(&self, columns: [Rect; 3]) -> Option<Rect> {
+    pub fn enrage_menu_anchor(&self, columns: [Rect; 3]) -> Option<Rect> {
         let target = self.interact.typing_target()?;
         if self.interact.orchestrator_id().as_deref() == Some(target) {
             return Some(orchestrator::panel_parts(orchestrator_panel(columns))[1]);
@@ -1577,43 +1620,41 @@ impl App {
     }
 
     /// Keys for the open `/` dropdown. True when the key was consumed.
-    fn on_skill_key(&mut self, key: KeyEvent) -> bool {
+    fn on_menu_key(&mut self, key: KeyEvent) -> bool {
         if key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
         {
             return false;
         }
-        let Some(field) = self.skill_field() else {
+        let Some(field) = self.menu_field() else {
             return false;
         };
-        let Some(view) = self.skill_menu(field) else {
+        let Some(view) = self.menu_view(field) else {
             return false;
         };
-        let Some((start, _)) = self.skill_word(field) else {
+        let Some(word) = self.menu_word(field) else {
             return false;
         };
-        let count = view.items.len();
+        let count = view.rows.len();
         let selected = view.selected;
-        let chosen = view.items.get(selected).map(|s| (*s).clone());
         match key.code {
-            KeyCode::Esc => self.skill_dismissed = Some((field, start)),
-            KeyCode::Down if count > 0 => self.skill_selected = (selected + 1) % count,
-            KeyCode::Up if count > 0 => self.skill_selected = (selected + count - 1) % count,
+            KeyCode::Esc => self.menu_dismissed = Some((field, word.start, word.kind)),
+            KeyCode::Down if count > 0 => self.menu_selected = (selected + 1) % count,
+            KeyCode::Up if count > 0 => self.menu_selected = (selected + count - 1) % count,
             KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL && count > 0 => {
-                self.skill_selected = (selected + 1) % count
+                self.menu_selected = (selected + 1) % count
             }
             KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL && count > 0 => {
-                self.skill_selected = (selected + count - 1) % count
+                self.menu_selected = (selected + count - 1) % count
             }
             KeyCode::Enter | KeyCode::Tab => {
-                let Some(skill) = chosen else {
+                let Some(insert) = view.rows.get(selected).map(|row| row.insert.clone()) else {
                     return false;
                 };
-                let insert = format!("{}{} ", view.prefix, skill.name);
-                self.skill_text_mut(field)
-                    .replace_before_cursor(start, &insert);
-                self.skill_selected = 0;
+                self.menu_text_mut(field)
+                    .replace_before_cursor(word.start, &insert);
+                self.menu_selected = 0;
             }
             _ => return false,
         }
@@ -1622,12 +1663,12 @@ impl App {
 
     /// Runs after each key of a text field: the menu selection starts again, and a
     /// dismissed menu reopens once its word is gone.
-    fn after_skill_key(&mut self) {
-        self.skill_selected = 0;
-        if let Some((field, start)) = self.skill_dismissed
-            && self.skill_word(field).map(|(s, _)| s) != Some(start)
+    fn after_menu_key(&mut self) {
+        self.menu_selected = 0;
+        if let Some((field, start, kind)) = self.menu_dismissed
+            && self.menu_word(field).map(|w| (w.start, w.kind)) != Some((start, kind))
         {
-            self.skill_dismissed = None;
+            self.menu_dismissed = None;
         }
     }
 
@@ -2781,37 +2822,37 @@ mod tests {
         app.skills = crate::skills::SkillCache::with_home(None);
         type_str(&mut app, "/");
         tick_until(&mut app, |a| {
-            a.skill_menu(SkillField::Chat).is_some_and(|m| !m.loading)
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
         });
         app.on_key(with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL));
-        assert_eq!(app.skill_menu(SkillField::Chat).unwrap().selected, 1);
+        assert_eq!(app.menu_view(MenuField::Chat).unwrap().selected, 1);
         app.on_key(with_mods(KeyCode::Char('k'), KeyModifiers::CONTROL));
-        assert_eq!(app.skill_menu(SkillField::Chat).unwrap().selected, 0);
+        assert_eq!(app.menu_view(MenuField::Chat).unwrap().selected, 0);
         app.on_key(key(KeyCode::Char('j')));
         assert_eq!(app.input.as_str(), "/j");
         app.input.clear();
         type_str(&mut app, "/dep");
         tick_until(&mut app, |a| {
-            a.skill_menu(SkillField::Chat).is_some_and(|m| !m.loading)
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
         });
         assert_eq!(
-            app.skill_menu(SkillField::Chat).unwrap().items[0].name,
-            "deploy"
+            app.menu_view(MenuField::Chat).unwrap().rows[0].label,
+            "/deploy"
         );
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.input.as_str(), "/deploy ");
-        assert!(app.skill_menu(SkillField::Chat).is_none());
+        assert!(app.menu_view(MenuField::Chat).is_none());
         app.input.clear();
         type_str(&mut app, "/");
         app.on_key(key(KeyCode::Esc));
         assert_eq!(app.input.as_str(), "/");
-        assert!(app.skill_menu(SkillField::Chat).is_none());
+        assert!(app.menu_view(MenuField::Chat).is_none());
         app.on_key(key(KeyCode::Backspace));
         type_str(&mut app, "/dep");
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.input.as_str(), "/deploy ");
         app.input.set("/nomatch");
-        assert!(app.skill_menu(SkillField::Chat).unwrap().items.is_empty());
+        assert!(app.menu_view(MenuField::Chat).unwrap().rows.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2836,11 +2877,11 @@ mod tests {
         app.skills = crate::skills::SkillCache::with_home(None);
         type_str(&mut app, "/");
         tick_until(&mut app, |a| {
-            a.skill_menu(SkillField::Chat).is_some_and(|m| !m.loading)
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
         });
-        let menu = app.skill_menu(SkillField::Chat).unwrap();
-        assert_eq!(menu.prefix, '/');
-        assert_eq!(menu.items[0].name, "deploy");
+        let menu = app.menu_view(MenuField::Chat).unwrap();
+        assert!(menu.rows[0].label.starts_with('/'));
+        assert_eq!(menu.rows[0].label, "/deploy");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.input.as_str(), "/deploy ");
         let _ = std::fs::remove_dir_all(root);
@@ -2856,11 +2897,70 @@ mod tests {
         app.skills = crate::skills::SkillCache::with_home(None);
         type_str(&mut app, "/");
         tick_until(&mut app, |a| {
-            a.skill_menu(SkillField::Chat).is_some_and(|m| !m.loading)
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
         });
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.input.as_str(), "$deploy ");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Project with `src/app.rs` and `README.md` for the `@` menu tests.
+    fn file_menu_root(tag: &str) -> PathBuf {
+        let root = temp_store_root(tag);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("README.md"), "# readme").unwrap();
+        root
+    }
+
+    #[test]
+    fn at_after_text_opens_file_menu_and_replaces_only_that_word() {
+        let root = file_menu_root("files-word");
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "strata".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        type_str(&mut app, "mira ");
+        assert!(app.menu_view(MenuField::Chat).is_none(), "no word, no menu");
+        type_str(&mut app, "@app tail");
+        for _ in 0..5 {
+            app.on_key(key(KeyCode::Left));
+        }
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
+        });
+        let menu = app.menu_view(MenuField::Chat).unwrap();
+        assert_eq!(menu.title, "Archivos");
+        assert_eq!(menu.rows[0].label, "@src/app.rs");
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "mira @src/app.rs  tail");
+        assert!(app.menu_view(MenuField::Chat).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn slash_word_opens_skills_never_files() {
+        let root = file_menu_root("files-slash");
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "claude-code".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        type_str(&mut app, "/app");
+        assert_eq!(app.menu_view(MenuField::Chat).unwrap().title, "Skills");
+        app.input.set("ver@app");
+        assert!(app.menu_view(MenuField::Chat).is_none(), "@ inside a word");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enrage_orchestrator_input_opens_the_file_menu() {
+        let fx = FakeHarness::new("files-orch", HISTORY);
+        let mut app = enrage_app("files-orch", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.interact.typing);
+        type_str(&mut app, "mira @REA");
+        let view = app.menu_view(MenuField::Interact).expect("menu in Enrage");
+        assert_eq!(view.title, "Archivos");
     }
 
     #[test]
@@ -2872,24 +2972,21 @@ mod tests {
         app.conversations[0].cwd = root.to_string_lossy().into_owned();
         app.skills = crate::skills::SkillCache::with_home(None);
         type_str(&mut app, "usa ");
-        assert!(
-            app.skill_menu(SkillField::Chat).is_none(),
-            "no word, no menu"
-        );
+        assert!(app.menu_view(MenuField::Chat).is_none(), "no word, no menu");
         type_str(&mut app, "/dep tail");
         for _ in 0..5 {
             app.on_key(key(KeyCode::Left));
         }
         tick_until(&mut app, |a| {
-            a.skill_menu(SkillField::Chat).is_some_and(|m| !m.loading)
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
         });
         assert_eq!(
-            app.skill_menu(SkillField::Chat).unwrap().items[0].name,
-            "deploy"
+            app.menu_view(MenuField::Chat).unwrap().rows[0].label,
+            "/deploy"
         );
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.input.as_str(), "usa /deploy  tail");
-        assert!(app.skill_menu(SkillField::Chat).is_none());
+        assert!(app.menu_view(MenuField::Chat).is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2910,15 +3007,14 @@ mod tests {
         );
         type_str(&mut app, "hola /dep");
         assert!(
-            app.skill_menu(SkillField::Chat).is_none(),
+            app.menu_view(MenuField::Chat).is_none(),
             "chat stays closed"
         );
         tick_until(&mut app, |a| {
-            a.skill_menu(SkillField::Interact)
-                .is_some_and(|m| !m.loading)
+            a.menu_view(MenuField::Interact).is_some_and(|m| !m.loading)
         });
         let (columns, _) = ui::layout(wheel_screen());
-        assert!(app.enrage_skill_anchor(columns).is_some());
+        assert!(app.enrage_menu_anchor(columns).is_some());
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.interact.input.as_str(), "hola /deploy ");
         assert!(
@@ -2943,14 +3039,14 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert!(app.interact.typing);
         type_str(&mut app, "/");
-        assert!(app.skill_menu(SkillField::Interact).is_some());
+        assert!(app.menu_view(MenuField::Interact).is_some());
         app.on_key(key(KeyCode::Esc));
-        assert!(app.skill_menu(SkillField::Interact).is_none());
+        assert!(app.menu_view(MenuField::Interact).is_none());
         assert!(app.enrage_active, "Esc closes the menu, not Enrage");
         assert!(app.interact.typing);
         type_str(&mut app, "x");
         assert!(
-            app.skill_menu(SkillField::Interact).is_none(),
+            app.menu_view(MenuField::Interact).is_none(),
             "a dismissed word stays closed"
         );
         assert_eq!(app.interact.input.as_str(), "/x");

@@ -10,6 +10,7 @@ mod confirm;
 mod dialog;
 mod enrage;
 mod enrage_viewer;
+mod files;
 mod harness;
 mod icons;
 mod interact;

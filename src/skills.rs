@@ -29,8 +29,6 @@ const SKILL_FILE: &str = "SKILL.md";
 /// Plugin skills are `plugins/<...>/skills/<name>/SKILL.md`; bound the walk.
 const PLUGIN_MAX_DEPTH: usize = 8;
 const MAX_ROWS: usize = 8;
-pub const EMPTY_TEXT: &str = "sin skills";
-const LOADING_TEXT: &str = "buscando skills…";
 pub const FOOTER: &str = "↑↓ mover · Enter/Tab insertar · Esc cerrar";
 
 /// Where a skill was found. Lower variants lose against earlier ones on a name clash.
@@ -389,17 +387,43 @@ impl SkillCache {
     }
 }
 
-/// What the dropdown shows.
+/// One line of a dropdown. `label` is what the user sees first, `insert` the text
+/// that replaces the typed word on Enter/Tab, `detail` a dim description and
+/// `tag` a short bracketed mark (empty for none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuRow {
+    pub label: String,
+    pub insert: String,
+    pub detail: String,
+    pub tag: String,
+}
+
+/// What a `/` or `@` dropdown shows. `title` and `noun` only name the panel
+/// ("Skills" / "skills"), so the same widget serves every menu.
 pub struct MenuView {
-    pub items: Vec<Skill>,
+    pub title: &'static str,
+    pub noun: &'static str,
+    pub rows: Vec<MenuRow>,
     pub selected: usize,
     pub loading: bool,
-    pub prefix: char,
+}
+
+/// Rows of the skills menu: `/name` (or `$name` for Codex) with its description.
+pub fn skill_rows(prefix: char, skills: &[&Skill]) -> Vec<MenuRow> {
+    skills
+        .iter()
+        .map(|skill| MenuRow {
+            label: format!("{prefix}{}", skill.name),
+            insert: format!("{prefix}{} ", skill.name),
+            detail: skill.description.clone(),
+            tag: skill.origin.label().to_string(),
+        })
+        .collect()
 }
 
 /// Draws the dropdown right above `input_area`.
 pub fn render(frame: &mut Frame, input_area: Rect, view: &MenuView) {
-    let rows = view.items.len().clamp(1, MAX_ROWS);
+    let rows = view.rows.len().clamp(1, MAX_ROWS);
     let height = (rows as u16 + 3).min(input_area.y);
     if height < 4 || input_area.width < 12 {
         return;
@@ -414,41 +438,45 @@ pub fn render(frame: &mut Frame, input_area: Rect, view: &MenuView) {
 
     let inner_width = area.width.saturating_sub(4) as usize;
     let mut lines: Vec<Line> = Vec::new();
-    if view.items.is_empty() {
+    if view.rows.is_empty() {
         let text = if view.loading {
-            LOADING_TEXT
+            format!("buscando {}…", view.noun)
         } else {
-            EMPTY_TEXT
+            format!("sin {}", view.noun)
         };
         lines.push(Line::styled(text, theme::dim()));
     } else {
-        let selected = view.selected.min(view.items.len() - 1);
+        let selected = view.selected.min(view.rows.len() - 1);
         let top = (selected + 1).saturating_sub(MAX_ROWS);
-        for (idx, skill) in view.items.iter().enumerate().skip(top).take(MAX_ROWS) {
-            lines.push(skill_line(view.prefix, skill, idx == selected, inner_width));
+        for (idx, row) in view.rows.iter().enumerate().skip(top).take(MAX_ROWS) {
+            lines.push(menu_line(row, idx == selected, inner_width));
         }
     }
     lines.push(Line::styled(FOOTER, theme::dim()));
 
     frame.render_widget(
         Paragraph::new(lines).block(theme::panel_block(
-            theme::panel_title(Icon::Prompt, "Skills", Some(view.items.len()), true),
+            theme::panel_title(Icon::Prompt, view.title, Some(view.rows.len()), true),
             true,
         )),
         area,
     );
 }
 
-fn skill_line(prefix: char, skill: &Skill, selected: bool, width: usize) -> Line<'static> {
+fn menu_line(row: &MenuRow, selected: bool, width: usize) -> Line<'static> {
     let marker = if selected {
         icons::g(Icon::Collapsed)
     } else {
         " "
     };
-    let head = format!("{marker} {prefix}{}", skill.name);
-    let tag = format!(" [{}]", skill.origin.label());
+    let head = format!("{marker} {}", row.label);
+    let tag = if row.tag.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", row.tag)
+    };
     let used = head.chars().count() + tag.chars().count() + 2;
-    let desc = truncate(&skill.description, width.saturating_sub(used));
+    let desc = truncate(&row.detail, width.saturating_sub(used));
     if selected {
         let style = theme::selected_row_style();
         Line::from(vec![

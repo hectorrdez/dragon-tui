@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
-use crate::app::{App, Focus, Role, SkillField};
+use crate::app::{App, Focus, MenuField, Role};
 use crate::art::ArtSize;
 use crate::enrage::{self, MODE_NAME};
 use crate::icons::{self, Icon};
@@ -63,8 +63,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
         if let Some(prompt) = &app.interact.prompt {
             interact::render_prompt(frame, area, prompt);
         }
-        if let Some(view) = app.skill_menu(SkillField::Interact)
-            && let Some(anchor) = app.enrage_skill_anchor(columns)
+        if let Some(view) = app.menu_view(MenuField::Interact)
+            && let Some(anchor) = app.enrage_menu_anchor(columns)
         {
             crate::skills::render(frame, anchor, &view);
         }
@@ -335,7 +335,7 @@ fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
         render_messages(frame, messages_area, app);
     }
     render_input(frame, input_area, app, focused);
-    if let Some(view) = app.skill_menu(SkillField::Chat) {
+    if let Some(view) = app.menu_view(MenuField::Chat) {
         crate::skills::render(frame, input_area, &view);
     }
 }
