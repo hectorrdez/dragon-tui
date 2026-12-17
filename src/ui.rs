@@ -505,40 +505,6 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
         .render(frame, inner, Style::new().fg(theme::TEXT), focused);
 }
 
-/// Estimated number of rows `text` occupies when word-wrapped to `width` columns.
-/// Mirrors ratatui's greedy word wrap, counting chars rather than display width.
-pub fn wrapped_rows(text: &str, width: usize) -> usize {
-    if width == 0 {
-        return 1;
-    }
-    let mut rows = 0;
-    for segment in text.split('\n') {
-        let mut segment_rows = 1;
-        let mut col = 0usize;
-        for word in segment.split_whitespace() {
-            let len = word.chars().count();
-            let needed = if col == 0 { len } else { col + 1 + len };
-            if needed <= width {
-                col = needed;
-                continue;
-            }
-            if col != 0 {
-                segment_rows += 1;
-            }
-            if len <= width {
-                col = len;
-            } else {
-                // Word longer than a row: it is hard-broken across several rows.
-                let extra = (len - 1) / width;
-                segment_rows += extra;
-                col = len - extra * width;
-            }
-        }
-        rows += segment_rows;
-    }
-    rows
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,15 +634,6 @@ mod tests {
             last > first,
             "expected wrapping across rows, got {first} and {last}"
         );
-    }
-
-    #[test]
-    fn wrapped_rows_counts_word_wrap() {
-        assert_eq!(wrapped_rows("alfa bravo", 10), 1);
-        assert_eq!(wrapped_rows("alfa bravo", 5), 2);
-        assert_eq!(wrapped_rows("abcdefghij", 4), 3);
-        assert_eq!(wrapped_rows("", 10), 1);
-        assert_eq!(wrapped_rows("a\nb", 10), 2);
     }
 
     #[test]

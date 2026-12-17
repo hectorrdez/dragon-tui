@@ -13,11 +13,12 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::Clear;
 
 use crate::agent::event::{AgentEvent, QuestionOption};
 use crate::icons::{self, Icon};
 use crate::theme;
+use crate::wrap;
 
 pub const OTRO_LABEL: &str = "Otro…";
 const POPUP_WIDTH: u16 = 64;
@@ -291,20 +292,16 @@ fn popup_area(area: Rect, height: u16) -> Rect {
     }
 }
 
-/// Rows a text takes when wrapped to `width` columns (estimate by chars).
-fn wrapped_rows(text: &str, width: u16) -> u16 {
-    let width = width.max(1) as usize;
-    text.split('\n')
-        .map(|line| line.chars().count().div_ceil(width).max(1))
-        .sum::<usize>() as u16
-}
-
 /// Draws the question on screen, centered over `area`. No-op without a question.
 pub fn render(frame: &mut Frame, area: Rect, picker: &Picker) {
     let Some(question) = picker.current() else {
         return;
     };
-    let inner_width = area.width.min(POPUP_WIDTH).saturating_sub(2);
+    // Width the body text really gets: the popup minus the panel borders and padding.
+    let popup_width = area.width.min(POPUP_WIDTH);
+    let text_width = theme::panel_block(Line::default(), true)
+        .inner(Rect::new(0, 0, popup_width, 0))
+        .width;
     let focused_desc = question
         .options
         .get(picker.selected)
@@ -316,17 +313,6 @@ pub fn render(frame: &mut Frame, area: Rect, picker: &Picker) {
     } else {
         FOOTER_SINGLE
     };
-    let height = 2
-        + wrapped_rows(&question.question, inner_width)
-        + 1
-        + question.options.len() as u16
-        + 1
-        + 1
-        + wrapped_rows(focused_desc, inner_width).max(1)
-        + 1
-        + wrapped_rows(footer, inner_width);
-    let popup = popup_area(area, height);
-    frame.render_widget(Clear, popup);
 
     let mut lines: Vec<Line> = vec![
         Line::styled(question.question.clone(), Style::new().fg(theme::TEXT)),
@@ -380,19 +366,23 @@ pub fn render(frame: &mut Frame, area: Rect, picker: &Picker) {
     lines.push(Line::default());
     lines.push(Line::styled(footer, theme::dim()));
 
+    // Height from the same paragraph that is drawn (feature 056), plus the two borders.
+    let body = wrap::paragraph(lines);
+    let height = 2 + u16::try_from(body.line_count(text_width)).unwrap_or(u16::MAX);
+    let popup = popup_area(area, height);
+
     let title = if question.header.is_empty() {
         "Pregunta"
     } else {
         question.header.as_str()
     };
     let count = (picker.pending() > 1).then(|| picker.pending());
+    frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(theme::panel_block(
-                theme::panel_title(Icon::Question, title, count, true),
-                true,
-            )),
+        body.block(theme::panel_block(
+            theme::panel_title(Icon::Question, title, count, true),
+            true,
+        )),
         popup,
     );
 }

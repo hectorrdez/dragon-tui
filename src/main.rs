@@ -39,6 +39,7 @@ mod transition;
 mod ui;
 mod usage;
 mod viewer;
+mod wrap;
 
 use std::io::{self, Stdout};
 use std::time::Duration;

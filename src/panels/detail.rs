@@ -6,14 +6,14 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 
 use crate::agent::event::AgentEvent;
 use crate::app::PAGE_LINES;
 use crate::icons::{self, Icon};
 use crate::panels::agents::AgentInfo;
 use crate::theme::{self, Status};
-use crate::ui::wrapped_rows;
+use crate::wrap;
 
 pub const TITLE_HEADER: &str = "Agente";
 pub const TITLE_REASONING: &str = "Razonamiento";
@@ -437,18 +437,14 @@ fn render_reasoning(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
             .collect()
     };
 
-    // Tail-follow: with no scroll offset the newest lines stay visible.
-    let rows = wrapped_rows(&detail.reasoning, inner.width as usize);
+    // Tail-follow: the same paragraph that is drawn gives the row count (feature 056).
+    let paragraph = wrap::paragraph(lines);
+    let rows = paragraph.line_count(inner.width);
     let max_scroll = rows.saturating_sub(inner.height as usize);
     let from_bottom = detail.reasoning_scroll.min(max_scroll);
     let top = u16::try_from(max_scroll - from_bottom).unwrap_or(u16::MAX);
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((top, 0)),
-        inner,
-    );
+    frame.render_widget(paragraph.scroll((top, 0)), inner);
 }
 
 fn render_tools(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
