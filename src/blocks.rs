@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::actions::{self, Action};
 use crate::app::{ChatMessage, Role};
 use crate::icons::{self, Icon};
+use crate::markdown;
 use crate::stitch::{self, StitchRef};
 use crate::theme;
 
@@ -753,7 +754,11 @@ impl Builder {
         self.lines.push(Line::default());
     }
 
-    fn text_rows(&mut self, text: &str) {
+    fn text_rows(&mut self, text: &str, md: bool) {
+        if md {
+            self.lines.extend(markdown::render(text, self.width));
+            return;
+        }
         for row in wrap_words(text, self.width) {
             self.lines
                 .push(Line::styled(row, Style::new().fg(theme::TEXT)));
@@ -762,8 +767,9 @@ impl Builder {
 
     /// Text rows plus, for each Stitch reference in `text`, a highlighted link
     /// line and (when the reference has an id) blank rows for its thumbnail.
-    fn text_with_refs(&mut self, text: &str) {
-        self.text_rows(text);
+    /// `md` renders Markdown (assistant prose only, feature 065).
+    fn text_with_refs(&mut self, text: &str, md: bool) {
+        self.text_rows(text, md);
         for r in stitch::extract_refs(text) {
             let shown = r.link.clone().or_else(|| r.id.clone()).unwrap_or_default();
             let label = if shown.is_empty() { r.title() } else { shown };
@@ -979,7 +985,7 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
                 Block::Text(text) if message.role == Role::Agent => {
                     for (pi, piece) in split_fences(text).into_iter().enumerate() {
                         match piece {
-                            Piece::Text(t) => b.text_with_refs(&t),
+                            Piece::Text(t) => b.text_with_refs(&t, true),
                             Piece::Code { lang, text, .. } => b.item(
                                 block_key(input.session, mi, bi, pi),
                                 &Block::Code { lang, text },
@@ -989,7 +995,7 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
                         }
                     }
                 }
-                Block::Text(text) => b.text_with_refs(text),
+                Block::Text(text) => b.text_with_refs(text, false),
                 other => b.item(
                     block_key(input.session, mi, bi, 0),
                     other,
@@ -1033,7 +1039,7 @@ pub fn transcript_layout(
             Entry::Agent(text) => {
                 for (pi, piece) in split_fences(text).into_iter().enumerate() {
                     match piece {
-                        Piece::Text(t) => b.text_rows(&t),
+                        Piece::Text(t) => b.text_rows(&t, true),
                         Piece::Code { lang, text, .. } => b.item(
                             block_key(session, index, 0, pi),
                             &Block::Code { lang, text },
@@ -1244,6 +1250,38 @@ mod tests {
         let l = lay(&msgs, &BlockState::default(), 80);
         assert_eq!(l.lines.len(), 2);
         assert!(l.thumbs.is_empty());
+    }
+
+    #[test]
+    fn agent_markdown_is_rendered_and_user_text_is_not() {
+        let msgs = [
+            agent(vec![Block::Text(
+                "hola **negrita** y `cod`\n- uno largo largo largo largo\n```rust\nfn a() {}\n```"
+                    .into(),
+            )]),
+            ChatMessage {
+                role: Role::User,
+                blocks: vec![Block::Text("hola **negrita**".into())],
+            },
+        ];
+        let l = lay(&msgs, &BlockState::default(), 20);
+        let all: Vec<String> = (0..l.lines.len()).map(|r| row_text(&l, r)).collect();
+        assert!(all.iter().any(|r| r == "hola negrita y cod"), "{all:?}");
+        assert!(all.iter().any(|r| r.trim_end() == "hola **negrita**"));
+        assert_eq!(all.iter().filter(|r| r.contains("**")).count(), 1);
+        // Wrapped bullet rows align under the text and fit the width.
+        let bullet = all.iter().position(|r| r.contains("uno")).expect("bullet");
+        assert!(all[bullet + 1].starts_with("  "));
+        assert!(l.lines.iter().all(|ln| {
+            ln.spans
+                .iter()
+                .map(|s| text_width(&s.content))
+                .sum::<usize>()
+                <= 20
+        }));
+        // The fenced block is still a collapsed block row.
+        assert!(!all.iter().any(|r| r.contains("fn a()")));
+        assert!(l.block_rows.len() == 1);
     }
 
     #[test]

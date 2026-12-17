@@ -15,6 +15,7 @@ mod harness;
 mod icons;
 mod interact;
 mod live;
+mod markdown;
 mod models;
 mod orchestrator;
 mod panels;
