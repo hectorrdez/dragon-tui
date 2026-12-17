@@ -150,6 +150,9 @@ pub struct EnrageConfig {
 pub struct AppConfig {
     pub adapters: BTreeMap<String, AdapterConfig>,
     pub enrage: EnrageConfig,
+    /// Ajustes > Interfaz > "Reducir animacion": no Enrage sweep. Default off.
+    /// The env `DRAGON_REDUCED_MOTION=1` forces it on regardless of this value.
+    pub reduced_motion: bool,
 }
 
 impl AppConfig {
@@ -437,6 +440,28 @@ mod tests {
             permission_mode: Some(PermissionMode::Yolo),
             extra_args: vec!["--add-dir".into(), "../x".into()],
         });
+        config.save(&dir).unwrap();
+        assert_eq!(AppConfig::load(&dir).0, config);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reduced_motion_defaults_off_and_round_trips() {
+        let dir = temp_dir("reduced");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), r#"{"adapters":{}}"#).unwrap();
+        let (config, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        assert!(!config.reduced_motion, "absent = off");
+        let mut config = AppConfig {
+            reduced_motion: true,
+            ..AppConfig::default()
+        };
+        config.save(&dir).unwrap();
+        let text = fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(text.contains("\"reduced_motion\": true"), "{text}");
+        assert!(AppConfig::load(&dir).0.reduced_motion);
+        config.reduced_motion = false;
         config.save(&dir).unwrap();
         assert_eq!(AppConfig::load(&dir).0, config);
         fs::remove_dir_all(&dir).ok();

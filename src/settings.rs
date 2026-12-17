@@ -37,8 +37,11 @@ pub const ADAPTER_NAMES: [&str; 5] = ["Strata", "Claude Code", "Codex", "Pi", "O
 const CLI_BINARIES: [&str; 4] = ["claude", "codex", "pi", "opencode"];
 /// Row of the Enrage orchestrator, after the adapters (feature 043).
 pub const ORCH_ROW: usize = ADAPTER_NAMES.len();
-const ROW_COUNT: usize = ADAPTER_NAMES.len() + 1;
+/// Row of the general interface options, the last one (feature 054).
+pub const GENERAL_ROW: usize = ORCH_ROW + 1;
+const ROW_COUNT: usize = GENERAL_ROW + 1;
 const ORCH_NAME: &str = "Orquestador";
+const GENERAL_NAME: &str = "Interfaz";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const CLI_TIMEOUT: Duration = Duration::from_secs(3);
@@ -69,12 +72,15 @@ pub enum Field {
     Model,
     Permission,
     Args,
+    /// General row only: "Reducir animacion" on/off (feature 054).
+    ReducedMotion,
 }
 
 /// Model choice that opens the text input of the orchestrator model.
 const OTHER_MODEL: &str = "Otro...";
 const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
 const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
+const GENERAL_FIELDS: [Field; 1] = [Field::ReducedMotion];
 
 pub struct SettingsScreen {
     pub selected: usize,
@@ -134,7 +140,16 @@ impl SettingsScreen {
         self.selected == ORCH_ROW
     }
 
-    /// Adapter id of an adapter row (not valid on the orchestrator row).
+    fn on_general(&self) -> bool {
+        self.selected == GENERAL_ROW
+    }
+
+    /// True for the rows of the CLI adapters (Strata to Opencode).
+    fn is_adapter_row(&self) -> bool {
+        self.selected < ORCH_ROW
+    }
+
+    /// Adapter id of an adapter row (not valid on the other rows).
     fn adapter_id(&self) -> &'static str {
         config::ADAPTER_IDS[self.selected]
     }
@@ -142,6 +157,8 @@ impl SettingsScreen {
     fn row_fields(&self) -> &'static [Field] {
         if self.on_orchestrator() {
             &ORCH_FIELDS
+        } else if self.on_general() {
+            &GENERAL_FIELDS
         } else {
             &ADAPTER_FIELDS
         }
@@ -156,7 +173,10 @@ impl SettingsScreen {
 
     /// True when Left/Right change the focused value.
     pub fn arrows_cycle(&self) -> bool {
-        matches!(self.field, Field::Permission | Field::Agent | Field::Model)
+        matches!(
+            self.field,
+            Field::Permission | Field::Agent | Field::Model | Field::ReducedMotion
+        )
     }
 
     /// Left/Right (`step` -1/+1) on the focused value.
@@ -165,8 +185,20 @@ impl SettingsScreen {
             Field::Permission => self.cycle_mode(step),
             Field::Agent => self.cycle_agent(step),
             Field::Model => self.cycle_model(step),
+            Field::ReducedMotion => self.toggle_reduced_motion(),
             Field::Args => {}
         }
+    }
+
+    /// Flips "Reducir animacion" and saves at once (feature 054).
+    fn toggle_reduced_motion(&mut self) {
+        self.config.reduced_motion = !self.config.reduced_motion;
+        self.save();
+    }
+
+    /// Current value of "Reducir animacion" as shown and stored.
+    pub fn reduced_motion(&self) -> bool {
+        self.config.reduced_motion
     }
 
     /// Moves the selected adapter's mode `step` positions among the modes it
@@ -174,6 +206,9 @@ impl SettingsScreen {
     pub fn cycle_mode(&mut self, step: isize) {
         if self.on_orchestrator() {
             self.cycle_orch_mode(step);
+            return;
+        }
+        if !self.is_adapter_row() {
             return;
         }
         let id = self.adapter_id();
@@ -292,7 +327,7 @@ impl SettingsScreen {
     /// Enter on a row: cycles the value, or starts editing text.
     pub fn activate(&mut self) {
         match self.field {
-            Field::Permission | Field::Agent | Field::Model => self.step(1),
+            Field::Permission | Field::Agent | Field::Model | Field::ReducedMotion => self.step(1),
             Field::Args => {
                 let current = if self.on_orchestrator() {
                     self.orch().extra_args
@@ -346,7 +381,7 @@ impl SettingsScreen {
     }
 
     pub fn select_next(&mut self) {
-        self.selected = (self.selected + 1).min(ORCH_ROW);
+        self.selected = (self.selected + 1).min(GENERAL_ROW);
         self.sync_field();
     }
 
@@ -358,7 +393,11 @@ impl SettingsScreen {
     /// Keeps the focused field valid for the newly selected row.
     fn sync_field(&mut self) {
         if !self.row_fields().contains(&self.field) {
-            self.field = Field::Permission;
+            self.field = if self.on_general() {
+                Field::ReducedMotion
+            } else {
+                Field::Permission
+            };
         }
     }
 
@@ -647,6 +686,34 @@ fn orchestrator_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
     lines
 }
 
+/// "Reducir animacion" row (feature 054).
+fn general_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
+    let value = if screen.reduced_motion() { "si" } else { "no" };
+    vec![
+        Line::raw(""),
+        value_line(
+            screen,
+            Field::ReducedMotion,
+            "Reducir animacion: ",
+            format!("< {value} >"),
+            false,
+        ),
+        Line::styled(
+            "Sin barrido de transicion al entrar o salir de Enrage. DRAGON_REDUCED_MOTION=1 la fuerza.",
+            Style::new().fg(theme::TEXT_SECONDARY),
+        ),
+    ]
+}
+
+/// Summary shown in the interface row of the list.
+fn general_summary(screen: &SettingsScreen) -> String {
+    if screen.reduced_motion() {
+        "animacion reducida".to_string()
+    } else {
+        "animacion normal".to_string()
+    }
+}
+
 /// Summary shown in the orchestrator row of the list.
 fn orchestrator_summary(screen: &SettingsScreen) -> String {
     let orch = screen.orch();
@@ -685,10 +752,19 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
             } else {
                 (Span::raw(" "), Style::new().fg(theme::TEXT), Style::new())
             };
-            let name = ADAPTER_NAMES.get(index).copied().unwrap_or(ORCH_NAME);
+            let name = match index {
+                GENERAL_ROW => GENERAL_NAME,
+                ORCH_ROW => ORCH_NAME,
+                _ => ADAPTER_NAMES[index],
+            };
             let badge = if index == ORCH_ROW {
                 Span::styled(
                     orchestrator_summary(screen),
+                    Style::new().fg(theme::TEXT_SECONDARY),
+                )
+            } else if index == GENERAL_ROW {
+                Span::styled(
+                    general_summary(screen),
                     Style::new().fg(theme::TEXT_SECONDARY),
                 )
             } else {
@@ -718,6 +794,14 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
                 Style::new().fg(theme::TEXT),
             )],
             orchestrator_lines(screen),
+        )
+    } else if screen.on_general() {
+        (
+            vec![Line::styled(
+                "Interfaz: opciones generales de la aplicacion.",
+                Style::new().fg(theme::TEXT),
+            )],
+            general_lines(screen),
         )
     } else {
         let lines = match statuses {
@@ -975,7 +1059,13 @@ mod tests {
         for _ in 0..10 {
             screen.select_next();
         }
-        assert_eq!(screen.selected, ORCH_ROW, "orchestrator is the last row");
+        assert_eq!(screen.selected, GENERAL_ROW, "interface is the last row");
+        let text = buffer_text(&render_screen(&screen));
+        assert!(text.contains("Reducir animacion"));
+        assert!(!text.contains("GET /health -> 200 OK"));
+
+        screen.select_prev();
+        assert_eq!(screen.selected, ORCH_ROW);
         let text = buffer_text(&render_screen(&screen));
         assert!(text.contains("Orquestador de Enrage"));
         assert!(!text.contains("GET /health -> 200 OK"));
@@ -1059,6 +1149,43 @@ mod tests {
             .orchestrator
             .clone()
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn reduced_motion_row_toggles_saves_and_tab_stays_on_it() {
+        let dir = temp_dir("reduced-row");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        for _ in 0..GENERAL_ROW {
+            screen.select_next();
+        }
+        assert_eq!(screen.selected, GENERAL_ROW);
+        assert!(!screen.reduced_motion(), "default off");
+        screen.toggle_field();
+        assert_eq!(screen.field, Field::ReducedMotion, "single field");
+        screen.activate();
+        assert!(screen.reduced_motion());
+        assert!(AppConfig::load(&dir).0.reduced_motion, "persisted");
+        screen.step(-1);
+        assert!(!screen.reduced_motion(), "arrows toggle too");
+        assert!(screen.arrows_cycle());
+        screen.select_prev();
+        assert_eq!(screen.selected, ORCH_ROW);
+        assert!(!screen.is_editing());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reduced_motion_row_shows_its_state() {
+        let dir = temp_dir("reduced-view");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = GENERAL_ROW;
+        screen.field = Field::ReducedMotion;
+        let off = buffer_text(&render_screen(&screen));
+        assert!(off.contains("< no >"), "{off}");
+        screen.step(1);
+        let on = buffer_text(&render_screen(&screen));
+        assert!(on.contains("< si >"), "{on}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -137,8 +137,11 @@ pub struct App {
     pub settings: Option<SettingsScreen>,
     /// Enrage transition sweep, while it runs. Any key skips it.
     pub transition: Option<Transition>,
-    /// Reduced motion (env `DRAGON_REDUCED_MOTION=1`): no transition is started.
+    /// Reduced motion: no transition is started. On when the env
+    /// `DRAGON_REDUCED_MOTION=1` is set or the Ajustes option is on (054).
     pub reduced_motion: bool,
+    /// The env override alone; it wins over the Ajustes option.
+    reduced_motion_env: bool,
     /// Enrage mode state; `Some` only when a harness was found at startup.
     pub enrage: Option<EnrageState>,
     /// Whether the Enrage view replaces the main area.
@@ -196,10 +199,7 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        let mut app = Self::with_store_root(SessionStore::default_root());
-        app.reduced_motion =
-            reduced_motion_from_env(std::env::var("DRAGON_REDUCED_MOTION").ok().as_deref());
-        app
+        Self::with_store_root(SessionStore::default_root())
     }
 
     /// App that persists sessions under `store_root`, using the real adapters.
@@ -211,6 +211,9 @@ impl App {
     /// App with an injected live hub (tests pass fake adapters).
     pub fn with_hub(store_root: PathBuf, hub: Hub) -> Self {
         let interact = Interact::with_real_adapters_in(store_root.clone());
+        let reduced_motion_env =
+            reduced_motion_from_env(std::env::var("DRAGON_REDUCED_MOTION").ok().as_deref());
+        let reduced_motion_config = AppConfig::load(&store_root).0.reduced_motion;
         Self {
             should_quit: false,
             focus: Focus::Chat,
@@ -227,7 +230,8 @@ impl App {
             open_detail: None,
             settings: None,
             transition: None,
-            reduced_motion: false,
+            reduced_motion: reduced_motion_env || reduced_motion_config,
+            reduced_motion_env,
             enrage: None,
             enrage_active: false,
             harness_watcher: None,
@@ -947,6 +951,14 @@ impl App {
         }
     }
 
+    /// Reduced motion follows the Ajustes option live (054); the env override
+    /// keeps it on whatever the option says.
+    fn sync_reduced_motion(&mut self) {
+        if let Some(settings) = self.settings.as_ref() {
+            self.reduced_motion = self.reduced_motion_env || settings.reduced_motion();
+        }
+    }
+
     /// Keys while the settings screen is open: Esc or F2 closes it, Up/Down select.
     fn on_settings_key(&mut self, key: KeyEvent) {
         let Some(settings) = self.settings.as_mut() else {
@@ -973,6 +985,7 @@ impl App {
             }
             _ => {}
         }
+        self.sync_reduced_motion();
     }
 
     /// Opens the detail view of the highlighted agent.
@@ -2300,7 +2313,7 @@ mod tests {
         }
         assert_eq!(
             app.settings.as_ref().unwrap().selected,
-            crate::settings::ORCH_ROW,
+            crate::settings::GENERAL_ROW,
             "clamped at the last row"
         );
         turn(&mut app, true, 60, 10);
@@ -3543,6 +3556,52 @@ mod tests {
         app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
         assert!(app.enrage_active, "Enrage still toggles");
         assert!(app.transition.is_none());
+    }
+
+    #[test]
+    fn settings_toggle_turns_transition_off_and_persists() {
+        let fx = FakeHarness::new("tr-setting", HISTORY);
+        let mut app = enrage_app("tr-setting", &fx);
+        let root = app.store_root.clone();
+        let general = crate::settings::GENERAL_ROW;
+        let toggle = |app: &mut App| {
+            app.on_key(key(KeyCode::F(2)));
+            for _ in 0..general {
+                app.on_key(key(KeyCode::Down));
+            }
+            app.on_key(key(KeyCode::Enter));
+            app.on_key(key(KeyCode::Esc));
+        };
+        toggle(&mut app);
+        assert!(app.reduced_motion, "option turned on");
+        assert!(AppConfig::load(&root).0.reduced_motion, "persisted");
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.enrage_active, "Enrage still toggles");
+        assert!(app.transition.is_none(), "no sweep with the option on");
+        assert!(App::with_store_root(root.clone()).reduced_motion, "reloads");
+        toggle(&mut app);
+        assert!(!app.reduced_motion, "option turned off");
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.transition.is_some(), "sweep back with the option off");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn env_override_keeps_reduced_motion_whatever_the_option() {
+        let fx = FakeHarness::new("tr-env", HISTORY);
+        let mut app = enrage_app("tr-env", &fx);
+        app.reduced_motion_env = true;
+        app.reduced_motion = true;
+        app.settings = Some(SettingsScreen::open(app.store_root.clone()));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.reduced_motion, "env still forces it on");
+        std::fs::remove_dir_all(&app.store_root).ok();
     }
 
     #[test]
