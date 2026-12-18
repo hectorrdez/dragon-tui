@@ -39,9 +39,12 @@ const CLI_BINARIES: [&str; 4] = ["claude", "codex", "pi", "opencode"];
 pub const ORCH_ROW: usize = ADAPTER_NAMES.len();
 /// Row of the general interface options, the last one (feature 054).
 pub const GENERAL_ROW: usize = ORCH_ROW + 1;
-const ROW_COUNT: usize = GENERAL_ROW + 1;
+/// Row of the chat look options, the last one (feature 067).
+pub const CHAT_ROW: usize = GENERAL_ROW + 1;
+const ROW_COUNT: usize = CHAT_ROW + 1;
 const ORCH_NAME: &str = "Orquestador";
 const GENERAL_NAME: &str = "Interfaz";
+const CHAT_NAME: &str = "Chat";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const CLI_TIMEOUT: Duration = Duration::from_secs(3);
@@ -74,6 +77,12 @@ pub enum Field {
     Args,
     /// General row only: "Reducir animacion" on/off (feature 054).
     ReducedMotion,
+    /// Chat row only: header of each message (feature 067).
+    ChatHeaders,
+    /// Chat row only: spacing between messages.
+    ChatDensity,
+    /// Chat row only: app-generated notes shown or hidden.
+    ChatSystem,
 }
 
 /// Model choice that opens the text input of the orchestrator model.
@@ -84,6 +93,7 @@ const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
 const NO_FIELDS: [Field; 0] = [];
 const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
 const GENERAL_FIELDS: [Field; 1] = [Field::ReducedMotion];
+const CHAT_FIELDS: [Field; 3] = [Field::ChatHeaders, Field::ChatDensity, Field::ChatSystem];
 
 pub struct SettingsScreen {
     pub selected: usize,
@@ -147,6 +157,10 @@ impl SettingsScreen {
         self.selected == GENERAL_ROW
     }
 
+    fn on_chat(&self) -> bool {
+        self.selected == CHAT_ROW
+    }
+
     /// True for the rows of the CLI adapters (Strata to Opencode).
     fn is_adapter_row(&self) -> bool {
         self.selected < ORCH_ROW
@@ -162,6 +176,8 @@ impl SettingsScreen {
             &ORCH_FIELDS
         } else if self.on_general() {
             &GENERAL_FIELDS
+        } else if self.on_chat() {
+            &CHAT_FIELDS
         } else if config::applies_launch_options(self.adapter_id()) {
             &ADAPTER_FIELDS
         } else {
@@ -185,7 +201,13 @@ impl SettingsScreen {
         self.row_fields().contains(&self.field)
             && matches!(
                 self.field,
-                Field::Permission | Field::Agent | Field::Model | Field::ReducedMotion
+                Field::Permission
+                    | Field::Agent
+                    | Field::Model
+                    | Field::ReducedMotion
+                    | Field::ChatHeaders
+                    | Field::ChatDensity
+                    | Field::ChatSystem
             )
     }
 
@@ -199,6 +221,18 @@ impl SettingsScreen {
             Field::Agent => self.cycle_agent(step),
             Field::Model => self.cycle_model(step),
             Field::ReducedMotion => self.toggle_reduced_motion(),
+            Field::ChatHeaders => {
+                self.config.chat.headers = self.config.chat.headers.step(step);
+                self.save();
+            }
+            Field::ChatDensity => {
+                self.config.chat.density = self.config.chat.density.step(step);
+                self.save();
+            }
+            Field::ChatSystem => {
+                self.config.chat.system_lines = self.config.chat.system_lines.step(step);
+                self.save();
+            }
             Field::Args => {}
         }
     }
@@ -343,7 +377,13 @@ impl SettingsScreen {
             return;
         }
         match self.field {
-            Field::Permission | Field::Agent | Field::Model | Field::ReducedMotion => self.step(1),
+            Field::Permission
+            | Field::Agent
+            | Field::Model
+            | Field::ReducedMotion
+            | Field::ChatHeaders
+            | Field::ChatDensity
+            | Field::ChatSystem => self.step(1),
             Field::Args => {
                 let current = if self.on_orchestrator() {
                     self.orch().extra_args
@@ -397,7 +437,7 @@ impl SettingsScreen {
     }
 
     pub fn select_next(&mut self) {
-        self.selected = (self.selected + 1).min(GENERAL_ROW);
+        self.selected = (self.selected + 1).min(CHAT_ROW);
         self.sync_field();
     }
 
@@ -411,6 +451,8 @@ impl SettingsScreen {
         if !self.row_fields().contains(&self.field) {
             self.field = if self.on_general() {
                 Field::ReducedMotion
+            } else if self.on_chat() {
+                Field::ChatHeaders
             } else {
                 Field::Permission
             };
@@ -740,6 +782,49 @@ fn general_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
     ]
 }
 
+/// "Chat" row: header, density and system lines (feature 067).
+fn chat_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
+    let chat = screen.config.chat;
+    vec![
+        Line::raw(""),
+        value_line(
+            screen,
+            Field::ChatHeaders,
+            "Cabeceras:      ",
+            format!("< {} >", chat.headers.label()),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatDensity,
+            "Densidad:       ",
+            format!("< {} >", chat.density.label()),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatSystem,
+            "Lineas sistema: ",
+            format!("< {} >", chat.system_lines.label()),
+            false,
+        ),
+        Line::styled(
+            "Se aplica en vivo al chat, al orquestador y a la sesion de agente.",
+            Style::new().fg(theme::TEXT_SECONDARY),
+        ),
+    ]
+}
+
+/// Summary shown in the chat row of the list.
+fn chat_summary(screen: &SettingsScreen) -> String {
+    let chat = screen.config.chat;
+    format!(
+        "cabeceras {} · {}",
+        chat.headers.label(),
+        chat.density.label()
+    )
+}
+
 /// Summary shown in the interface row of the list.
 fn general_summary(screen: &SettingsScreen) -> String {
     if screen.reduced_motion() {
@@ -788,6 +873,7 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
                 (Span::raw(" "), Style::new().fg(theme::TEXT), Style::new())
             };
             let name = match index {
+                CHAT_ROW => CHAT_NAME,
                 GENERAL_ROW => GENERAL_NAME,
                 ORCH_ROW => ORCH_NAME,
                 _ => ADAPTER_NAMES[index],
@@ -797,6 +883,8 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
                     orchestrator_summary(screen),
                     Style::new().fg(theme::TEXT_SECONDARY),
                 )
+            } else if index == CHAT_ROW {
+                Span::styled(chat_summary(screen), Style::new().fg(theme::TEXT_SECONDARY))
             } else if index == GENERAL_ROW {
                 Span::styled(
                     general_summary(screen),
@@ -837,6 +925,14 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
                 Style::new().fg(theme::TEXT),
             )],
             general_lines(screen),
+        )
+    } else if screen.on_chat() {
+        (
+            vec![Line::styled(
+                "Chat: aspecto de los mensajes en los tres chats.",
+                Style::new().fg(theme::TEXT),
+            )],
+            chat_lines(screen),
         )
     } else {
         let lines = match statuses {
@@ -1094,7 +1190,9 @@ mod tests {
         for _ in 0..10 {
             screen.select_next();
         }
-        assert_eq!(screen.selected, GENERAL_ROW, "interface is the last row");
+        assert_eq!(screen.selected, CHAT_ROW, "chat is the last row");
+        screen.select_prev();
+        assert_eq!(screen.selected, GENERAL_ROW);
         let text = buffer_text(&render_screen(&screen));
         assert!(text.contains("Reducir animacion"));
         assert!(!text.contains("GET /health -> 200 OK"));
@@ -1431,6 +1529,36 @@ mod tests {
         std::fs::write(dir.join(config::CONFIG_FILE), "nope").unwrap();
         let screen = SettingsScreen::pending(dir.clone());
         assert!(screen.notice.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn chat_row_cycles_its_options_and_persists_them() {
+        use crate::config::{Density, HeaderStyle, SystemLines};
+        let dir = temp_dir("chat-row");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        for _ in 0..CHAT_ROW {
+            screen.select_next();
+        }
+        assert_eq!(screen.field, Field::ChatHeaders);
+        assert!(screen.arrows_cycle());
+        screen.step(1);
+        assert_eq!(screen.config.chat.headers, HeaderStyle::Compact);
+        screen.toggle_field();
+        assert_eq!(screen.field, Field::ChatDensity);
+        screen.activate();
+        screen.toggle_field();
+        assert_eq!(screen.field, Field::ChatSystem);
+        screen.step(1);
+        let saved = AppConfig::load(&dir).0.chat;
+        assert_eq!(saved.headers, HeaderStyle::Compact);
+        assert_eq!(saved.density, Density::Compact);
+        assert_eq!(saved.system_lines, SystemLines::Hide);
+        let text = buffer_text(&render_screen(&screen));
+        assert!(
+            text.contains("Cabeceras") && text.contains("< ocultar >"),
+            "{text}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

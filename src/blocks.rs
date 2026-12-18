@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::actions::{self, Action};
 use crate::app::{ChatMessage, Role};
+use crate::config::{ChatConfig, Density, HeaderStyle, SystemLines};
 use crate::icons::{self, Icon};
 use crate::markdown;
 use crate::stitch::{self, StitchRef};
@@ -479,38 +480,6 @@ pub fn items(messages: &[ChatMessage], session: &str) -> Vec<(String, Block)> {
     out
 }
 
-// ---------------------------------------------------------------- transcript
-
-/// One entry of a flat transcript (feature 051): the Enrage orchestrator panel
-/// and the session view. `Plain` rows are already filtered and prefixed by the
-/// caller; `Agent` text has its fences turned into code blocks; `Block` is a
-/// tool call. Keys follow the chat: entry index as the message, 0 as the block.
-#[derive(Debug, Clone)]
-pub enum Entry {
-    Plain { text: String, style: Style },
-    Agent(String),
-    Block(Block),
-}
-
-/// Every collapsible block of a flat transcript, in order, with its key.
-pub fn transcript_items(entries: &[Entry], session: &str) -> Vec<(String, Block)> {
-    let mut out = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        match entry {
-            Entry::Plain { .. } => {}
-            Entry::Agent(text) => {
-                for (pi, piece) in split_fences(text).into_iter().enumerate() {
-                    if let Piece::Code { lang, text, .. } = piece {
-                        out.push((block_key(session, index, 0, pi), Block::Code { lang, text }));
-                    }
-                }
-            }
-            Entry::Block(block) => out.push((block_key(session, index, 0, 0), block.clone())),
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------- layout
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -566,6 +535,7 @@ pub struct LayoutInput<'a> {
     pub agent: &'a str,
     pub state: &'a BlockState,
     pub cwd: &'a Path,
+    pub chat: ChatConfig,
 }
 
 fn cw(c: char) -> usize {
@@ -959,8 +929,65 @@ impl Builder {
     }
 }
 
+impl Builder {
+    /// Dim icon row(s) of an app-generated note; errors use the error color.
+    fn system_rows(&mut self, text: &str) {
+        let error = text.starts_with("ERR");
+        let (icon, style) = if error {
+            (Icon::Error, Style::new().fg(theme::STATUS_ERROR))
+        } else {
+            (Icon::Dot, theme::dim())
+        };
+        let inner = self.width.saturating_sub(2).max(1);
+        for (i, row) in wrap_words(text, inner).into_iter().enumerate() {
+            let lead = if i == 0 { icons::g(icon) } else { " " };
+            self.lines.push(Line::from(vec![
+                Span::styled(lead, style),
+                Span::raw(" "),
+                Span::styled(row, style),
+            ]));
+        }
+    }
+
+    fn header(&mut self, role: Role, agent: &str, style: HeaderStyle) {
+        let (label, color) = crate::ui::role_style(role, agent);
+        let label = match style {
+            HeaderStyle::None => return,
+            HeaderStyle::Full => label,
+            HeaderStyle::Compact => label
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        };
+        self.lines.push(Line::from(vec![
+            Span::styled(theme::selected_bar(), Style::new().fg(color)),
+            Span::styled(
+                format!(" {label}"),
+                Style::new().fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+}
+
+/// Plain text of a message (its text blocks joined by newlines).
+fn message_text(message: &ChatMessage) -> String {
+    message
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Turns the chat into wrapped rows plus the hit-map of its clickable spans.
+/// The one builder of the normal chat, the orchestrator panel and the agent
+/// session view (feature 067).
 pub fn layout(input: &LayoutInput) -> ChatLayout {
+    let cfg = input.chat;
     let mut b = Builder {
         width: input.width.max(8),
         lines: Vec::new(),
@@ -968,18 +995,23 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
         thumbs: Vec::new(),
         block_rows: Vec::new(),
     };
+    let mut any = false;
+    let mut prev_system = false;
     for (mi, message) in input.messages.iter().enumerate() {
-        if mi > 0 {
+        let system = message.role == Role::System;
+        if system && cfg.system_lines == SystemLines::Hide {
+            continue;
+        }
+        if any && cfg.density == Density::Comfortable && !(system && prev_system) {
             b.blank();
         }
-        let (label, color) = crate::ui::role_style(message.role, input.agent);
-        b.lines.push(Line::from(vec![
-            Span::styled(theme::selected_bar(), Style::new().fg(color)),
-            Span::styled(
-                format!(" {label}"),
-                Style::new().fg(color).add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        any = true;
+        prev_system = system;
+        if system {
+            b.system_rows(&message_text(message));
+            continue;
+        }
+        b.header(message.role, input.agent, cfg.headers);
         for (bi, block) in message.blocks.iter().enumerate() {
             match block {
                 Block::Text(text) if message.role == Role::Agent => {
@@ -1003,53 +1035,6 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
                     input.cwd,
                 ),
             }
-        }
-    }
-    ChatLayout {
-        lines: b.lines,
-        hits: b.hits,
-        thumbs: b.thumbs,
-        block_rows: b.block_rows,
-    }
-}
-
-/// Rows of a flat transcript, same rules as `layout` (feature 051): plain rows
-/// and agent text are wrapped to `width`, blocks are collapsible rows.
-pub fn transcript_layout(
-    entries: &[Entry],
-    session: &str,
-    width: usize,
-    state: &BlockState,
-    cwd: &Path,
-) -> ChatLayout {
-    let mut b = Builder {
-        width: width.max(8),
-        lines: Vec::new(),
-        hits: Vec::new(),
-        thumbs: Vec::new(),
-        block_rows: Vec::new(),
-    };
-    for (index, entry) in entries.iter().enumerate() {
-        match entry {
-            Entry::Plain { text, style } => {
-                for row in wrap_words(text, b.width) {
-                    b.lines.push(Line::styled(row, *style));
-                }
-            }
-            Entry::Agent(text) => {
-                for (pi, piece) in split_fences(text).into_iter().enumerate() {
-                    match piece {
-                        Piece::Text(t) => b.text_rows(&t, true),
-                        Piece::Code { lang, text, .. } => b.item(
-                            block_key(session, index, 0, pi),
-                            &Block::Code { lang, text },
-                            state,
-                            cwd,
-                        ),
-                    }
-                }
-            }
-            Entry::Block(block) => b.item(block_key(session, index, 0, 0), block, state, cwd),
         }
     }
     ChatLayout {
@@ -1208,6 +1193,7 @@ mod tests {
             agent: "claude-code",
             state,
             cwd: Path::new("."),
+            chat: ChatConfig::default(),
         })
     }
 
@@ -1431,46 +1417,116 @@ mod tests {
         assert_eq!(truncate("abc", 6), "abc");
     }
 
-    #[test]
-    fn transcript_keys_and_rows_match_the_chat_rules() {
-        let entries = vec![
-            Entry::Plain {
-                text: "> hola".into(),
-                style: Style::new(),
-            },
-            Entry::Block(tool("Bash", json!({"command": "ls"}), Some(("out", false)))),
-            Entry::Agent("texto\n```rust\nfn a() {}\n```".into()),
-        ];
-        let state = BlockState::default();
-        let l = transcript_layout(&entries, "s", 40, &state, Path::new("."));
-        assert_eq!(row_text(&l, 0), "> hola");
-        assert!(row_text(&l, 1).contains("listados"), "{}", row_text(&l, 1));
-        assert_eq!(
-            l.hit_at(2, 1),
-            Some(&HitTarget::Toggle("s/1/0/0".into())),
-            "tool row toggles its entry"
-        );
-        let items: Vec<String> = transcript_items(&entries, "s")
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(items, vec!["s/1/0/0", "s/2/0/1"]);
-        assert!(l.block_rows.iter().any(|(k, _)| k == "s/2/0/1"));
+    fn user(text: &str) -> ChatMessage {
+        ChatMessage::new(Role::User, text)
+    }
+
+    fn system(text: &str) -> ChatMessage {
+        ChatMessage::new(Role::System, text)
+    }
+
+    fn lay_cfg(messages: &[ChatMessage], chat: ChatConfig) -> Vec<String> {
+        let l = layout(&LayoutInput {
+            messages,
+            session: "s",
+            width: 40,
+            agent: "claude-code",
+            state: &BlockState::default(),
+            cwd: Path::new("."),
+            chat,
+        });
+        (0..l.lines.len()).map(|r| row_text(&l, r)).collect()
     }
 
     #[test]
-    fn transcript_tool_unfolds_with_its_result() {
-        let entries = vec![Entry::Block(tool(
-            "Bash",
-            json!({"command": "ls"}),
-            Some(("SALIDA", false)),
-        ))];
-        let mut state = BlockState::default();
-        let folded = transcript_layout(&entries, "s", 40, &state, Path::new("."));
-        assert_eq!(folded.lines.len(), 1);
-        state.toggle("s/0/0/0");
-        let open = transcript_layout(&entries, "s", 40, &state, Path::new("."));
-        assert!(open.lines.len() > 1);
-        assert!((0..open.lines.len()).any(|r| row_text(&open, r).contains("SALIDA")));
+    fn header_styles() {
+        let msgs = [user("hola"), agent(vec![Block::Text("ok".into())])];
+        let full = lay_cfg(&msgs, ChatConfig::default());
+        assert_eq!(full.len(), 5, "{full:?}");
+        assert!(full[0].contains("usuario") && full[3].contains("claude-code"));
+        let compact = lay_cfg(
+            &msgs,
+            ChatConfig {
+                headers: HeaderStyle::Compact,
+                ..ChatConfig::default()
+            },
+        );
+        assert_eq!(compact.len(), 5);
+        assert!(!compact[0].contains("usuario"), "{compact:?}");
+        assert!(!compact[3].contains("claude-code"), "{compact:?}");
+        let none = lay_cfg(
+            &msgs,
+            ChatConfig {
+                headers: HeaderStyle::None,
+                ..ChatConfig::default()
+            },
+        );
+        assert_eq!(none, vec!["hola", "", "ok"]);
+    }
+
+    #[test]
+    fn density_compact_drops_the_blank_row_between_messages() {
+        let msgs = [user("a"), user("b")];
+        let comfy = lay_cfg(&msgs, ChatConfig::default());
+        assert!(comfy.iter().any(String::is_empty));
+        let tight = lay_cfg(
+            &msgs,
+            ChatConfig {
+                density: Density::Compact,
+                ..ChatConfig::default()
+            },
+        );
+        assert!(tight.iter().all(|r| !r.is_empty()), "{tight:?}");
+        assert_eq!(tight.len(), comfy.len() - 1);
+    }
+
+    #[test]
+    fn system_lines_are_dim_icon_rows_and_can_be_hidden() {
+        let msgs = [system("OK hecho"), system("ERR roto")];
+        let l = layout(&LayoutInput {
+            messages: &msgs,
+            session: "s",
+            width: 40,
+            agent: "a",
+            state: &BlockState::default(),
+            cwd: Path::new("."),
+            chat: ChatConfig::default(),
+        });
+        assert_eq!(l.lines.len(), 2, "consecutive notes are tight, no header");
+        assert!(row_text(&l, 0).ends_with("OK hecho"));
+        assert!(!row_text(&l, 0).starts_with('#'));
+        assert_eq!(l.lines[1].spans[2].style.fg, Some(theme::STATUS_ERROR));
+        assert_eq!(l.lines[0].spans[2].style, theme::dim());
+        let hidden = lay_cfg(
+            &[user("a"), system("OK"), user("b")],
+            ChatConfig {
+                system_lines: SystemLines::Hide,
+                ..ChatConfig::default()
+            },
+        );
+        assert!(hidden.iter().all(|r| !r.contains("OK")));
+        assert_eq!(hidden.iter().filter(|r| r.is_empty()).count(), 1);
+    }
+
+    #[test]
+    fn hits_follow_the_block_row_under_every_header_style() {
+        let msgs = [agent(vec![tool("Bash", json!({"command": "ls"}), None)])];
+        for headers in [HeaderStyle::Full, HeaderStyle::Compact, HeaderStyle::None] {
+            let l = layout(&LayoutInput {
+                messages: &msgs,
+                session: "s",
+                width: 40,
+                agent: "a",
+                state: &BlockState::default(),
+                cwd: Path::new("."),
+                chat: ChatConfig {
+                    headers,
+                    ..ChatConfig::default()
+                },
+            });
+            let row = l.block_rows[0].1;
+            assert_eq!(row, usize::from(headers != HeaderStyle::None));
+            assert_eq!(l.hit_at(2, row), Some(&HitTarget::Toggle("s/0/0/0".into())));
+        }
     }
 }

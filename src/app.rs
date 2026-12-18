@@ -75,6 +75,8 @@ fn reduced_motion_from_env(value: Option<&str>) -> bool {
 pub enum Role {
     User,
     Agent,
+    /// App-generated note (command results): drawn as a dim icon row (067).
+    System,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,7 +250,10 @@ impl App {
         let stitch_dir = store_root.join("stitch");
         let reduced_motion_env =
             reduced_motion_from_env(std::env::var("DRAGON_REDUCED_MOTION").ok().as_deref());
-        let reduced_motion_config = AppConfig::load(&store_root).0.reduced_motion;
+        let app_config = AppConfig::load(&store_root).0;
+        let reduced_motion_config = app_config.reduced_motion;
+        let mut interact = interact;
+        interact.chat_cfg = app_config.chat;
         Self {
             should_quit: false,
             focus: Focus::Chat,
@@ -1013,6 +1018,8 @@ impl App {
     fn sync_reduced_motion(&mut self) {
         if let Some(settings) = self.settings.as_ref() {
             self.reduced_motion = self.reduced_motion_env || settings.reduced_motion();
+            // The chat options apply live to all three chats (feature 067).
+            self.interact.chat_cfg = settings.config.chat;
         }
     }
 
@@ -1346,7 +1353,7 @@ impl App {
             return false;
         };
         let cwd = self.enrage_cwd();
-        let items = blocks::transcript_items(&self.interact.transcript(&id), &id);
+        let items = blocks::items(&self.interact.transcript(&id), &id);
         let focused = self
             .interact
             .blocks
@@ -1444,7 +1451,7 @@ impl App {
 
     /// Applies a click on a block row of an Enrage transcript (feature 051).
     fn on_enrage_block_hit(&mut self, id: &str, target: blocks::HitTarget, cwd: &Path) {
-        let items = blocks::transcript_items(&self.interact.transcript(id), id);
+        let items = blocks::items(&self.interact.transcript(id), id);
         let key = match &target {
             HitTarget::Toggle(k) | HitTarget::More(k) | HitTarget::Action(k, _) => k.clone(),
         };
@@ -1704,6 +1711,7 @@ impl App {
             agent,
             state: &self.blocks,
             cwd: &self.session_cwd(),
+            chat: self.interact.chat_cfg,
         })
     }
 
@@ -1749,7 +1757,7 @@ impl App {
         };
         let visible = (height as usize).max(1);
         let max_scroll = layout.lines.len().saturating_sub(visible);
-        let top = max_scroll - (self.scroll as usize).min(max_scroll);
+        let top = interact::chat_top(layout.lines.len(), visible, self.scroll as usize);
         let new_top = if row < top {
             row
         } else if row >= top + visible {
@@ -2458,7 +2466,7 @@ mod tests {
         }
         assert_eq!(
             app.settings.as_ref().unwrap().selected,
-            crate::settings::GENERAL_ROW,
+            crate::settings::CHAT_ROW,
             "clamped at the last row"
         );
         turn(&mut app, true, 60, 10);
@@ -4468,12 +4476,11 @@ mod tests {
     }
 
     /// Orchestrator with a finished tool call in its panel (feature 051): the
-    /// app, the orchestrator id and the index the tool line has in its chat.
-    fn enrage_with_orchestrator_tool(tag: &str) -> (App, FakeHarness, String, usize) {
+    /// app, the orchestrator id and the key of the tool block.
+    fn enrage_with_orchestrator_tool(tag: &str) -> (App, FakeHarness, String, String) {
         use crate::roles::Role;
         let (mut app, fx) = enrage_app_with(tag, PIPELINE_CARDS, vec![Role::Orquestador]);
         let id = app.interact.orchestrator_id().expect("orchestrator");
-        let index = app.interact.chats.get(&id).map_or(0, Vec::len);
         app.interact
             .chats
             .entry(id.clone())
@@ -4489,22 +4496,31 @@ mod tests {
                     result: Some(("ok".into(), false)),
                 }),
             });
-        (app, fx, id, index)
+        let key = blocks::items(&app.interact.transcript(&id), &id)
+            .pop()
+            .expect("the tool block")
+            .0;
+        (app, fx, id, key)
     }
 
     #[test]
     fn click_on_a_block_row_of_the_orchestrator_panel_toggles_it() {
-        let (mut app, _fx, id, index) = enrage_with_orchestrator_tool("block-click");
+        let (mut app, _fx, _id, key) = enrage_with_orchestrator_tool("block-click");
         let (_, _, panel) = enrage_areas();
         let [chat, _] = orchestrator::panel_parts(panel);
-        let key = blocks::block_key(&id, index, 0, 0);
-        left_click(&mut app, chat.x + 1, chat.y);
+        let layout = app
+            .interact
+            .panel_layout(usize::from(chat.width), Path::new("."));
+        let row = layout.block_rows.iter().find(|(k, _)| *k == key).unwrap().1;
+        let top = interact::chat_top(layout.lines.len(), usize::from(chat.height), 0);
+        let y = chat.y + (row - top) as u16;
+        left_click(&mut app, chat.x + 1, y);
         assert!(
             app.interact.blocks.is_expanded(&key),
             "click opens the block"
         );
         assert_eq!(app.interact.blocks.focus.as_deref(), Some(key.as_str()));
-        left_click(&mut app, chat.x + 1, chat.y);
+        left_click(&mut app, chat.x + 1, y);
         assert!(
             !app.interact.blocks.is_expanded(&key),
             "second click folds it"
@@ -4513,8 +4529,7 @@ mod tests {
 
     #[test]
     fn block_keys_act_on_the_focused_block_when_not_typing() {
-        let (mut app, _fx, id, index) = enrage_with_orchestrator_tool("block-keys");
-        let key = blocks::block_key(&id, index, 0, 0);
+        let (mut app, _fx, _id, key) = enrage_with_orchestrator_tool("block-keys");
         app.enrage
             .as_mut()
             .expect("enrage")
@@ -4532,8 +4547,7 @@ mod tests {
 
     #[test]
     fn block_keys_do_not_steal_letters_while_typing() {
-        let (mut app, _fx, id, index) = enrage_with_orchestrator_tool("block-typing");
-        let key = blocks::block_key(&id, index, 0, 0);
+        let (mut app, _fx, id, key) = enrage_with_orchestrator_tool("block-typing");
         app.interact.blocks.focus = Some(key.clone());
         app.interact.start_typing(Some(id.clone()));
         for c in ['j', 'k', '+', '-', 'o', 'v', 'c', 'g'] {
@@ -4542,5 +4556,32 @@ mod tests {
         assert_eq!(app.interact.input.as_str(), "jk+-ovcg");
         assert!(!app.interact.blocks.is_expanded(&key));
         assert_eq!(app.interact.blocks.focus.as_deref(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn chat_option_in_settings_reaches_all_chats_live() {
+        let fx = FakeHarness::new("chat-live", HISTORY);
+        let mut app = enrage_app("chat-live", &fx);
+        let root = app.store_root.clone();
+        app.on_key(key(KeyCode::F(2)));
+        for _ in 0..crate::settings::CHAT_ROW {
+            app.on_key(key(KeyCode::Down));
+        }
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(
+            app.interact.chat_cfg.headers,
+            crate::config::HeaderStyle::Compact
+        );
+        assert_eq!(app.chat_layout(40).lines.len(), 0);
+        assert_eq!(
+            AppConfig::load(&root).0.chat.headers,
+            crate::config::HeaderStyle::Compact
+        );
+        assert_eq!(
+            App::with_store_root(root.clone()).interact.chat_cfg.headers,
+            crate::config::HeaderStyle::Compact,
+            "reloads"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }

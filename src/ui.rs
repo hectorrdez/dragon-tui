@@ -60,6 +60,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
             || app.interact.bound_orchestrator()
                 && app.interact.typing_target() == orch_id.as_deref();
         orchestrator::render_panel(frame, orch_area, &app.interact, orch_focused, enrage.dir());
+        let thumbs = app.interact.thumb_draws.take();
+        render_thumbs(frame, app, &thumbs);
         if let Some(prompt) = &app.interact.prompt {
             interact::render_prompt(frame, area, prompt);
         }
@@ -442,6 +444,7 @@ pub(crate) fn role_style(role: Role, agent: &str) -> (String, Color) {
             format!("{} {agent}", icons::g(icons::agent_icon(agent))),
             theme::STATUS_RUNNING,
         ),
+        Role::System => (icons::g(Icon::Dot).to_string(), theme::TEXT_SECONDARY),
     }
 }
 
@@ -449,13 +452,11 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
     app.chat_view.set((area.width, area.height));
     let layout = app.chat_layout(area.width as usize);
 
-    // Offset from the bottom, clamped so the oldest message can still be reached
-    // but scrolling past it does nothing.
-    let rows = layout.lines.len();
+    // Same scroll math as the Enrage chats (feature 067): offset from the
+    // bottom, clamped so the oldest message can still be reached.
     let visible = area.height as usize;
-    let max_scroll = rows.saturating_sub(visible);
-    let from_bottom = (app.scroll as usize).min(max_scroll);
-    let top = max_scroll - from_bottom;
+    let from_bottom = (app.scroll as usize).min(layout.lines.len().saturating_sub(visible));
+    let top = interact::chat_top(layout.lines.len(), visible, from_bottom);
 
     let mut hits = app.chat_hits.borrow_mut();
     for hit in &layout.hits {
@@ -475,38 +476,19 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
     }
     drop(hits);
 
-    let thumbs = layout.thumbs;
-    frame.render_widget(
-        Paragraph::new(layout.lines).scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
-        area,
-    );
-    render_thumbs(frame, area, app, &thumbs, top);
+    let thumbs = interact::thumb_rects(&layout.thumbs, area, top);
+    interact::render_chat(frame, area, layout.lines, from_bottom);
+    render_thumbs(frame, app, &thumbs);
 }
 
 /// Draws the Stitch thumbnails that fit entirely in the viewport. Loading is
 /// requested here (once per reference) and runs off the UI thread.
-fn render_thumbs(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    thumbs: &[crate::blocks::ThumbSlot],
-    top: usize,
-) {
+fn render_thumbs(frame: &mut Frame, app: &App, thumbs: &[(Rect, crate::stitch::StitchRef)]) {
     let mut cache = app.thumbs.borrow_mut();
-    for slot in thumbs {
-        let bottom = slot.row + crate::blocks::THUMB_ROWS;
-        if slot.row < top || bottom > top + area.height as usize {
-            continue;
-        }
-        cache.request(&slot.reference, app.thumb_source.clone());
-        let rect = Rect::new(
-            area.x + 2,
-            area.y + (slot.row - top) as u16,
-            area.width.saturating_sub(2).min(40),
-            crate::blocks::THUMB_ROWS as u16,
-        );
-        if let Some(thumb) = cache.get_mut(&slot.reference) {
-            crate::stitch::render_thumbnail(frame, rect, thumb, &app.image_support);
+    for (rect, reference) in thumbs {
+        cache.request(reference, app.thumb_source.clone());
+        if let Some(thumb) = cache.get_mut(reference) {
+            crate::stitch::render_thumbnail(frame, *rect, thumb, &app.image_support);
         }
     }
 }

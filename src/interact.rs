@@ -15,7 +15,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use futures::StreamExt;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use tokio::runtime::{Handle, Runtime};
@@ -23,9 +23,10 @@ use tokio::task::JoinHandle;
 
 use crate::agent::adapter::{AgentAdapter, EventStream, TURN_BUSY};
 use crate::agent::event::AgentEvent;
-use crate::blocks::{self, Block, BlockState, ChatLayout, Entry, HitTarget};
+use crate::app::{ChatMessage, Role as ChatRole};
+use crate::blocks::{self, Block, BlockState, ChatLayout, HitTarget, LayoutInput, ThumbSlot};
 use crate::chat_filter;
-use crate::config::{AppConfig, LaunchOverride};
+use crate::config::{AppConfig, ChatConfig, LaunchOverride};
 use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
 use crate::icons::Icon;
@@ -37,6 +38,7 @@ use crate::panels::roles::label;
 use crate::roles::Role;
 use crate::roles::pool::{AdapterFactory, RolePool};
 use crate::session::store::SessionMeta;
+use crate::stitch::StitchRef;
 use crate::text_input::{TextInput, is_text_key};
 use crate::theme::{self, Status};
 
@@ -224,6 +226,11 @@ pub struct Interact {
     pub blocks: BlockState,
     /// Size of the orchestrator panel's chat area at the last render (feature 051).
     pub orch_view: Cell<(u16, u16)>,
+    /// Look of every chat, from Ajustes > Chat (feature 067).
+    pub chat_cfg: ChatConfig,
+    /// Stitch thumbnails of the Enrage chats painted this frame, drawn by the
+    /// UI over their reserved rows (feature 067).
+    pub thumb_draws: std::cell::RefCell<Vec<(Rect, StitchRef)>>,
 }
 
 impl Interact {
@@ -249,6 +256,8 @@ impl Interact {
             orch_scroll: Cell::new(0),
             blocks: BlockState::default(),
             orch_view: Cell::new((0, 0)),
+            chat_cfg: ChatConfig::default(),
+            thumb_draws: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -280,24 +289,69 @@ impl Interact {
         self.orch.unbind();
     }
 
-    /// Transcript entries of instance `id` as they are painted (feature 051).
-    pub fn transcript(&self, id: &str) -> Vec<Entry> {
+    /// Transcript of instance `id` as the chat model that is painted (051, 067).
+    pub fn transcript(&self, id: &str) -> Vec<ChatMessage> {
         let hide_noise = self.orchestrator_id().as_deref() == Some(id);
         let chat = self.chats.get(id).map_or(&[][..], Vec::as_slice);
-        transcript_entries(chat, hide_noise)
+        chat_messages(chat, hide_noise)
     }
 
-    /// Rows and hit-map of instance `id` at `width` columns.
+    /// Name shown in the header of the agent messages of instance `id`.
+    fn agent_name(&self, id: &str) -> String {
+        if let Some(instance) = self.pool.get(id) {
+            return instance.agent_kind.clone();
+        }
+        match &self.orch.session_agent {
+            Some((agent, _)) if self.orchestrator_id().as_deref() == Some(id) => agent.clone(),
+            _ => "agente".to_string(),
+        }
+    }
+
+    /// Rows and hit-map of instance `id` at `width` columns: the same builder
+    /// as the normal chat (feature 067).
     pub fn transcript_layout(&self, id: &str, width: usize, cwd: &std::path::Path) -> ChatLayout {
-        blocks::transcript_layout(&self.transcript(id), id, width, &self.blocks, cwd)
+        blocks::layout(&LayoutInput {
+            messages: &self.transcript(id),
+            session: id,
+            width,
+            agent: &self.agent_name(id),
+            state: &self.blocks,
+            cwd,
+            chat: self.chat_cfg,
+        })
     }
 
     /// Rows and hit-map of the orchestrator panel at `width`; empty without one.
     pub fn panel_layout(&self, width: usize, cwd: &std::path::Path) -> ChatLayout {
         match self.orchestrator_id() {
             Some(id) => self.transcript_layout(&id, width, cwd),
-            None => blocks::transcript_layout(&[], "", width, &self.blocks, cwd),
+            None => blocks::layout(&LayoutInput {
+                messages: &[],
+                session: "",
+                width,
+                agent: "agente",
+                state: &self.blocks,
+                cwd,
+                chat: self.chat_cfg,
+            }),
         }
+    }
+
+    /// Paints a transcript layout in `area` and queues its Stitch thumbnails.
+    /// Returns the offset from the bottom actually used (see `render_chat`).
+    pub fn paint_layout(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        layout: ChatLayout,
+        from_bottom: usize,
+    ) -> usize {
+        let used = from_bottom.min(layout.lines.len().saturating_sub(area.height as usize));
+        let top = chat_top(layout.lines.len(), area.height as usize, used);
+        self.thumb_draws
+            .borrow_mut()
+            .extend(thumb_rects(&layout.thumbs, area, top));
+        render_chat(frame, area, layout.lines, from_bottom)
     }
 
     /// Instance that receives the line being typed.
@@ -938,7 +992,7 @@ pub fn render_session(
     let inner = block.inner(chat_area);
     frame.render_widget(block, chat_area);
     let layout = interact.transcript_layout(id, inner.width as usize, cwd);
-    render_chat(frame, inner, layout.lines, 0);
+    interact.paint_layout(frame, inner, layout, 0);
 
     let block = theme::panel_block(
         theme::panel_title(Icon::Prompt, "Mensaje", None, interact.typing),
@@ -961,36 +1015,42 @@ pub(crate) fn session_chat_area(area: Rect) -> Rect {
     theme::panel_block(Line::default(), false).inner(chat_area)
 }
 
-/// Transcript entries of `chat`. With `hide_noise` (the orchestrator only) agent
-/// text goes through `chat_filter::clean`; the blocks keep the original text
-/// for the parser, which never sees this view (feature 045, 051).
-pub fn transcript_entries(chat: &[ChatLine], hide_noise: bool) -> Vec<Entry> {
-    chat.iter()
-        .map(|l| {
-            if let Some(block) = &l.block {
-                Entry::Block(block.clone())
-            } else if l.system {
-                let style = if l.text.starts_with("ERR") {
-                    theme::status_style(Status::Error)
-                } else {
-                    Style::new().fg(theme::TEXT_SECONDARY)
-                };
-                Entry::Plain {
-                    text: format!("# {}", l.text),
-                    style,
-                }
-            } else if l.user {
-                Entry::Plain {
-                    text: format!("> {}", l.text),
-                    style: Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
-                }
-            } else if hide_noise {
-                Entry::Agent(chat_filter::clean(&l.text))
+/// Chat model of `chat`: one message per speaker turn, so the Enrage chats go
+/// through the same builder as the normal one (feature 067). With `hide_noise`
+/// (the orchestrator only) agent text goes through `chat_filter::clean`; the
+/// blocks keep the original text for the parser, which never sees this view
+/// (feature 045, 051). Consecutive agent text and tool calls share one message.
+pub fn chat_messages(chat: &[ChatLine], hide_noise: bool) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::new();
+    for l in chat {
+        let (role, block) = if let Some(block) = &l.block {
+            (ChatRole::Agent, block.clone())
+        } else if l.system {
+            (ChatRole::System, Block::Text(l.text.clone()))
+        } else if l.user {
+            (ChatRole::User, Block::Text(l.text.clone()))
+        } else {
+            let text = if hide_noise {
+                chat_filter::clean(&l.text)
             } else {
-                Entry::Agent(l.text.clone())
+                l.text.clone()
+            };
+            if text.trim().is_empty() {
+                continue;
             }
-        })
-        .collect()
+            (ChatRole::Agent, Block::Text(text))
+        };
+        match out.last_mut() {
+            Some(last) if last.role == ChatRole::Agent && role == ChatRole::Agent => {
+                last.blocks.push(block)
+            }
+            _ => out.push(ChatMessage {
+                role,
+                blocks: vec![block],
+            }),
+        }
+    }
+    out
 }
 
 /// First visible row of a layout of `total` rows shown in `height` rows, with
@@ -1016,23 +1076,41 @@ pub(crate) fn hit_target(
     layout.hit_at(col - area.x, line).cloned()
 }
 
-/// Paints `lines` wrapped. `from_bottom` rows are skipped from the tail (0 = the
-/// newest row is the last one shown). Rows are counted as ratatui really wraps
-/// them (feature 044: same `Paragraph`, same wrap, same row count). Returns the
-/// offset actually used, clamped to the rows that exist.
+/// Paints the pre-wrapped `lines` of a layout. `from_bottom` rows are skipped
+/// from the tail (0 = the newest row is the last one shown). The rows shown are
+/// the rows counted (`lines.len()`), the same math as the normal chat (067).
+/// Returns the offset actually used, clamped to the rows that exist.
 pub fn render_chat(
     frame: &mut Frame,
     area: Rect,
     lines: Vec<Line<'static>>,
     from_bottom: usize,
 ) -> usize {
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let rows = paragraph.line_count(area.width);
-    let max = rows.saturating_sub(area.height as usize);
+    let max = lines.len().saturating_sub(area.height as usize);
     let from_bottom = from_bottom.min(max);
     let top = u16::try_from(max - from_bottom).unwrap_or(u16::MAX);
-    frame.render_widget(paragraph.scroll((top, 0)), area);
+    frame.render_widget(Paragraph::new(lines).scroll((top, 0)), area);
     from_bottom
+}
+
+/// Screen boxes of the Stitch thumbnails that fit entirely in `area` when the
+/// first visible row is `top`.
+pub(crate) fn thumb_rects(thumbs: &[ThumbSlot], area: Rect, top: usize) -> Vec<(Rect, StitchRef)> {
+    thumbs
+        .iter()
+        .filter(|slot| {
+            slot.row >= top && slot.row + blocks::THUMB_ROWS <= top + area.height as usize
+        })
+        .map(|slot| {
+            let rect = Rect::new(
+                area.x + 2,
+                area.y + (slot.row - top) as u16,
+                area.width.saturating_sub(2).min(40),
+                blocks::THUMB_ROWS as u16,
+            );
+            (rect, slot.reference.clone())
+        })
+        .collect()
 }
 
 /// Input line: wraps, and keeps the tail (the cursor) visible when it is longer
@@ -1699,5 +1777,147 @@ mod tests {
         assert!(!folded.contains("SALIDA-LARGA"), "{folded}");
         it.blocks.toggle("probe-1/0/0/0");
         assert!(draw(&it).contains("SALIDA-LARGA"));
+    }
+
+    fn line(user: bool, system: bool, text: &str) -> ChatLine {
+        ChatLine {
+            user,
+            system,
+            text: text.into(),
+            block: None,
+        }
+    }
+
+    fn rows_of(layout: &ChatLayout) -> Vec<String> {
+        layout
+            .lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn chat_messages_group_agent_turns_and_drop_prefixes() {
+        let tool = ChatLine {
+            user: false,
+            system: false,
+            text: String::new(),
+            block: Some(Block::Tool {
+                id: "t".into(),
+                name: "Bash".into(),
+                args: serde_json::json!({"command": "ls"}),
+                result: None,
+            }),
+        };
+        let chat = vec![
+            line(true, false, "hola"),
+            line(false, false, "uno"),
+            tool,
+            line(false, false, "   "),
+            line(false, true, "ERR mal"),
+        ];
+        let msgs = chat_messages(&chat, false);
+        let roles: Vec<ChatRole> = msgs.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [ChatRole::User, ChatRole::Agent, ChatRole::System]);
+        assert_eq!(msgs[1].blocks.len(), 2, "text and tool share one message");
+        assert_eq!(msgs[0].blocks, vec![Block::Text("hola".into())], "no '> '");
+        assert_eq!(
+            msgs[2].blocks,
+            vec![Block::Text("ERR mal".into())],
+            "no '# '"
+        );
+    }
+
+    #[test]
+    fn session_chat_renders_like_the_normal_chat() {
+        let (_fx, mut it, _enrage, _log) = setup("unified");
+        let chat = vec![
+            line(true, false, "hola **x**"),
+            line(
+                false,
+                false,
+                "respuesta con `codigo`\n```rust\nfn a() {}\n```",
+            ),
+            line(false, true, "OK listo"),
+            line(false, true, "ERR roto"),
+        ];
+        it.chats.insert("programador-1".into(), chat.clone());
+        let cwd = std::path::Path::new(".");
+        let session = it.transcript_layout("programador-1", 50, cwd);
+        let normal = blocks::layout(&LayoutInput {
+            messages: &chat_messages(&chat, false),
+            session: "programador-1",
+            width: 50,
+            agent: &it.agent_name("programador-1"),
+            state: &it.blocks,
+            cwd,
+            chat: it.chat_cfg,
+        });
+        assert_eq!(session.lines, normal.lines);
+        assert_eq!(session.hits, normal.hits);
+        assert_eq!(session.block_rows, normal.block_rows);
+        let rows = rows_of(&session);
+        assert!(rows[0].contains("usuario"), "{rows:?}");
+        assert_eq!(rows[1], "hola **x**", "user text without '> ' or markdown");
+        assert!(rows.iter().any(|r| r.contains("claude-code")), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|r| r.trim() == "· OK listo" || r.contains("OK listo"))
+        );
+        assert!(
+            rows.iter()
+                .all(|r| !r.starts_with("# ") && !r.starts_with("> "))
+        );
+    }
+
+    #[test]
+    fn chat_options_apply_live_to_the_session_view() {
+        use crate::config::{Density, HeaderStyle, SystemLines};
+        let (_fx, mut it, _enrage, _log) = setup("chat-opts");
+        it.chats.insert(
+            "programador-1".into(),
+            vec![
+                line(true, false, "hola"),
+                line(false, true, "OK nota"),
+                line(false, false, "listo"),
+            ],
+        );
+        let cwd = std::path::Path::new(".");
+        let rows = |it: &Interact| rows_of(&it.transcript_layout("programador-1", 40, cwd));
+        let base = rows(&it);
+        assert_eq!(base.len(), 7, "{base:?}");
+        it.chat_cfg.headers = HeaderStyle::None;
+        assert!(rows(&it).iter().all(|r| !r.contains("usuario")));
+        it.chat_cfg.density = Density::Compact;
+        assert!(rows(&it).iter().all(|r| !r.is_empty()), "no blank rows");
+        it.chat_cfg.system_lines = SystemLines::Hide;
+        assert!(rows(&it).iter().all(|r| !r.contains("OK nota")));
+    }
+
+    #[test]
+    fn painted_height_matches_the_counted_rows() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, _enrage, _log) = setup("scroll-math");
+        let chat: Vec<ChatLine> = (0..30)
+            .map(|i| line(false, true, &format!("nota {i:02}")))
+            .collect();
+        it.chats.insert("programador-1".into(), chat);
+        let cwd = std::path::Path::new(".");
+        let layout = it.transcript_layout("programador-1", 30, cwd);
+        let total = layout.lines.len();
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        let mut used = 0;
+        terminal
+            .draw(|f| used = it.paint_layout(f, f.area(), layout, 1000))
+            .unwrap();
+        assert_eq!(used, total - 8, "clamped to the rows counted");
+        let text = buffer_rows(terminal.backend());
+        assert!(
+            text.contains("nota 00") && !text.contains("nota 09"),
+            "{text}"
+        );
+        assert_eq!(chat_top(total, 8, used), 0);
+        assert_eq!(chat_top(total, 8, 0), total - 8);
     }
 }

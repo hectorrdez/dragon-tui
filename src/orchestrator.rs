@@ -699,12 +699,8 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool,
     let layout = it.panel_layout(chat_area.width as usize, cwd);
     it.orch_view.set((chat_area.width, chat_area.height));
     // Keeps the clamped offset, so the next wheel step starts from what is shown.
-    it.orch_scroll.set(interact::render_chat(
-        frame,
-        chat_area,
-        layout.lines,
-        it.orch_scroll.get(),
-    ));
+    it.orch_scroll
+        .set(it.paint_layout(frame, chat_area, layout, it.orch_scroll.get()));
     let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
     if typing_here {
         let [prefix, text_area] = typing_row(input_area);
@@ -1539,8 +1535,8 @@ mod tests {
             },
         ];
         // Same component; the orchestrator only adds the noise filter.
-        let plain = interact::transcript_entries(&chat, false);
-        let filtered = interact::transcript_entries(&chat, true);
+        let plain = interact::chat_messages(&chat, false);
+        let filtered = interact::chat_messages(&chat, true);
         assert_eq!(
             panel_rows(&plain, 40),
             panel_rows(&filtered, 40),
@@ -1563,14 +1559,16 @@ mod tests {
     }
 
     /// Text of every row of a transcript laid out at `width`.
-    fn panel_rows(entries: &[crate::blocks::Entry], width: usize) -> Vec<String> {
-        crate::blocks::transcript_layout(
-            entries,
-            "orq",
+    fn panel_rows(messages: &[crate::app::ChatMessage], width: usize) -> Vec<String> {
+        crate::blocks::layout(&crate::blocks::LayoutInput {
+            messages,
+            session: "orq",
             width,
-            &crate::blocks::BlockState::default(),
-            Path::new("."),
-        )
+            agent: "claude-code",
+            state: &crate::blocks::BlockState::default(),
+            cwd: Path::new("."),
+            chat: crate::config::ChatConfig::default(),
+        })
         .lines
         .iter()
         .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
@@ -1599,7 +1597,6 @@ mod tests {
         let (_fx, mut it, mut enrage, _log) = fixture("panel-block");
         ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
         let id = it.orchestrator_id().unwrap();
-        let index = it.chats.get(&id).map_or(0, Vec::len);
         it.chats
             .entry(id.clone())
             .or_default()
@@ -1614,8 +1611,11 @@ mod tests {
         let folded = draw(&it);
         assert!(folded.contains("cargo test"), "{folded}");
         assert!(!folded.contains("SALIDA-LARGA"), "{folded}");
-        it.blocks
-            .toggle(&crate::blocks::block_key(&id, index, 0, 0));
+        let key = crate::blocks::items(&it.transcript(&id), &id)
+            .pop()
+            .expect("the tool block")
+            .0;
+        it.blocks.toggle(&key);
         let open = draw(&it);
         assert!(open.contains("SALIDA-LARGA"), "{open}");
         assert!(open.contains("resultado:"), "{open}");

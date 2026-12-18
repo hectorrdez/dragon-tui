@@ -155,6 +155,95 @@ pub struct EnrageConfig {
     pub orchestrator: Option<OrchestratorConfig>,
 }
 
+/// Header of each chat message (feature 067).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeaderStyle {
+    /// Bar, icon and name.
+    #[default]
+    Full,
+    /// Bar and icon only.
+    Compact,
+    /// No header row.
+    None,
+}
+
+/// Spacing between chat messages (feature 067).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    /// A blank row between messages.
+    #[default]
+    Comfortable,
+    /// Messages back to back.
+    Compact,
+}
+
+/// App-generated notes in the chat (feature 067).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemLines {
+    #[default]
+    Show,
+    Hide,
+}
+
+/// `chat` section of `config.json`. Defaults are the look of the normal chat
+/// before the option existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatConfig {
+    pub headers: HeaderStyle,
+    pub density: Density,
+    pub system_lines: SystemLines,
+}
+
+/// Next of `all` after `current`, `step` positions away (wrapping).
+fn cycle<T: Copy + PartialEq>(all: &[T], current: T, step: isize) -> T {
+    let at = all.iter().position(|v| *v == current).unwrap_or(0) as isize;
+    all[(at + step).rem_euclid(all.len() as isize) as usize]
+}
+
+impl HeaderStyle {
+    pub fn step(self, step: isize) -> Self {
+        cycle(&[Self::Full, Self::Compact, Self::None], self, step)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "completa",
+            Self::Compact => "compacta",
+            Self::None => "ninguna",
+        }
+    }
+}
+
+impl Density {
+    pub fn step(self, step: isize) -> Self {
+        cycle(&[Self::Comfortable, Self::Compact], self, step)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comoda",
+            Self::Compact => "compacta",
+        }
+    }
+}
+
+impl SystemLines {
+    pub fn step(self, step: isize) -> Self {
+        cycle(&[Self::Show, Self::Hide], self, step)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Show => "mostrar",
+            Self::Hide => "ocultar",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -163,6 +252,8 @@ pub struct AppConfig {
     /// Ajustes > Interfaz > "Reducir animacion": no Enrage sweep. Default off.
     /// The env `DRAGON_REDUCED_MOTION=1` forces it on regardless of this value.
     pub reduced_motion: bool,
+    /// Ajustes > Chat: how every chat (normal, orchestrator, session) is drawn.
+    pub chat: ChatConfig,
 }
 
 impl AppConfig {
@@ -533,5 +624,42 @@ mod tests {
             ..LaunchOverride::default()
         };
         assert!(config.is_yolo_for("claude-code", Some(&yolo)));
+    }
+
+    #[test]
+    fn chat_config_defaults_round_trip_and_old_files_load() {
+        let dir = temp_dir("chat-cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(CONFIG_FILE), r#"{"reduced_motion": true}"#).unwrap();
+        let (old, notice) = AppConfig::load(&dir);
+        assert!(notice.is_none());
+        assert_eq!(old.chat, ChatConfig::default(), "absent key = defaults");
+        assert!(old.reduced_motion);
+        let config = AppConfig {
+            chat: ChatConfig {
+                headers: HeaderStyle::Compact,
+                density: Density::Compact,
+                system_lines: SystemLines::Hide,
+            },
+            ..AppConfig::default()
+        };
+        config.save(&dir).unwrap();
+        let text = std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(text.contains("\"headers\": \"compact\""), "{text}");
+        assert_eq!(AppConfig::load(&dir).0.chat, config.chat);
+        std::fs::write(dir.join(CONFIG_FILE), r#"{"chat": {"density": "compact"}}"#).unwrap();
+        let partial = AppConfig::load(&dir).0.chat;
+        assert_eq!(partial.density, Density::Compact);
+        assert_eq!(partial.headers, HeaderStyle::Full);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn chat_options_cycle_and_wrap() {
+        assert_eq!(HeaderStyle::Full.step(1), HeaderStyle::Compact);
+        assert_eq!(HeaderStyle::Full.step(-1), HeaderStyle::None);
+        assert_eq!(Density::Compact.step(1), Density::Comfortable);
+        assert_eq!(SystemLines::Show.step(1), SystemLines::Hide);
+        assert_eq!(SystemLines::Hide.step(1), SystemLines::Show);
     }
 }
