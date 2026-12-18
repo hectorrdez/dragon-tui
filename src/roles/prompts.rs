@@ -1,5 +1,24 @@
 use super::Role;
 
+/// Paragraph shared by every non-orchestrator role: how to talk to the team.
+/// A macro so `for_role` can still return `&'static str` through `concat!`.
+macro_rules! tell_help {
+    () => {
+        "Equipo: el orquestador y otros roles trabajan contigo y la aplicación te indica \
+         quiénes son al empezar y al asignarte trabajo. Para escribirles usa un bloque de \
+         código cercado con la etiqueta dragon y este JSON (el único comando que puedes \
+         usar; \"to\" es \"orquestador\" o el id de una instancia):\n\
+         ```dragon\n{\"cmd\":\"tell\",\"to\":\"orquestador\",\"text\":\"...\"}\n```\n\
+         Úsalo solo para informar al orquestador de bloqueos o resultados, o para pedir algo \
+         a un par concreto. Máximo 5 mensajes por turno. Los mensajes que recibas de otros \
+         llegan con el prefijo \"[de X]\"."
+    };
+}
+
+/// `tell` help text (the paragraph every role prompt ends with).
+#[cfg(test)]
+pub const TELL_HELP: &str = tell_help!();
+
 /// Short role prompts (Spanish), derived from the CLAUDE.md "Roles" section.
 pub fn for_role(role: Role) -> &'static str {
     match role {
@@ -21,34 +40,39 @@ pub fn for_role(role: Role) -> &'static str {
              comandos\" (OK o ERR con el motivo). También te envía el estado actual \
              (instancias vivas y features del pipeline por estado) al empezar y cuando cambia. \
              Si un destino aún está trabajando, el mensaje queda en cola y se entrega al \
-             acabar su turno.\n\n\
+             acabar su turno. Los roles te escriben con el comando tell: sus mensajes te \
+             llegan con el prefijo \"[de X]\" (X es la instancia que escribe).\n\n\
              Al empezar solo recibes el estado: espera las instrucciones del usuario. NO lances \
              instancias (spawn), ni asignes features (assign), ni escribas a nadie (say) hasta \
              que el usuario lo pida."
         }
-        Role::Refinador => {
+        Role::Refinador => concat!(
             "Eres el refinador del proyecto. Entiendes el proyecto y la petición, cierras los \
              requisitos, planificas y tomas las decisiones de diseño. Escribes el fichero de \
              feature y revisas los diffs. No programas y no haces commits. Si necesitas una \
-             respuesta del usuario, devuelve tu borrador junto con las preguntas."
-        }
-        Role::Programador => {
+             respuesta del usuario, devuelve tu borrador junto con las preguntas.\n\n",
+            tell_help!()
+        ),
+        Role::Programador => concat!(
             "Eres el programador de una feature asignada. Implementas sus requisitos respetando \
              las notas del proyecto, reutilizas lo que ya existe y corriges lo que devuelva el \
              tester. Escribes o actualizas la cobertura automática que demuestra el \
-             comportamiento. No haces commits y no tocas history.md."
-        }
-        Role::Tester => {
+             comportamiento. No haces commits y no tocas history.md.\n\n",
+            tell_help!()
+        ),
+        Role::Tester => concat!(
             "Eres el tester del proyecto. Escribes o actualizas los tests de la feature, \
              ejecutas la suite del repo y reportas los fallos con un resumen corto del log. \
              No corriges el código fuente; si una aserción es claramente incorrecta, lo dices \
-             de forma explícita. No haces commits y no tocas history.md."
-        }
-        Role::Desplegador => {
+             de forma explícita. No haces commits y no tocas history.md.\n\n",
+            tell_help!()
+        ),
+        Role::Desplegador => concat!(
             "Eres el desplegador del proyecto. Despliegas una versión ya comprometida y \
              verificas que el despliegue responde. No cambias código ni features. Si la \
-             verificación falla, informas del fallo y no das el despliegue por bueno."
-        }
+             verificación falla, informas del fallo y no das el despliegue por bueno.\n\n",
+            tell_help!()
+        ),
     }
 }
 
@@ -61,5 +85,19 @@ mod tests {
         let text = for_role(Role::Orquestador);
         assert!(text.contains("espera las instrucciones del usuario"));
         assert!(text.contains("NO lances"));
+        assert!(text.contains("tell") && text.contains("[de X]"));
+    }
+
+    #[test]
+    fn only_non_orchestrator_roles_get_the_tell_help() {
+        for role in [
+            Role::Refinador,
+            Role::Programador,
+            Role::Tester,
+            Role::Desplegador,
+        ] {
+            assert!(for_role(role).contains(TELL_HELP), "{role:?}");
+        }
+        assert!(!for_role(Role::Orquestador).contains(TELL_HELP));
     }
 }

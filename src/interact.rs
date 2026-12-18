@@ -940,6 +940,7 @@ impl Interact {
             return Err(format!("no existe la instancia {id}"));
         }
         self.discard_queue(id);
+        self.orch.forget_role(id);
         let handle = self.handle()?;
         let result = handle.block_on(self.pool.stop_adapter(id));
         if let Some(task) = self.forwards.remove(id) {
@@ -958,6 +959,7 @@ impl Interact {
         if self.pool.is_launched(id) {
             return Err(format!("{id} ya esta activo"));
         }
+        self.orch.forget_role(id);
         let is_orchestrator = self
             .pool
             .get(id)
@@ -996,6 +998,7 @@ impl Interact {
     /// Closes `id`: stops it and removes it from the pool.
     pub fn close(&mut self, id: &str) -> Result<(), String> {
         self.queues.remove(id);
+        self.orch.forget_role(id);
         let handle = self.handle()?;
         let result = handle.block_on(self.pool.close(id));
         if let Some(task) = self.forwards.remove(id) {
