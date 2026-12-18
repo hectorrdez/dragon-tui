@@ -83,6 +83,10 @@ pub enum Field {
     ChatDensity,
     /// Chat row only: app-generated notes shown or hidden.
     ChatSystem,
+    /// Chat row only: input as a box or a single line (feature 068).
+    ChatInputStyle,
+    /// Chat row only: most rows the input box grows to.
+    ChatInputLines,
 }
 
 /// Model choice that opens the text input of the orchestrator model.
@@ -93,7 +97,13 @@ const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
 const NO_FIELDS: [Field; 0] = [];
 const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
 const GENERAL_FIELDS: [Field; 1] = [Field::ReducedMotion];
-const CHAT_FIELDS: [Field; 3] = [Field::ChatHeaders, Field::ChatDensity, Field::ChatSystem];
+const CHAT_FIELDS: [Field; 5] = [
+    Field::ChatHeaders,
+    Field::ChatDensity,
+    Field::ChatSystem,
+    Field::ChatInputStyle,
+    Field::ChatInputLines,
+];
 
 pub struct SettingsScreen {
     pub selected: usize,
@@ -208,6 +218,8 @@ impl SettingsScreen {
                     | Field::ChatHeaders
                     | Field::ChatDensity
                     | Field::ChatSystem
+                    | Field::ChatInputStyle
+                    | Field::ChatInputLines
             )
     }
 
@@ -231,6 +243,14 @@ impl SettingsScreen {
             }
             Field::ChatSystem => {
                 self.config.chat.system_lines = self.config.chat.system_lines.step(step);
+                self.save();
+            }
+            Field::ChatInputStyle => {
+                self.config.chat.input_style = self.config.chat.input_style.step(step);
+                self.save();
+            }
+            Field::ChatInputLines => {
+                self.config.chat.step_max_lines(step);
                 self.save();
             }
             Field::Args => {}
@@ -383,7 +403,9 @@ impl SettingsScreen {
             | Field::ReducedMotion
             | Field::ChatHeaders
             | Field::ChatDensity
-            | Field::ChatSystem => self.step(1),
+            | Field::ChatSystem
+            | Field::ChatInputStyle
+            | Field::ChatInputLines => self.step(1),
             Field::Args => {
                 let current = if self.on_orchestrator() {
                     self.orch().extra_args
@@ -808,6 +830,20 @@ fn chat_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
             format!("< {} >", chat.system_lines.label()),
             false,
         ),
+        value_line(
+            screen,
+            Field::ChatInputStyle,
+            "Entrada:        ",
+            format!("< {} >", chat.input_style.label()),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatInputLines,
+            "Filas maximas:  ",
+            format!("< {} >", chat.max_lines()),
+            false,
+        ),
         Line::styled(
             "Se aplica en vivo al chat, al orquestador y a la sesion de agente.",
             Style::new().fg(theme::TEXT_SECONDARY),
@@ -819,9 +855,10 @@ fn chat_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
 fn chat_summary(screen: &SettingsScreen) -> String {
     let chat = screen.config.chat;
     format!(
-        "cabeceras {} · {}",
+        "cabeceras {} · {} · entrada {}",
         chat.headers.label(),
-        chat.density.label()
+        chat.density.label(),
+        chat.input_style.label()
     )
 }
 
@@ -1550,7 +1587,16 @@ mod tests {
         screen.toggle_field();
         assert_eq!(screen.field, Field::ChatSystem);
         screen.step(1);
+        screen.toggle_field();
+        assert_eq!(screen.field, Field::ChatInputStyle);
+        screen.step(1);
+        screen.toggle_field();
+        assert_eq!(screen.field, Field::ChatInputLines);
+        screen.step(1);
+        screen.step(1);
         let saved = AppConfig::load(&dir).0.chat;
+        assert_eq!(saved.input_style, crate::config::InputStyle::Line);
+        assert_eq!(saved.input_max_lines, 7);
         assert_eq!(saved.headers, HeaderStyle::Compact);
         assert_eq!(saved.density, Density::Compact);
         assert_eq!(saved.system_lines, SystemLines::Hide);

@@ -8,6 +8,7 @@ use crate::app::{App, Focus, MenuField, Role};
 use crate::art::ArtSize;
 use crate::enrage::{self, MODE_NAME};
 use crate::icons::{self, Icon};
+use crate::input_box;
 use crate::interact;
 use crate::orchestrator;
 use crate::panels::{agents, detail};
@@ -27,9 +28,6 @@ const CONVERSATION_KEY_HINTS: &str =
 const AGENT_KEY_HINTS: &str =
     "Tab foco   Enter detalle   x cerrar   D eliminar   Ctrl+N nueva   q salir";
 const DETAIL_KEY_HINTS: &str = "Esc volver   Enter expandir";
-
-/// The input box grows with its content up to this many text lines.
-const INPUT_MAX_LINES: usize = 5;
 
 /// Shown in the chat panel while there are no conversations.
 pub const WELCOME_HINT: &str = "Pulsa Ctrl+N para crear una nueva conversación";
@@ -313,16 +311,16 @@ fn chat_title(app: &App, focused: bool) -> Line<'static> {
 /// Shared by `render_chat` and the mouse hit test (feature 050).
 pub fn chat_split(app: &App, area: Rect) -> [Rect; 2] {
     let inner = theme::panel_block(Line::default(), false).inner(area);
-    // The input box has borders, so its text is 2 columns narrower.
-    let input_rows = app.input.rows(inner.width.saturating_sub(2) as usize).len();
-    let input_lines = input_rows.clamp(1, INPUT_MAX_LINES) as u16;
-    Layout::vertical([Constraint::Min(0), Constraint::Length(input_lines + 2)]).areas(inner)
+    // The input frame takes 2 columns, so its text is narrower.
+    let cfg = &app.interact.chat_cfg;
+    let input_rows = app.input.rows(input_box::text_width(inner.width)).len();
+    input_box::split(inner, cfg, input_rows)
 }
 
 /// Text box of the chat input inside the chat column `area`.
 pub fn chat_input_text(app: &App, area: Rect) -> Rect {
-    let [_, input_box] = chat_split(app, area);
-    Block::bordered().inner(input_box)
+    let [_, input] = chat_split(app, area);
+    input_box::text_area(&app.interact.chat_cfg, input)
 }
 
 fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
@@ -494,33 +492,14 @@ fn render_thumbs(frame: &mut Frame, app: &App, thumbs: &[(Rect, crate::stitch::S
 }
 
 fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
-    let block = Block::bordered()
-        .title(Line::from(vec![
-            Span::styled(
-                format!(" {} ", icons::g(Icon::Prompt)),
-                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("Mensaje ", theme::dim()),
-        ]))
-        .border_style(Style::new().fg(theme::border_color(focused)))
-        .style(Style::new().bg(theme::PANEL_BG).fg(theme::TEXT));
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    // Placeholder first; the field draws nothing when empty, so it stays visible.
-    if app.input.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                "Escribe una instrucción para el agente...",
-                theme::dim(),
-            )),
-            inner,
-        );
-    }
-    // Scrolls to keep the cursor row visible when the text is taller than the box.
-    app.input
-        .render(frame, inner, Style::new().fg(theme::TEXT), focused);
+    input_box::render(
+        frame,
+        area,
+        &app.interact.chat_cfg,
+        Some(&app.input),
+        "Escribe una instrucción para el agente...",
+        focused,
+    );
 }
 
 #[cfg(test)]
@@ -1005,5 +984,21 @@ mod tests {
         let mut app = usage_app("claude-code");
         app.active = None;
         assert!(!last_row(&app).contains("85%"));
+    }
+
+    #[test]
+    fn chat_input_follows_style_and_maximum_from_the_config() {
+        let mut app = App::seeded();
+        let (columns, _) = layout(Rect::new(0, 0, WIDTH, HEIGHT));
+        let height = |app: &App| chat_split(app, columns[1])[1].height;
+        assert_eq!(height(&app), 3);
+        app.input.set("a\nb\nc\nd\ne\nf\ng\nh");
+        assert_eq!(height(&app), 7, "default 5 rows plus border");
+        app.interact.chat_cfg.input_max_lines = 8;
+        assert_eq!(height(&app), 10);
+        app.interact.chat_cfg.input_style = crate::config::InputStyle::Line;
+        assert_eq!(height(&app), 1);
+        let text = buffer_text(&render(&app));
+        assert!(!text.contains("Mensaje"), "line style has no titled box");
     }
 }

@@ -188,14 +188,59 @@ pub enum SystemLines {
     Hide,
 }
 
+/// Look of the message input of every chat (feature 068).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputStyle {
+    /// Bordered box titled "Mensaje" that grows with its text.
+    #[default]
+    Box,
+    /// One row with a "> " prefix.
+    Line,
+}
+
+/// Bounds of `ChatConfig::input_max_lines`.
+pub const INPUT_LINES_MIN: u8 = 3;
+pub const INPUT_LINES_MAX: u8 = 12;
+const INPUT_LINES_DEFAULT: u8 = 5;
+
 /// `chat` section of `config.json`. Defaults are the look of the normal chat
 /// before the option existed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatConfig {
     pub headers: HeaderStyle,
     pub density: Density,
     pub system_lines: SystemLines,
+    pub input_style: InputStyle,
+    /// Most text rows the input box grows to (3 to 12).
+    pub input_max_lines: u8,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            headers: HeaderStyle::default(),
+            density: Density::default(),
+            system_lines: SystemLines::default(),
+            input_style: InputStyle::default(),
+            input_max_lines: INPUT_LINES_DEFAULT,
+        }
+    }
+}
+
+impl ChatConfig {
+    /// `input_max_lines` kept inside its bounds (a hand-edited file may not).
+    pub fn max_lines(&self) -> usize {
+        usize::from(self.input_max_lines.clamp(INPUT_LINES_MIN, INPUT_LINES_MAX))
+    }
+
+    /// Moves `input_max_lines` by `step`, wrapping between the bounds.
+    pub fn step_max_lines(&mut self, step: isize) {
+        let span = isize::from(INPUT_LINES_MAX - INPUT_LINES_MIN) + 1;
+        let at = self.max_lines() as isize - isize::from(INPUT_LINES_MIN);
+        self.input_max_lines = (at + step).rem_euclid(span) as u8 + INPUT_LINES_MIN;
+    }
 }
 
 /// Next of `all` after `current`, `step` positions away (wrapping).
@@ -227,6 +272,19 @@ impl Density {
         match self {
             Self::Comfortable => "comoda",
             Self::Compact => "compacta",
+        }
+    }
+}
+
+impl InputStyle {
+    pub fn step(self, step: isize) -> Self {
+        cycle(&[Self::Box, Self::Line], self, step)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Box => "caja",
+            Self::Line => "linea",
         }
     }
 }
@@ -640,6 +698,8 @@ mod tests {
                 headers: HeaderStyle::Compact,
                 density: Density::Compact,
                 system_lines: SystemLines::Hide,
+                input_style: InputStyle::Line,
+                input_max_lines: 9,
             },
             ..AppConfig::default()
         };
@@ -651,6 +711,8 @@ mod tests {
         let partial = AppConfig::load(&dir).0.chat;
         assert_eq!(partial.density, Density::Compact);
         assert_eq!(partial.headers, HeaderStyle::Full);
+        assert_eq!(partial.input_style, InputStyle::Box, "068 keys default");
+        assert_eq!(partial.input_max_lines, 5);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -661,5 +723,23 @@ mod tests {
         assert_eq!(Density::Compact.step(1), Density::Comfortable);
         assert_eq!(SystemLines::Show.step(1), SystemLines::Hide);
         assert_eq!(SystemLines::Hide.step(1), SystemLines::Show);
+        assert_eq!(InputStyle::Box.step(1), InputStyle::Line);
+        assert_eq!(InputStyle::Box.step(-1), InputStyle::Line);
+    }
+
+    #[test]
+    fn input_max_lines_steps_within_three_and_twelve_and_wraps() {
+        let mut chat = ChatConfig::default();
+        assert_eq!(chat.input_max_lines, 5);
+        chat.step_max_lines(1);
+        assert_eq!(chat.input_max_lines, 6);
+        for _ in 0..6 {
+            chat.step_max_lines(1);
+        }
+        assert_eq!(chat.input_max_lines, 12);
+        chat.step_max_lines(1);
+        assert_eq!(chat.input_max_lines, 3, "wraps to the minimum");
+        chat.step_max_lines(-1);
+        assert_eq!(chat.input_max_lines, 12);
     }
 }

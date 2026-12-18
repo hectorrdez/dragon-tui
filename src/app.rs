@@ -1169,12 +1169,8 @@ impl App {
         let point = ratatui::layout::Position::new(mouse.column, mouse.row);
         if orchestrator_panel(columns).contains(point) {
             // Up = older rows (offset grows); down = newer, never below the tail.
-            let offset = self.interact.orch_scroll.get();
-            self.interact.orch_scroll.set(if up {
-                offset.saturating_add(lines)
-            } else {
-                offset.saturating_sub(lines)
-            });
+            let id = self.interact.orchestrator_id().unwrap_or_default();
+            self.interact.scroll_transcript(&id, up, lines);
             return;
         }
         let Some(state) = self.enrage.as_mut() else {
@@ -1183,6 +1179,15 @@ impl App {
         let Some(id) = state.wheel(enrage_main(columns), mouse.column, mouse.row, up, lines) else {
             return;
         };
+        // Over the transcript of the session it scrolls the chat, as in the
+        // normal one; over the agent detail on top, its reasoning.
+        if self
+            .enrage_chat_at(columns, point)
+            .is_some_and(|(chat_id, _, _)| chat_id == id)
+        {
+            self.interact.scroll_transcript(&id, up, lines);
+            return;
+        }
         if let Some(detail) = self.interact.details.get_mut(&id) {
             if up {
                 detail.scroll_reasoning_up(lines);
@@ -1289,7 +1294,10 @@ impl App {
     fn typing_box(&self, columns: [Rect; 3]) -> Option<Rect> {
         let target = self.interact.typing_target()?;
         if self.interact.orchestrator_id().as_deref() == Some(target) {
-            return Some(orchestrator::panel_input_text(orchestrator_panel(columns)));
+            return Some(orchestrator::panel_input_text(
+                orchestrator_panel(columns),
+                &self.interact,
+            ));
         }
         self.viewer_agent_box(columns)
             .filter(|(id, _)| id == target)
@@ -1303,7 +1311,10 @@ impl App {
         let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
         let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
         match &state.viewer.active_tab()?.content {
-            Content::Agent(id) => Some((id.clone(), interact::session_input_text(content))),
+            Content::Agent(id) => {
+                let text = interact::session_input_text(content, &self.interact, id);
+                Some((id.clone(), text))
+            }
             Content::File(_) => None,
         }
     }
@@ -1472,7 +1483,7 @@ impl App {
     fn enrage_chat_at(&self, columns: [Rect; 3], point: Position) -> Option<(String, Rect, usize)> {
         let panel = orchestrator_panel(columns);
         if panel.contains(point) {
-            let [chat, _] = orchestrator::panel_parts(panel);
+            let [chat, _] = orchestrator::panel_parts(panel, &self.interact);
             if !chat.contains(point) {
                 return None;
             }
@@ -1483,8 +1494,9 @@ impl App {
         let id = state.viewer.active_agent()?.to_string();
         let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
         let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
-        let chat = interact::session_chat_area(content);
-        chat.contains(point).then_some((id, chat, 0))
+        let chat = interact::session_chat_area(content, &self.interact, &id);
+        let from_bottom = self.interact.transcript_offset(&id);
+        chat.contains(point).then_some((id, chat, from_bottom))
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
@@ -1615,7 +1627,7 @@ impl App {
     pub fn enrage_menu_anchor(&self, columns: [Rect; 3]) -> Option<Rect> {
         let target = self.interact.typing_target()?;
         if self.interact.orchestrator_id().as_deref() == Some(target) {
-            return Some(orchestrator::panel_parts(orchestrator_panel(columns))[1]);
+            return Some(orchestrator::panel_parts(orchestrator_panel(columns), &self.interact)[1]);
         }
         let state = self.enrage.as_ref()?;
         if state.viewer.active_agent() != Some(target) {
@@ -1623,7 +1635,7 @@ impl App {
         }
         let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
         let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
-        Some(interact::session_input_box(content))
+        Some(interact::session_input_box(content, &self.interact, target))
     }
 
     /// Keys for the open `/` dropdown. True when the key was consumed.
@@ -2729,7 +2741,7 @@ mod tests {
         left_click(&mut app, panel.x + 3, panel.y + 1);
         app.interact.input.set("uno dos");
 
-        let line = crate::orchestrator::panel_input_text(panel);
+        let line = crate::orchestrator::panel_input_text(panel, &app.interact);
         left_click(&mut app, line.x + 1, line.y);
         assert!(app.interact.typing, "a click inside keeps typing");
         assert_eq!(app.interact.input.cursor(), 1);
@@ -2756,7 +2768,7 @@ mod tests {
         let (_, viewer, _) = enrage_areas();
         let [_, content, _] =
             crate::enrage_viewer::parts(&app.enrage.as_ref().unwrap().viewer, viewer);
-        let text = crate::interact::session_input_text(content);
+        let text = crate::interact::session_input_text(content, &app.interact, "programador-1");
         app.interact.input.set("hola");
 
         left_click(&mut app, text.x + 2, text.y);
@@ -3905,6 +3917,224 @@ mod tests {
         assert!(text.contains("o para escribir al orquestador"));
     }
 
+    /// Draws the whole app on a 140x40 screen and returns the buffer text.
+    fn draw_text(app: &App) -> String {
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn alt_enter() -> KeyEvent {
+        with_mods(KeyCode::Enter, KeyModifiers::ALT)
+    }
+
+    /// Enrage with a launched orchestrator, typing to it (068).
+    fn enrage_typing_orchestrator(tag: &str) -> (App, FakeHarness) {
+        let (mut app, fx) =
+            enrage_app_with(tag, PIPELINE_CARDS, vec![crate::roles::Role::Orquestador]);
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.interact.typing);
+        (app, fx)
+    }
+
+    #[test]
+    fn enrage_orchestrator_input_is_a_titled_box_with_placeholder() {
+        let (app, _fx) = enrage_app_with(
+            "box-orch",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Orquestador],
+        );
+        let text = draw_text(&app);
+        assert!(text.contains("Mensaje"), "title of the box");
+        assert!(text.contains("o para escribir al orquestador"));
+        let (_, _, panel) = enrage_areas();
+        let [_, input] = orchestrator::panel_parts(panel, &app.interact);
+        assert_eq!(input.height, 3, "bordered box with one text row");
+    }
+
+    #[test]
+    fn enrage_orchestrator_input_grows_with_lines_up_to_the_configured_maximum() {
+        let (mut app, _fx) = enrage_typing_orchestrator("grow-orch");
+        let (_, _, panel) = enrage_areas();
+        let height = |app: &App| orchestrator::panel_parts(panel, &app.interact)[1].height;
+        assert_eq!(height(&app), 3);
+        type_str(&mut app, "uno");
+        app.on_key(alt_enter());
+        type_str(&mut app, "dos");
+        app.on_key(alt_enter());
+        type_str(&mut app, "tres");
+        assert_eq!(app.interact.input.as_str(), "uno\ndos\ntres");
+        assert_eq!(height(&app), 5);
+        let text = draw_text(&app);
+        assert!(text.contains("uno") && text.contains("tres"));
+        for _ in 0..10 {
+            app.on_key(alt_enter());
+        }
+        assert_eq!(height(&app), 7, "default maximum of 5 rows plus border");
+        app.interact.chat_cfg.input_max_lines = 12;
+        assert!(height(&app) > 7, "the maximum is read live from the config");
+        app.interact.chat_cfg.input_max_lines = 3;
+        assert_eq!(height(&app), 5);
+    }
+
+    #[test]
+    fn enrage_line_style_is_one_row_for_orchestrator_and_session() {
+        let (mut app, _fx) = enrage_typing_orchestrator("line-orch");
+        app.interact.chat_cfg.input_style = crate::config::InputStyle::Line;
+        type_str(&mut app, "a");
+        app.on_key(alt_enter());
+        type_str(&mut app, "b");
+        let (_, viewer, panel) = enrage_areas();
+        assert_eq!(orchestrator::panel_parts(panel, &app.interact)[1].height, 1);
+        let text = draw_text(&app);
+        assert!(!text.contains("Mensaje"), "no box title in line style");
+        assert!(text.contains("> "));
+        let [_, content, _] =
+            crate::enrage_viewer::parts(&app.enrage.as_ref().unwrap().viewer, viewer);
+        assert_eq!(
+            interact::session_input_box(content, &app.interact, "programador-1").height,
+            1
+        );
+    }
+
+    #[test]
+    fn enrage_input_keys_newline_cancel_and_send() {
+        let (mut app, _fx) = enrage_typing_orchestrator("keys-orch");
+        type_str(&mut app, "a");
+        app.on_key(with_mods(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_str(&mut app, "b");
+        assert_eq!(app.interact.input.as_str(), "a\nb");
+        app.on_key(key(KeyCode::Esc));
+        assert!(!app.interact.typing, "Esc stops typing");
+        assert_eq!(app.interact.input.as_str(), "a\nb", "text is kept");
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.interact.typing);
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.interact.input.is_empty(), "Enter sends the text");
+    }
+
+    #[test]
+    fn enrage_session_message_box_grows_and_shows_text() {
+        let (mut app, _fx) = enrage_app_with(
+            "box-session",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Programador],
+        );
+        app.enrage.as_mut().unwrap().open_instance("programador-1");
+        app.enrage.as_mut().unwrap().focus_viewer();
+        assert!(draw_text(&app).contains("Enter para escribir"));
+        app.interact.start_typing(Some("programador-1".into()));
+        type_str(&mut app, "x");
+        app.on_key(alt_enter());
+        type_str(&mut app, "y");
+        let (_, viewer, _) = enrage_areas();
+        let [_, content, _] =
+            crate::enrage_viewer::parts(&app.enrage.as_ref().unwrap().viewer, viewer);
+        let boxed = interact::session_input_box(content, &app.interact, "programador-1");
+        assert_eq!(boxed.height, 4, "two text rows plus the border");
+        let text = draw_text(&app);
+        assert!(text.contains("Mensaje") && text.contains('y'));
+    }
+
+    #[test]
+    fn click_on_second_row_of_multiline_enrage_input_places_the_cursor_there() {
+        let (mut app, _fx) = enrage_typing_orchestrator("click-multi");
+        app.interact.input.set("uno\ndos");
+        let (_, _, panel) = enrage_areas();
+        let text = orchestrator::panel_input_text(panel, &app.interact);
+        assert_eq!(text.height, 2);
+        // The text must have been drawn once so the click uses its scroll.
+        let _ = draw_text(&app);
+        left_click(&mut app, text.x + 1, text.y + 1);
+        assert!(app.interact.typing);
+        assert_eq!(app.interact.input.cursor(), 5, "second row, one column in");
+    }
+
+    #[test]
+    fn page_keys_scroll_the_orchestrator_and_session_transcripts_while_typing() {
+        let (mut app, _fx) = enrage_typing_orchestrator("pages-orch");
+        let orch = app.interact.orchestrator_id().unwrap();
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(
+            app.interact.transcript_offset(&orch),
+            usize::from(PAGE_LINES)
+        );
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.interact.transcript_offset(&orch), 0);
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(
+            app.interact.transcript_offset(&orch),
+            0,
+            "never below the tail"
+        );
+
+        app.interact.start_typing(Some("programador-1".into()));
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(
+            app.interact.transcript_offset("programador-1"),
+            usize::from(PAGE_LINES)
+        );
+        assert_eq!(
+            app.interact.transcript_offset(&orch),
+            0,
+            "orchestrator untouched"
+        );
+    }
+
+    #[test]
+    fn wheel_over_session_transcript_scrolls_it_not_the_reasoning() {
+        let (mut app, _fx) = enrage_app_with(
+            "wheel-session",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Programador],
+        );
+        app.enrage.as_mut().unwrap().open_instance("programador-1");
+        let (columns, _) = ui::layout(wheel_screen());
+        let chat = app.enrage_chat_at(columns, ratatui::layout::Position::new(0, 0));
+        assert!(chat.is_none());
+        let (_, viewer, _) = enrage_areas();
+        let [_, content, _] =
+            crate::enrage_viewer::parts(&app.enrage.as_ref().unwrap().viewer, viewer);
+        let chat_area = interact::session_chat_area(content, &app.interact, "programador-1");
+        turn(&mut app, true, chat_area.x + 1, chat_area.y + 1);
+        assert_eq!(
+            app.interact.transcript_offset("programador-1"),
+            usize::from(WHEEL_LINES)
+        );
+    }
+
+    #[test]
+    fn enrage_menus_render_for_slash_and_at() {
+        let home = temp_store_root("menus-render-home");
+        write_deploy_skill(&home, ".claude/skills");
+        let (mut app, _fx) = enrage_typing_orchestrator("menus-render");
+        app.skills = crate::skills::SkillCache::with_home(Some(home.clone()));
+        type_str(&mut app, "/dep");
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Interact).is_some_and(|m| !m.loading)
+        });
+        let text = draw_text(&app);
+        assert!(
+            text.contains("Skills") && text.contains("/deploy"),
+            "slash menu"
+        );
+        app.interact.input.clear();
+        type_str(&mut app, "@REA");
+        assert_eq!(
+            app.menu_view(MenuField::Interact).map(|m| m.title),
+            Some("Archivos")
+        );
+        assert!(draw_text(&app).contains("Archivos"), "file menu is drawn");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[test]
     fn poll_harness_without_watch_is_noop() {
         let mut app = App::with_store_root(temp_store_root("poll"));
@@ -4507,7 +4737,7 @@ mod tests {
     fn click_on_a_block_row_of_the_orchestrator_panel_toggles_it() {
         let (mut app, _fx, _id, key) = enrage_with_orchestrator_tool("block-click");
         let (_, _, panel) = enrage_areas();
-        let [chat, _] = orchestrator::panel_parts(panel);
+        let [chat, _] = orchestrator::panel_parts(panel, &app.interact);
         let layout = app
             .interact
             .panel_layout(usize::from(chat.width), Path::new("."));

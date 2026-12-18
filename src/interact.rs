@@ -5,7 +5,7 @@
 //! by instance id and the per-instance session views. Selection itself lives
 //! in the Enrage role panels (`EnrageState::selected_instance_id`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -17,19 +17,20 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph};
 use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinHandle;
 
 use crate::agent::adapter::{AgentAdapter, EventStream, TURN_BUSY};
 use crate::agent::event::AgentEvent;
-use crate::app::{ChatMessage, Role as ChatRole};
+use crate::app::{ChatMessage, PAGE_LINES, Role as ChatRole};
 use crate::blocks::{self, Block, BlockState, ChatLayout, HitTarget, LayoutInput, ThumbSlot};
 use crate::chat_filter;
 use crate::config::{AppConfig, ChatConfig, LaunchOverride};
 use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
 use crate::icons::Icon;
+use crate::input_box;
 use crate::live::{self, RealFactory};
 use crate::orchestrator::{self, OrchState};
 use crate::panels::agents::AgentInfo;
@@ -226,6 +227,9 @@ pub struct Interact {
     pub blocks: BlockState,
     /// Size of the orchestrator panel's chat area at the last render (feature 051).
     pub orch_view: Cell<(u16, u16)>,
+    /// Rows each agent session transcript is scrolled up from its tail (the
+    /// orchestrator uses `orch_scroll`), as in the normal chat (feature 068).
+    session_scroll: RefCell<HashMap<String, usize>>,
     /// Look of every chat, from Ajustes > Chat (feature 067).
     pub chat_cfg: ChatConfig,
     /// Stitch thumbnails of the Enrage chats painted this frame, drawn by the
@@ -256,6 +260,7 @@ impl Interact {
             orch_scroll: Cell::new(0),
             blocks: BlockState::default(),
             orch_view: Cell::new((0, 0)),
+            session_scroll: RefCell::new(HashMap::new()),
             chat_cfg: ChatConfig::default(),
             thumb_draws: std::cell::RefCell::new(Vec::new()),
         }
@@ -352,6 +357,63 @@ impl Interact {
             .borrow_mut()
             .extend(thumb_rects(&layout.thumbs, area, top));
         render_chat(frame, area, layout.lines, from_bottom)
+    }
+
+    /// Rows the transcript of `id` is scrolled up from its tail.
+    pub fn transcript_offset(&self, id: &str) -> usize {
+        if self.is_orchestrator_chat(id) {
+            return self.orch_scroll.get();
+        }
+        self.session_scroll.borrow().get(id).copied().unwrap_or(0)
+    }
+
+    /// The orchestrator panel's transcript (also when there is no orchestrator
+    /// yet: `id` empty), which keeps its own offset.
+    fn is_orchestrator_chat(&self, id: &str) -> bool {
+        match self.orchestrator_id() {
+            Some(orch) => orch == id,
+            None => id.is_empty(),
+        }
+    }
+
+    /// Stores the (clamped) scroll of the transcript of `id`.
+    pub fn set_transcript_offset(&self, id: &str, offset: usize) {
+        if self.is_orchestrator_chat(id) {
+            self.orch_scroll.set(offset);
+        } else {
+            self.session_scroll
+                .borrow_mut()
+                .insert(id.to_string(), offset);
+        }
+    }
+
+    /// Scrolls the transcript of `id` towards older rows (`up`) or the newest;
+    /// never below the tail. The render clamps the upper end.
+    pub fn scroll_transcript(&self, id: &str, up: bool, lines: usize) {
+        let offset = self.transcript_offset(id);
+        self.set_transcript_offset(
+            id,
+            if up {
+                offset.saturating_add(lines)
+            } else {
+                offset.saturating_sub(lines)
+            },
+        );
+    }
+
+    /// Text rows of the message box of chat `id` drawn in a column `width` wide:
+    /// the typed text when typing to `id`, else the one row of the placeholder.
+    pub fn input_rows(&self, id: &str, width: u16) -> usize {
+        if self.typing && self.typing_target() == Some(id) {
+            self.input.rows(input_box::text_width(width)).len()
+        } else {
+            1
+        }
+    }
+
+    /// The typed text when it goes to `id` (None while idle: placeholder only).
+    pub fn input_for(&self, id: &str) -> Option<&TextInput> {
+        (self.typing && self.typing_target() == Some(id)).then_some(&self.input)
     }
 
     /// Instance that receives the line being typed.
@@ -736,6 +798,10 @@ impl Interact {
         if self.typing {
             return self.typing_key(key, selected, enrage);
         }
+        if let (KeyCode::PageUp | KeyCode::PageDown, Some(id)) = (key.code, selected.as_deref()) {
+            self.scroll_transcript(id, key.code == KeyCode::PageUp, usize::from(PAGE_LINES));
+            return KeyOutcome::done();
+        }
         if ctrl {
             return match key.code {
                 KeyCode::Left => {
@@ -872,7 +938,24 @@ impl Interact {
             KeyCode::End => self.input.end(),
             KeyCode::Up => self.input.up(),
             KeyCode::Down => self.input.down(),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                if let Some(id) = selected.as_deref() {
+                    self.scroll_transcript(
+                        id,
+                        key.code == KeyCode::PageUp,
+                        usize::from(PAGE_LINES),
+                    );
+                }
+            }
             KeyCode::Char(c) if !word || is_text_key(&key).is_some() => self.input.insert(c),
+            // Same keys as the normal chat: Shift or Alt with Enter adds a line.
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.input.insert('\n')
+            }
             KeyCode::Enter if !self.input.as_str().trim().is_empty() => {
                 let Some(id) = selected else {
                     self.typing = false;
@@ -929,7 +1012,10 @@ pub fn key_hints(interact: &Interact, selected: bool) -> String {
     if interact.prompt.is_some() {
         " Tab campo   Izq/Der cambiar   Enter crear   Esc cancelar".to_string()
     } else if interact.typing {
-        " Enter enviar   Esc dejar de escribir   Ctrl+X cerrar".to_string()
+        format!(
+            " {}   Esc dejar de escribir   Ctrl+X cerrar",
+            input_box::KEY_HINTS
+        )
     } else if selected {
         " Enter escribir   o orquestador   [ ] ciclar   n nueva   Esc/Ctrl+X cerrar   r reanudar   x eliminar   a asignar"
             .to_string()
@@ -946,27 +1032,28 @@ pub fn split_main(main: Rect) -> (Rect, Rect) {
     (left, right)
 }
 
-/// Detail, transcript and message box of a session view drawn in `area`.
-/// Shared by `render_session` and the mouse hit test.
-pub(crate) fn session_areas(area: Rect) -> [Rect; 3] {
+/// Detail, transcript and message box of a session view of `id` drawn in
+/// `area`. Shared by `render_session` and the mouse hit test. The message box
+/// grows with the text typed to `id`, as in the normal chat (feature 068).
+pub(crate) fn session_areas(area: Rect, it: &Interact, id: &str) -> [Rect; 3] {
+    let rows = it.input_rows(id, area.width);
     Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(8),
-        Constraint::Length(3),
+        Constraint::Length(input_box::height(&it.chat_cfg, rows)),
     ])
     .areas(area)
 }
 
-/// Message box (border included) of a session view drawn in `area`.
-pub(crate) fn session_input_box(area: Rect) -> Rect {
-    let [_, _, input_area] = session_areas(area);
+/// Message box (border included) of the session view of `id` drawn in `area`.
+pub(crate) fn session_input_box(area: Rect, it: &Interact, id: &str) -> Rect {
+    let [_, _, input_area] = session_areas(area, it, id);
     input_area
 }
 
-/// Text box inside the message box of a session view drawn in `area`.
-pub(crate) fn session_input_text(area: Rect) -> Rect {
-    let [_, _, input_area] = session_areas(area);
-    theme::panel_block(Line::default(), false).inner(input_area)
+/// Text box inside the message box of the session view of `id` in `area`.
+pub(crate) fn session_input_text(area: Rect, it: &Interact, id: &str) -> Rect {
+    input_box::text_area(&it.chat_cfg, session_input_box(area, it, id))
 }
 
 /// Session view of instance `id`: agent detail on top, transcript and input below.
@@ -978,7 +1065,7 @@ pub fn render_session(
     id: &str,
     cwd: &std::path::Path,
 ) {
-    let [top, chat_area, input_area] = session_areas(area);
+    let [top, chat_area, input_area] = session_areas(area, interact, id);
     if let Some(view) = interact.details.get(id) {
         detail::render(frame, top, view);
     }
@@ -992,26 +1079,22 @@ pub fn render_session(
     let inner = block.inner(chat_area);
     frame.render_widget(block, chat_area);
     let layout = interact.transcript_layout(id, inner.width as usize, cwd);
-    interact.paint_layout(frame, inner, layout, 0);
+    let used = interact.paint_layout(frame, inner, layout, interact.transcript_offset(id));
+    interact.set_transcript_offset(id, used);
 
-    let block = theme::panel_block(
-        theme::panel_title(Icon::Prompt, "Mensaje", None, interact.typing),
-        interact.typing,
+    input_box::render(
+        frame,
+        input_area,
+        &interact.chat_cfg,
+        interact.input_for(id),
+        "Enter para escribir",
+        interact.input_for(id).is_some(),
     );
-    let inner = block.inner(input_area);
-    frame.render_widget(block, input_area);
-    if interact.typing {
-        interact
-            .input
-            .render(frame, inner, Style::new().fg(theme::TEXT), true);
-    } else {
-        render_input(frame, inner, "Enter para escribir".to_string());
-    }
 }
 
-/// Chat area inside a session view drawn in `area` (same rect `render_session` paints).
-pub(crate) fn session_chat_area(area: Rect) -> Rect {
-    let [_, chat_area, _] = session_areas(area);
+/// Chat area inside the session view of `id` drawn in `area` (same rect `render_session` paints).
+pub(crate) fn session_chat_area(area: Rect, it: &Interact, id: &str) -> Rect {
+    let [_, chat_area, _] = session_areas(area, it, id);
     theme::panel_block(Line::default(), false).inner(chat_area)
 }
 
@@ -1111,16 +1194,6 @@ pub(crate) fn thumb_rects(thumbs: &[ThumbSlot], area: Rect, top: usize) -> Vec<(
             (rect, slot.reference.clone())
         })
         .collect()
-}
-
-/// Input line: wraps, and keeps the tail (the cursor) visible when it is longer
-/// than `area`.
-pub fn render_input(frame: &mut Frame, area: Rect, text: String) {
-    let paragraph =
-        Paragraph::new(Line::styled(text, Style::new().fg(theme::TEXT))).wrap(Wrap { trim: false });
-    let rows = paragraph.line_count(area.width);
-    let overflow = u16::try_from(rows.saturating_sub(area.height as usize)).unwrap_or(u16::MAX);
-    frame.render_widget(paragraph.scroll((overflow, 0)), area);
 }
 
 /// Overlay of the spawn prompt.

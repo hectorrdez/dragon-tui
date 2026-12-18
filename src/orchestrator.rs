@@ -10,10 +10,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -23,7 +21,8 @@ use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
 use crate::harness::FeatureInfo;
 use crate::icons::Icon;
-use crate::interact::{self, Interact};
+use crate::input_box;
+use crate::interact::Interact;
 use crate::pipeline::{Stage, stage_of};
 use crate::roles::pool::RolePool;
 use crate::roles::{Role, RoleInstance};
@@ -694,44 +693,39 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool,
         title.spans.push(theme::yolo_badge());
     }
     frame.render_widget(theme::panel_block(title, focused), area);
-    let [chat_area, input_area] = panel_parts(area);
+    let [chat_area, input_area] = panel_parts(area, it);
 
     let layout = it.panel_layout(chat_area.width as usize, cwd);
     it.orch_view.set((chat_area.width, chat_area.height));
     // Keeps the clamped offset, so the next wheel step starts from what is shown.
     it.orch_scroll
         .set(it.paint_layout(frame, chat_area, layout, it.orch_scroll.get()));
-    let typing_here = it.typing && id.as_deref().is_some_and(|i| it.typing_target() == Some(i));
-    if typing_here {
-        let [prefix, text_area] = typing_row(input_area);
-        frame.render_widget(Paragraph::new("> "), prefix);
-        it.input
-            .render(frame, text_area, Style::new().fg(theme::TEXT), true);
-    } else {
-        interact::render_input(
-            frame,
-            input_area,
-            "o para escribir al orquestador".to_string(),
-        );
-    }
+    let typing = id.as_deref().and_then(|i| it.input_for(i));
+    input_box::render(
+        frame,
+        input_area,
+        &it.chat_cfg,
+        typing,
+        "o para escribir al orquestador",
+        typing.is_some(),
+    );
 }
 
-/// Transcript and input row of the orchestrator panel drawn in `area`. Shared by
-/// `render_panel` and the mouse hit test.
-pub(crate) fn panel_parts(area: Rect) -> [Rect; 2] {
+/// Transcript and message box of the orchestrator panel drawn in `area`. The
+/// box grows with the text typed to the orchestrator, as in the normal chat
+/// (feature 068). Shared by `render_panel` and the mouse hit test.
+pub(crate) fn panel_parts(area: Rect, it: &Interact) -> [Rect; 2] {
     let inner = theme::panel_block(Line::default(), false).inner(area);
-    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner)
+    let rows = it
+        .orchestrator_id()
+        .map_or(1, |id| it.input_rows(&id, inner.width));
+    input_box::split(inner, &it.chat_cfg, rows)
 }
 
-/// Prefix "> " and text box of the typing row `input_area`.
-fn typing_row(input_area: Rect) -> [Rect; 2] {
-    Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(input_area)
-}
-
-/// Text box of the orchestrator's typing row in the panel drawn in `area`.
-pub(crate) fn panel_input_text(area: Rect) -> Rect {
-    let [_, input_area] = panel_parts(area);
-    typing_row(input_area)[1]
+/// Text box of the orchestrator's message box in the panel drawn in `area`.
+pub(crate) fn panel_input_text(area: Rect, it: &Interact) -> Rect {
+    let [_, input_area] = panel_parts(area, it);
+    input_box::text_area(&it.chat_cfg, input_area)
 }
 
 #[cfg(test)]
@@ -1535,8 +1529,8 @@ mod tests {
             },
         ];
         // Same component; the orchestrator only adds the noise filter.
-        let plain = interact::chat_messages(&chat, false);
-        let filtered = interact::chat_messages(&chat, true);
+        let plain = crate::interact::chat_messages(&chat, false);
+        let filtered = crate::interact::chat_messages(&chat, true);
         assert_eq!(
             panel_rows(&plain, 40),
             panel_rows(&filtered, 40),

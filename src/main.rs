@@ -13,6 +13,7 @@ mod enrage_viewer;
 mod files;
 mod harness;
 mod icons;
+mod input_box;
 mod interact;
 mod live;
 mod markdown;
