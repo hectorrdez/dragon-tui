@@ -33,14 +33,22 @@ pub fn height(cfg: &ChatConfig, text_rows: usize) -> u16 {
     }
 }
 
-/// Splits `inner` (the inside of a chat panel) into the messages above and the
-/// input below, which grows with its `text_rows` up to the configured maximum.
-pub fn split(inner: Rect, cfg: &ChatConfig, text_rows: usize) -> [Rect; 2] {
+/// Splits `inner` (the inside of a chat panel) into the messages above, the
+/// queue panel (`queue_rows` tall, 0 = none; feature 072) and the input below,
+/// which grows with its `text_rows` up to the configured maximum.
+pub fn split(inner: Rect, cfg: &ChatConfig, text_rows: usize, queue_rows: u16) -> [Rect; 3] {
     Layout::vertical([
         Constraint::Min(0),
+        Constraint::Length(queue_rows),
         Constraint::Length(height(cfg, text_rows)),
     ])
     .areas(inner)
+}
+
+/// Rows the queue panel may take in `inner` once the input of `text_rows` rows
+/// is placed (what `queue_panel::height` receives as `avail`).
+pub fn queue_room(inner: Rect, cfg: &ChatConfig, text_rows: usize) -> u16 {
+    inner.height.saturating_sub(height(cfg, text_rows))
 }
 
 /// Area of the text inside the input `area` (what the cursor and mouse use).

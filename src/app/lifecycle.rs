@@ -209,6 +209,7 @@ impl App {
                 match action {
                     ConfirmAction::DeleteConversation(id) => self.delete_conversation(&id),
                     ConfirmAction::DeleteAgent(id) => self.delete_agent(&id),
+                    ConfirmAction::ClearQueue(id) => self.clear_queue_confirmed(&id),
                 }
             }
         }

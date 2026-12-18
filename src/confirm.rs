@@ -20,6 +20,8 @@ pub const KEY_HINTS: &str = " s Si   n No   Izq/Der elegir   Enter confirmar   E
 pub enum ConfirmAction {
     DeleteConversation(String),
     DeleteAgent(String),
+    /// Empties the message queue of that chat (feature 072).
+    ClearQueue(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

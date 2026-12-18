@@ -104,6 +104,8 @@ pub enum Field {
     ChatQueueMax,
     /// Chat row only: queued messages leave by themselves or by key.
     ChatQueueSend,
+    /// Chat row only: when the queue panel shows (feature 072).
+    ChatQueuePanel,
 }
 
 /// Model choice that opens the text input of the orchestrator model.
@@ -130,6 +132,7 @@ const CHAT_GROUPS: [(&str, &[Field]); 4] = [
             Field::ChatQueueMode,
             Field::ChatQueueMax,
             Field::ChatQueueSend,
+            Field::ChatQueuePanel,
         ],
     ),
     (
@@ -144,7 +147,7 @@ const CHAT_GROUPS: [(&str, &[Field]); 4] = [
         ],
     ),
 ];
-const CHAT_FIELDS: [Field; 14] = [
+const CHAT_FIELDS: [Field; 15] = [
     Field::ChatHeaders,
     Field::ChatDensity,
     Field::ChatSystem,
@@ -153,6 +156,7 @@ const CHAT_FIELDS: [Field; 14] = [
     Field::ChatQueueMode,
     Field::ChatQueueMax,
     Field::ChatQueueSend,
+    Field::ChatQueuePanel,
     Field::ChatSeparator,
     Field::ChatCodeFrames,
     Field::ChatThinking,
@@ -315,6 +319,7 @@ impl SettingsScreen {
                     | Field::ChatQueueMode
                     | Field::ChatQueueMax
                     | Field::ChatQueueSend
+                    | Field::ChatQueuePanel
             )
     }
 
@@ -383,6 +388,10 @@ impl SettingsScreen {
             }
             Field::ChatQueueSend => {
                 self.config.chat.queue_send = self.config.chat.queue_send.step(step);
+                self.save();
+            }
+            Field::ChatQueuePanel => {
+                self.config.chat.queue_panel = self.config.chat.queue_panel.step(step);
                 self.save();
             }
             Field::Args => {}
@@ -546,7 +555,8 @@ impl SettingsScreen {
             | Field::ChatFooter
             | Field::ChatQueueMode
             | Field::ChatQueueMax
-            | Field::ChatQueueSend => self.step(1),
+            | Field::ChatQueueSend
+            | Field::ChatQueuePanel => self.step(1),
             Field::Args => {
                 let current = if self.on_orchestrator() {
                     self.orch().extra_args
@@ -1023,6 +1033,10 @@ fn chat_value(screen: &SettingsScreen, field: Field) -> (&'static str, String) {
         Field::ChatQueueSend => (
             "Envio de cola:  ",
             format!("< {} >", chat.queue_send.label()),
+        ),
+        Field::ChatQueuePanel => (
+            "Panel de cola:  ",
+            format!("< {} >", chat.queue_panel.label()),
         ),
         _ => ("", String::new()),
     }
@@ -1877,6 +1891,7 @@ mod tests {
             Field::ChatQueueMode,
             Field::ChatQueueMax,
             Field::ChatQueueSend,
+            Field::ChatQueuePanel,
         ] {
             screen.toggle_field();
             assert_eq!(screen.field, field);
@@ -1908,6 +1923,7 @@ mod tests {
         assert_eq!(saved.queue_mode, crate::queue::QueueMode::Direct);
         assert_eq!(saved.queue_max, 20);
         assert_eq!(saved.queue_send, crate::queue::QueueSend::Manual);
+        assert_eq!(saved.queue_panel, crate::queue::QueuePanel::Hidden);
         screen.toggle_field();
         assert_eq!(screen.field, Field::ChatHeaders, "tab wraps");
         assert_eq!(saved.input_style, crate::config::InputStyle::Line);

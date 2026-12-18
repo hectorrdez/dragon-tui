@@ -78,6 +78,35 @@ impl QueueSend {
     }
 }
 
+/// When the queue panel shows above the input (Ajustes > Chat, feature 072).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuePanel {
+    /// Always there, empty or not.
+    Always,
+    /// Only while something waits.
+    #[default]
+    OnlyWithQueue,
+    /// Never drawn (the keys and the status bar still work).
+    Hidden,
+}
+
+impl QueuePanel {
+    pub fn step(self, step: isize) -> Self {
+        let all = [Self::Always, Self::OnlyWithQueue, Self::Hidden];
+        let at = all.iter().position(|v| *v == self).unwrap_or(0) as isize;
+        all[(at + step).rem_euclid(all.len() as isize) as usize]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Always => "siempre",
+            Self::OnlyWithQueue => "solo con cola",
+            Self::Hidden => "oculto",
+        }
+    }
+}
+
 /// `max` snapped to the nearest selectable cap (a hand-edited file may hold any).
 pub fn snap_max(max: u8) -> u8 {
     MAX_CHOICES

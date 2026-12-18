@@ -269,6 +269,8 @@ pub struct ChatConfig {
     /// Most messages a queue holds: 5, 10 or 20.
     pub queue_max: u8,
     pub queue_send: crate::queue::QueueSend,
+    /// When the queue panel shows above the input (feature 072).
+    pub queue_panel: crate::queue::QueuePanel,
 }
 
 impl Default for ChatConfig {
@@ -288,6 +290,7 @@ impl Default for ChatConfig {
             queue_mode: crate::queue::QueueMode::default(),
             queue_max: crate::queue::DEFAULT_MAX as u8,
             queue_send: crate::queue::QueueSend::default(),
+            queue_panel: crate::queue::QueuePanel::default(),
         }
     }
 }
@@ -840,6 +843,7 @@ mod tests {
                 queue_mode: crate::queue::QueueMode::Direct,
                 queue_max: 20,
                 queue_send: crate::queue::QueueSend::Manual,
+                queue_panel: crate::queue::QueuePanel::Hidden,
             },
             ..AppConfig::default()
         };

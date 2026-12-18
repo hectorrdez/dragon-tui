@@ -694,6 +694,12 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool,
     }
     frame.render_widget(theme::panel_block(title, focused), area);
     let [chat_area, input_area] = panel_parts(area, it);
+    crate::interact::render_queue(
+        frame,
+        panel_queue(area, it),
+        it,
+        id.as_deref().unwrap_or(""),
+    );
 
     let layout = it.panel_layout(chat_area.width as usize, cwd);
     it.orch_view.set((chat_area.width, chat_area.height));
@@ -715,11 +721,27 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool,
 /// box grows with the text typed to the orchestrator, as in the normal chat
 /// (feature 068). Shared by `render_panel` and the mouse hit test.
 pub(crate) fn panel_parts(area: Rect, it: &Interact) -> [Rect; 2] {
+    let [chat, _, input] = panel_split(area, it);
+    [chat, input]
+}
+
+/// Queue panel of the orchestrator chat in the panel drawn in `area` (empty
+/// when hidden, feature 072).
+pub(crate) fn panel_queue(area: Rect, it: &Interact) -> Rect {
+    panel_split(area, it)[1]
+}
+
+fn panel_split(area: Rect, it: &Interact) -> [Rect; 3] {
     let inner = theme::panel_block(Line::default(), false).inner(area);
-    let rows = it
-        .orchestrator_id()
-        .map_or(1, |id| it.input_rows(&id, inner.width));
-    input_box::split(inner, &it.chat_cfg, rows)
+    let id = it.orchestrator_id();
+    let rows = id.as_deref().map_or(1, |id| it.input_rows(id, inner.width));
+    let avail = input_box::queue_room(inner, &it.chat_cfg, rows);
+    input_box::split(
+        inner,
+        &it.chat_cfg,
+        rows,
+        it.queue_rows(id.as_deref(), avail),
+    )
 }
 
 /// Text box of the orchestrator's message box in the panel drawn in `area`.

@@ -37,6 +37,7 @@ use crate::panels::agents::AgentInfo;
 use crate::panels::detail::{self, AgentDetail};
 use crate::panels::roles::label;
 use crate::queue::{self, QueueItem, QueueMode, QueueSet, UserLine};
+use crate::queue_panel::{self, EditEnd, Global, QueueHost, QueueUi};
 use crate::roles::Role;
 use crate::roles::pool::{AdapterFactory, RolePool};
 use crate::session::store::SessionMeta;
@@ -180,13 +181,33 @@ impl UserLine for ChatLine {
 pub struct KeyOutcome {
     pub consumed: bool,
     pub notice: Option<String>,
+    /// Modal the app must open (emptying a queue, feature 072).
+    pub confirm: Option<crate::confirm::ConfirmModal>,
+}
+
+impl QueueHost for Interact {
+    fn queue_items(&self, id: &str) -> Vec<QueueItem> {
+        Interact::queue_items(self, id)
+    }
+    fn queue_edit(&mut self, id: &str, item: u64, text: &str) -> bool {
+        Interact::queue_edit(self, id, item, text)
+    }
+    fn queue_remove(&mut self, id: &str, item: u64) -> bool {
+        Interact::queue_remove(self, id, item)
+    }
+    fn queue_move(&mut self, id: &str, item: u64, delta: isize) -> bool {
+        Interact::queue_move(self, id, item, delta)
+    }
+    fn queue_send_now(&mut self, id: &str, item: u64) -> Result<(), String> {
+        Interact::queue_send_now(self, id, item)
+    }
 }
 
 impl KeyOutcome {
     fn done() -> Self {
         Self {
             consumed: true,
-            notice: None,
+            ..Self::default()
         }
     }
 
@@ -194,6 +215,7 @@ impl KeyOutcome {
         Self {
             consumed: true,
             notice: Some(msg.into()),
+            ..Self::default()
         }
     }
 
@@ -216,6 +238,8 @@ pub struct Interact {
     /// Messages waiting for the running turn of an instance to end (features
     /// 060 and 071; the same `MessageQueue` as the normal chat).
     queues: QueueSet,
+    /// Selection and edit state of the queue panel of each chat (feature 072).
+    pub queue_uis: HashMap<String, QueueUi>,
     pub details: HashMap<String, AgentDetail>,
     pub chats: HashMap<String, Vec<ChatLine>>,
     pub input: TextInput,
@@ -260,6 +284,7 @@ impl Interact {
             forwards: HashMap::new(),
             stopped: HashSet::new(),
             queues: QueueSet::default(),
+            queue_uis: HashMap::new(),
             details: HashMap::new(),
             chats: HashMap::new(),
             input: TextInput::new(),
@@ -711,7 +736,6 @@ impl Interact {
     }
 
     /// Queued messages of `id`, for the management UI (feature 072).
-    #[allow(dead_code)] // API for feature 072
     pub fn queue_items(&self, id: &str) -> Vec<QueueItem> {
         self.queues
             .get(id)
@@ -719,7 +743,6 @@ impl Interact {
     }
 
     /// Replaces the text of a waiting message, also in the chat.
-    #[allow(dead_code)] // API for feature 072
     pub fn queue_edit(&mut self, id: &str, item: u64, text: &str) -> bool {
         let Some(old) = self.queues.get(id).and_then(|q| q.get(item)).cloned() else {
             return false;
@@ -738,7 +761,6 @@ impl Interact {
     }
 
     /// Removes a waiting message from the queue and the chat.
-    #[allow(dead_code)] // API for feature 072
     pub fn queue_remove(&mut self, id: &str, item: u64) -> bool {
         let Some(removed) = self.queues.get_mut(id).and_then(|q| q.remove(item)) else {
             return false;
@@ -751,7 +773,6 @@ impl Interact {
     }
 
     /// Moves a waiting message `delta` places (negative = earlier).
-    #[allow(dead_code)] // API for feature 072
     pub fn queue_move(&mut self, id: &str, item: u64, delta: isize) -> bool {
         self.queues
             .get_mut(id)
@@ -759,7 +780,6 @@ impl Interact {
     }
 
     /// Drops every waiting message of `id`; returns how many.
-    #[allow(dead_code)] // API for feature 072
     pub fn queue_clear(&mut self, id: &str) -> usize {
         let gone = self
             .queues
@@ -775,7 +795,6 @@ impl Interact {
 
     /// Releases a waiting message now, even in manual mode and ahead of the
     /// others. It leaves as soon as the adapter accepts it.
-    #[allow(dead_code)] // API for feature 072
     pub fn queue_send_now(&mut self, id: &str, item: u64) -> Result<(), String> {
         if !self.queues.get_mut(id).is_some_and(|q| q.send_now(item)) {
             return Err(format!("{id}: el mensaje ya no esta en la cola"));
@@ -784,6 +803,124 @@ impl Interact {
             Some((_, err)) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// True when `id` is an instance whose queue lives here (a session bound as
+    /// orchestrator keeps its queue in the normal chat).
+    pub fn queue_hosted(&self, id: &str) -> bool {
+        self.pool.get(id).is_some()
+    }
+
+    /// Messages of `id` the queue panel lists.
+    pub fn queue_view(&self, id: &str) -> Vec<QueueItem> {
+        if self.queue_hosted(id) {
+            queue_panel::visible(self.queue_items(id))
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Rows the queue panel of `id` takes when `avail` rows are free.
+    pub fn queue_rows(&self, id: Option<&str>, avail: u16) -> u16 {
+        match id {
+            Some(id) if self.queue_hosted(id) => {
+                queue_panel::height(&self.chat_cfg, self.queue_view(id).len(), avail)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Runs `f` on the panel state of `id` and on `self` (the host).
+    fn with_queue_ui<R>(&mut self, id: &str, f: impl FnOnce(&mut QueueUi, &mut Self) -> R) -> R {
+        let mut ui = self.queue_uis.remove(id).unwrap_or_default();
+        let out = f(&mut ui, self);
+        self.queue_uis.insert(id.to_string(), ui);
+        out
+    }
+
+    /// True while the queue panel of `id` has the keys.
+    pub fn queue_focused(&self, id: &str) -> bool {
+        self.queue_uis.get(id).is_some_and(|ui| ui.focused)
+    }
+
+    /// Turns a panel result into what the input and the app must do.
+    fn queue_result(&mut self, id: &str, out: queue_panel::Outcome) -> KeyOutcome {
+        use queue_panel::Outcome;
+        match out {
+            Outcome::Done => KeyOutcome::done(),
+            Outcome::Notice(msg) => KeyOutcome::notice(msg),
+            Outcome::Edit { text, .. } => {
+                self.input.set(&text);
+                KeyOutcome::done()
+            }
+            Outcome::ConfirmClear(count) => KeyOutcome {
+                consumed: true,
+                confirm: Some(crate::confirm::ConfirmModal::new(
+                    crate::confirm::ConfirmAction::ClearQueue(id.to_string()),
+                    "Vaciar cola",
+                    &format!("Se borran {count} mensajes en espera. Seguro?"),
+                )),
+                ..KeyOutcome::default()
+            },
+        }
+    }
+
+    /// Queue keys while typing to `id`: the focused panel takes every key; Alt+Q
+    /// and Alt+N and Esc work from the input. Default outcome = not a queue key.
+    fn queue_key(&mut self, id: &str, key: KeyEvent) -> KeyOutcome {
+        if !self.queue_hosted(id) {
+            return KeyOutcome::default();
+        }
+        if self.queue_focused(id) {
+            let out = self.with_queue_ui(id, |ui, host| ui.key(host, id, key));
+            return self.queue_result(id, out);
+        }
+        match queue_panel::global_key(&key) {
+            Some(Global::Focus) => {
+                let out = self.with_queue_ui(id, |ui, host| ui.focus(host, id));
+                return self.queue_result(id, out);
+            }
+            Some(Global::SendNext) => {
+                let out = self.with_queue_ui(id, |ui, host| ui.send_next(host, id));
+                return self.queue_result(id, out);
+            }
+            None => {}
+        }
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            if self.with_queue_ui(id, |ui, _| ui.cancel_edit()) {
+                self.input.clear();
+                return KeyOutcome::done();
+            }
+            if self.input.is_empty()
+                && let Some(text) = self.with_queue_ui(id, |ui, host| ui.pull_back(host, id))
+            {
+                self.input.set(&text);
+                return KeyOutcome::done();
+            }
+        }
+        KeyOutcome::default()
+    }
+
+    /// Selects row `index` of the panel of `id` (a click). A double click loads
+    /// the message into the input. Starts typing to `id` so the keys follow.
+    pub fn queue_click(&mut self, id: &str, index: usize) -> KeyOutcome {
+        let items = self.queue_view(id);
+        let double = self.with_queue_ui(id, |ui, _| {
+            ui.click(&items, index, std::time::Instant::now())
+        });
+        self.start_typing(Some(id.to_string()));
+        if !double {
+            return KeyOutcome::done();
+        }
+        let out = self.with_queue_ui(id, |ui, host| ui.edit_selected(host, id));
+        self.queue_result(id, out)
+    }
+
+    /// Empties the queue of `id` after the user confirmed.
+    pub fn queue_clear_confirmed(&mut self, id: &str) -> usize {
+        let gone = self.queue_clear(id);
+        self.with_queue_ui(id, |ui, _| ui.focused = false);
+        gone
     }
 
     /// Forgets the queue of `id` and the "en cola" lines it left in the chat.
@@ -1130,6 +1267,12 @@ impl Interact {
         enrage: &mut EnrageState,
     ) -> KeyOutcome {
         let selected = self.typing_for.clone().or(selected);
+        if let Some(id) = selected.as_deref() {
+            let out = self.queue_key(id, key);
+            if out.consumed {
+                return out;
+            }
+        }
         let word = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -1175,6 +1318,12 @@ impl Interact {
                     self.typing = false;
                     return KeyOutcome::notice("sin instancia seleccionada");
                 };
+                let edited = self.input.as_str().to_string();
+                let end = self.with_queue_ui(&id, |ui, host| ui.finish_edit(host, &id, &edited));
+                if end == EditEnd::Saved {
+                    self.input.clear();
+                    return KeyOutcome::done();
+                }
                 let text = self.input.take();
                 return KeyOutcome::from(self.send(&id, text.trim_end()));
             }
@@ -1250,11 +1399,21 @@ pub fn split_main(main: Rect) -> (Rect, Rect) {
 /// `area`. Shared by `render_session` and the mouse hit test. The message box
 /// grows with the text typed to `id`, as in the normal chat (feature 068).
 pub(crate) fn session_areas(area: Rect, it: &Interact, id: &str) -> [Rect; 3] {
+    let [top, chat, _, input] = session_parts(area, it, id);
+    [top, chat, input]
+}
+
+/// Detail, transcript, queue panel (zero rows when hidden) and message box.
+fn session_parts(area: Rect, it: &Interact, id: &str) -> [Rect; 4] {
+    const CHAT_ROWS: u16 = 8;
     let rows = it.input_rows(id, area.width);
+    let input = input_box::height(&it.chat_cfg, rows);
+    let avail = area.height.saturating_sub(CHAT_ROWS + input);
     Layout::vertical([
         Constraint::Fill(1),
-        Constraint::Length(8),
-        Constraint::Length(input_box::height(&it.chat_cfg, rows)),
+        Constraint::Length(CHAT_ROWS),
+        Constraint::Length(it.queue_rows(Some(id), avail)),
+        Constraint::Length(input),
     ])
     .areas(area)
 }
@@ -1270,6 +1429,26 @@ pub(crate) fn session_input_text(area: Rect, it: &Interact, id: &str) -> Rect {
     input_box::text_area(&it.chat_cfg, session_input_box(area, it, id))
 }
 
+/// Queue panel of the session view of `id` drawn in `area` (empty when hidden).
+pub(crate) fn session_queue(area: Rect, it: &Interact, id: &str) -> Rect {
+    session_parts(area, it, id)[2]
+}
+
+/// Queue panel of chat `id` in `area` (nothing when `area` is empty).
+pub(crate) fn render_queue(frame: &mut Frame, area: Rect, it: &Interact, id: &str) {
+    if area.height == 0 {
+        return;
+    }
+    let ui = QueueUi::default();
+    queue_panel::render(
+        frame,
+        area,
+        &it.queue_view(id),
+        it.queue_uis.get(id).unwrap_or(&ui),
+        it.chat_cfg.queue_send,
+    );
+}
+
 /// Session view of instance `id`: agent detail on top, transcript and input below.
 /// `cwd` is where the block buttons act (feature 051).
 pub fn render_session(
@@ -1279,7 +1458,8 @@ pub fn render_session(
     id: &str,
     cwd: &std::path::Path,
 ) {
-    let [top, chat_area, input_area] = session_areas(area, interact, id);
+    let [top, chat_area, queue_area, input_area] = session_parts(area, interact, id);
+    render_queue(frame, queue_area, interact, id);
     if let Some(view) = interact.details.get(id) {
         detail::render(frame, top, view);
     }
@@ -1724,6 +1904,158 @@ mod tests {
         assert_eq!(it.chats["programador-1"].len(), 2);
         assert_eq!(it.queue_clear("programador-1"), 2);
         assert!(it.chats["programador-1"].is_empty());
+    }
+
+    // ---- Queue panel (feature 072) ----
+
+    const PROG: &str = "programador-1";
+
+    fn alt_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::ALT)
+    }
+
+    fn queue_texts(it: &Interact) -> Vec<String> {
+        it.queue_items(PROG)
+            .iter()
+            .map(|i| i.text.clone())
+            .collect()
+    }
+
+    /// Busy instance with `texts` waiting, typing to it, and the harness state.
+    fn queued(
+        tag: &str,
+        texts: &[&str],
+    ) -> (
+        FakeHarness,
+        Interact,
+        EnrageState,
+        Arc<std::sync::atomic::AtomicBool>,
+        Log,
+    ) {
+        let fx = FakeHarness::new(tag, HISTORY);
+        let (mut it, busy, log) = busy_setup();
+        for t in texts {
+            it.send(PROG, t).unwrap();
+        }
+        let mut enrage = EnrageState::build(fx.path(), &RolePool::new()).unwrap();
+        enrage.sync_pool(&it.pool);
+        enrage.focus = 1;
+        it.start_typing(Some(PROG.to_string()));
+        (fx, it, enrage, busy, log)
+    }
+
+    #[test]
+    fn panel_keys_focus_move_delete_and_reorder() {
+        let (_fx, mut it, mut en, _busy, _log) = queued("q072-keys", &["a", "b", "c"]);
+        it.handle_key(alt_key(KeyCode::Char('q')), &mut en);
+        assert!(it.queue_focused(PROG));
+        it.handle_key(key(KeyCode::Down), &mut en);
+        it.handle_key(alt_key(KeyCode::Up), &mut en);
+        assert_eq!(queue_texts(&it), ["b", "a", "c"]);
+        it.handle_key(key(KeyCode::Char('d')), &mut en);
+        assert_eq!(queue_texts(&it), ["a", "c"]);
+        assert_eq!(it.chats[PROG].len(), 2, "chat marks follow");
+        assert!(it.input.is_empty(), "keys went to the panel, not the input");
+        it.handle_key(key(KeyCode::Esc), &mut en);
+        assert!(!it.queue_focused(PROG));
+        assert!(it.typing, "Esc from the panel keeps typing");
+    }
+
+    #[test]
+    fn panel_edit_returns_the_text_to_its_place() {
+        let (_fx, mut it, mut en, _busy, _log) = queued("q072-edit", &["a", "b", "c"]);
+        it.handle_key(alt_key(KeyCode::Char('q')), &mut en);
+        it.handle_key(key(KeyCode::Down), &mut en);
+        it.handle_key(key(KeyCode::Enter), &mut en);
+        assert_eq!(it.input.as_str(), "b");
+        it.input.set("bb");
+        it.handle_key(key(KeyCode::Enter), &mut en);
+        assert_eq!(queue_texts(&it), ["a", "bb", "c"]);
+        assert_eq!(it.chats[PROG][1].text, queue::marked("bb"));
+        assert!(it.input.is_empty());
+    }
+
+    #[test]
+    fn esc_pulls_back_the_last_message_then_stops_typing() {
+        let (_fx, mut it, mut en, _busy, _log) = queued("q072-esc", &["a", "b"]);
+        it.handle_key(key(KeyCode::Esc), &mut en);
+        assert_eq!(it.input.as_str(), "b");
+        assert_eq!(queue_texts(&it), ["a"]);
+        assert!(it.typing);
+        it.handle_key(key(KeyCode::Esc), &mut en);
+        assert!(!it.typing, "text in the input: Esc stops typing as before");
+    }
+
+    #[test]
+    fn esc_cancels_a_queue_edit() {
+        let (_fx, mut it, mut en, _busy, _log) = queued("q072-esc-edit", &["a"]);
+        it.handle_key(alt_key(KeyCode::Char('q')), &mut en);
+        it.handle_key(key(KeyCode::Char('e')), &mut en);
+        assert_eq!(it.input.as_str(), "a");
+        it.handle_key(key(KeyCode::Esc), &mut en);
+        assert!(it.input.is_empty());
+        assert_eq!(queue_texts(&it), ["a"]);
+    }
+
+    #[test]
+    fn x_returns_a_confirmation_and_confirmed_clear_empties() {
+        let (_fx, mut it, mut en, _busy, _log) = queued("q072-clear", &["a", "b"]);
+        it.handle_key(alt_key(KeyCode::Char('q')), &mut en);
+        let out = it.handle_key(key(KeyCode::Char('x')), &mut en);
+        let modal = out.confirm.expect("asks first");
+        assert_eq!(
+            modal.action,
+            crate::confirm::ConfirmAction::ClearQueue(PROG.to_string())
+        );
+        assert_eq!(it.queued_len(PROG), 2, "still there until confirmed");
+        assert_eq!(it.queue_clear_confirmed(PROG), 2);
+        assert!(it.chats[PROG].is_empty());
+        assert!(!it.queue_focused(PROG));
+    }
+
+    #[test]
+    fn s_and_alt_n_send_in_manual_mode() {
+        let (_fx, mut it, mut en, busy, log) = queued("q072-send", &[]);
+        it.chat_cfg.queue_send = crate::queue::QueueSend::Manual;
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        for t in ["a", "b", "c"] {
+            it.send(PROG, t).unwrap();
+        }
+        assert!(entries(&log).is_empty(), "manual holds them");
+        it.handle_key(alt_key(KeyCode::Char('n')), &mut en);
+        assert_eq!(entries(&log), ["a"], "Alt+N from the input sends the next");
+        it.handle_key(alt_key(KeyCode::Char('q')), &mut en);
+        it.handle_key(key(KeyCode::Down), &mut en);
+        it.handle_key(key(KeyCode::Down), &mut en);
+        it.handle_key(key(KeyCode::Char('s')), &mut en);
+        it.pump();
+        assert_eq!(entries(&log), ["a", "c"], "s jumps the line");
+    }
+
+    #[test]
+    fn click_selects_and_double_click_loads_the_message() {
+        let (_fx, mut it, _en, _busy, _log) = queued("q072-click", &["a", "b"]);
+        it.stop_typing();
+        let out = it.queue_click(PROG, 1);
+        assert!(out.notice.is_none());
+        assert!(it.typing && it.queue_focused(PROG));
+        assert!(it.input.is_empty());
+        it.queue_click(PROG, 1);
+        assert_eq!(it.input.as_str(), "b");
+        assert_eq!(queue_texts(&it), ["a", "b"], "still queued until sent back");
+    }
+
+    #[test]
+    fn only_instances_with_their_own_queue_host_a_panel() {
+        let (_fx, it, _en, _busy, _log) = queued("q072-host", &["a"]);
+        assert!(it.queue_hosted(PROG));
+        assert!(!it.queue_hosted("nadie"));
+        assert!(it.queue_view("nadie").is_empty());
+        assert_eq!(it.queue_rows(Some("nadie"), 30), 0);
+        assert_eq!(it.queue_rows(Some(PROG), 30), 3);
+        let mut it = it;
+        it.chat_cfg.queue_panel = crate::queue::QueuePanel::Hidden;
+        assert_eq!(it.queue_rows(Some(PROG), 30), 0);
     }
 
     #[test]

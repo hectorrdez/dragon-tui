@@ -25,6 +25,7 @@ mod panels;
 mod picker;
 mod pipeline;
 mod queue;
+mod queue_panel;
 mod roles;
 mod session;
 mod settings;

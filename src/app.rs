@@ -190,6 +190,8 @@ pub struct App {
     streaming: HashSet<String>,
     /// Queued messages of the conversations (feature 071).
     queues: crate::queue::QueueSet,
+    /// Selection and edit state of the queue panel of each conversation (072).
+    pub queue_uis: HashMap<String, crate::queue_panel::QueueUi>,
     hub: Hub,
     /// Pending agent questions per session. While the active session has one,
     /// the picker takes every key (feature 034).
@@ -287,6 +289,7 @@ impl App {
             chats: HashMap::new(),
             streaming: HashSet::new(),
             queues: crate::queue::QueueSet::default(),
+            queue_uis: HashMap::new(),
             hub,
             pickers: HashMap::new(),
             interact,
@@ -779,6 +782,9 @@ impl App {
         if let Some(notice) = outcome.notice {
             self.notice = Some(notice);
         }
+        if outcome.confirm.is_some() {
+            self.confirm = outcome.confirm;
+        }
         if outcome.consumed {
             return;
         }
@@ -1195,6 +1201,9 @@ impl App {
         if self.on_chat_click(mouse.column, mouse.row) {
             return;
         }
+        if !self.modal_open() && self.on_queue_click(mouse.column, mouse.row, columns[1]) {
+            return;
+        }
         if self.on_chat_input_click(mouse, columns) {
             return;
         }
@@ -1318,6 +1327,9 @@ impl App {
             return;
         }
         let point = Position::new(mouse.column, mouse.row);
+        if self.on_enrage_queue_click(columns, mouse) {
+            return;
+        }
         if self.interact.typing {
             if self.place_typing_cursor(columns, mouse) {
                 return;
@@ -1389,19 +1401,66 @@ impl App {
             .map(|(_, text)| text)
     }
 
-    /// Agent of the viewer's active tab and the text box of its message box, when
+    /// Agent of the viewer's active tab and the area of its session view, when
     /// the tab shows an agent session.
-    fn viewer_agent_box(&self, columns: [Rect; 3]) -> Option<(String, Rect)> {
+    fn viewer_agent_content(&self, columns: [Rect; 3]) -> Option<(String, Rect)> {
         let state = self.enrage.as_ref()?;
         let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
         let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
         match &state.viewer.active_tab()?.content {
-            Content::Agent(id) => {
-                let text = interact::session_input_text(content, &self.interact, id);
-                Some((id.clone(), text))
-            }
+            Content::Agent(id) => Some((id.clone(), content)),
             Content::File(_) => None,
         }
+    }
+
+    /// Agent of the viewer's active tab and the text box of its message box, when
+    /// the tab shows an agent session.
+    fn viewer_agent_box(&self, columns: [Rect; 3]) -> Option<(String, Rect)> {
+        let (id, content) = self.viewer_agent_content(columns)?;
+        let text = interact::session_input_text(content, &self.interact, &id);
+        Some((id, text))
+    }
+
+    /// Left click on a queue panel of Enrage (the orchestrator's or the viewer's
+    /// session): selects the row, double click edits it (feature 072). False
+    /// when the click is on no panel.
+    fn on_enrage_queue_click(&mut self, columns: [Rect; 3], mouse: MouseEvent) -> bool {
+        let orchestrator = self.interact.orchestrator_id().map(|id| {
+            let area = orchestrator::panel_queue(orchestrator_panel(columns), &self.interact);
+            (id, area, true)
+        });
+        let viewer = self.viewer_agent_content(columns).map(|(id, content)| {
+            let area = interact::session_queue(content, &self.interact, &id);
+            (id, area, false)
+        });
+        for (id, area, is_orchestrator) in orchestrator.into_iter().chain(viewer) {
+            let items = self.interact.queue_view(&id);
+            let selected = self
+                .interact
+                .queue_uis
+                .get(&id)
+                .and_then(|ui| ui.index_in(&items))
+                .unwrap_or(0);
+            let Some(row) =
+                crate::queue_panel::row_at(area, items.len(), selected, mouse.column, mouse.row)
+            else {
+                continue;
+            };
+            let Some(state) = self.enrage.as_mut() else {
+                return false;
+            };
+            if is_orchestrator {
+                self.interact.type_to_orchestrator(state);
+            } else {
+                state.click(enrage_main(columns), mouse.column, mouse.row);
+            }
+            let outcome = self.interact.queue_click(&id, row);
+            if outcome.notice.is_some() {
+                self.notice = outcome.notice;
+            }
+            return true;
+        }
+        false
     }
 
     /// Directory of the Enrage harness: where Enrage block buttons act.
@@ -1596,7 +1655,13 @@ impl App {
     }
 
     fn on_chat_key_inner(&mut self, key: KeyEvent) {
+        if self.on_queue_key(key) {
+            return;
+        }
         if self.on_block_key(key) {
+            return;
+        }
+        if self.on_queue_esc(key) {
             return;
         }
         let newline = key
@@ -2052,6 +2117,9 @@ impl App {
             self.notice = Some("sin conversacion activa: Ctrl+N crea una".into());
             return;
         };
+        if self.finish_queue_edit(&meta.id) {
+            return;
+        }
         if self.queue_blocks_send(&meta.id) {
             return;
         }
@@ -2741,6 +2809,70 @@ mod tests {
         let (columns, _) = ui::layout(wheel_screen());
         let [_, pipeline, _, viewer] = crate::enrage::areas(enrage_main(columns));
         (pipeline, viewer, orchestrator_panel(columns))
+    }
+
+    #[test]
+    fn enrage_orchestrator_panel_shows_the_queue_and_takes_clicks_and_keys() {
+        use crate::roles::Role as R;
+        let (mut app, _fx) = enrage_app_with("queue-072", PIPELINE_CARDS, vec![R::Orquestador]);
+        app.interact.chat_cfg.queue_send = crate::queue::QueueSend::Manual;
+        let orch = app.interact.orchestrator_id().unwrap();
+        for t in ["uno", "dos", "tres"] {
+            app.interact.send(&orch, t).unwrap();
+        }
+        let screen = wheel_screen();
+        let (columns, _) = ui::layout(screen);
+        let panel = orchestrator_panel(columns);
+        let area = orchestrator::panel_queue(panel, &app.interact);
+        assert_eq!(area.height, 5, "three rows and the border");
+        let [chat, input] = orchestrator::panel_parts(panel, &app.interact);
+        assert!(chat.bottom() <= area.y && area.bottom() == input.y);
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+            screen.width,
+            screen.height,
+        ))
+        .unwrap();
+        terminal.draw(|f| ui::draw(f, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Cola (3)"));
+        assert!(text.contains("manual: Alt+N"));
+
+        let inner = crate::queue_panel::rows_area(area);
+        let click = |app: &mut App| {
+            app.on_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: inner.x + 2,
+                    row: inner.y + 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+                screen,
+            )
+        };
+        click(&mut app);
+        assert!(app.interact.typing && app.interact.queue_focused(&orch));
+        assert!(app.interact.input.is_empty());
+        click(&mut app);
+        assert_eq!(app.interact.input.as_str(), "dos", "double click edits");
+
+        // Keys: the panel again, then `x` opens the confirmation.
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.interact.input.clear();
+        app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.confirm.as_ref().map(|m| &m.action),
+            Some(crate::confirm::ConfirmAction::ClearQueue(id)) if *id == orch
+        ));
+        app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.interact.queue_items(&orch).is_empty());
     }
 
     #[test]

@@ -95,7 +95,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let hints = if app.confirm.is_some() {
         crate::confirm::KEY_HINTS.to_string()
     } else {
-        hints
+        queue_hints(app, hints)
     };
     render_status_bar(
         frame,
@@ -139,6 +139,30 @@ pub fn layout(screen: Rect) -> ([Rect; 3], Rect) {
     ])
     .areas(main);
     (columns, status_bar)
+}
+
+/// Adds the queue to the hints while a chat input is in use (feature 072):
+/// "N en cola" and the keys, or the panel's own keys while it has the focus.
+fn queue_hints(app: &App, hints: String) -> String {
+    let in_chat = if app.enrage_active {
+        app.interact.typing && app.interact.prompt.is_none()
+    } else {
+        app.focus == Focus::Chat
+    };
+    let count = app.queued_count();
+    if !in_chat || count == 0 {
+        return hints;
+    }
+    if app.queue_panel_focused() {
+        return format!("{count} en cola  {}", crate::queue_panel::KEY_HINTS);
+    }
+    let manual = app.interact.chat_cfg.queue_send == crate::queue::QueueSend::Manual;
+    let next = if manual {
+        "   Alt+N enviar siguiente"
+    } else {
+        ""
+    };
+    format!("{hints}   {count} en cola   Alt+Q gestionar{next}   Esc recuperar ultimo")
 }
 
 /// Key-hint chips on the left (a notice, if any, comes first), app info on the right.
@@ -310,11 +334,23 @@ fn chat_title(app: &App, focused: bool) -> Line<'static> {
 /// Messages area and input box (border included) of the chat column `area`.
 /// Shared by `render_chat` and the mouse hit test (feature 050).
 pub fn chat_split(app: &App, area: Rect) -> [Rect; 2] {
+    let [messages, _, input] = chat_parts(app, area);
+    [messages, input]
+}
+
+/// Queue panel of the chat column `area` (empty when hidden, feature 072).
+pub fn chat_queue(app: &App, area: Rect) -> Rect {
+    chat_parts(app, area)[1]
+}
+
+/// Messages, queue panel and input of the chat column `area`.
+fn chat_parts(app: &App, area: Rect) -> [Rect; 3] {
     let inner = theme::panel_block(Line::default(), false).inner(area);
     // The input frame takes 2 columns, so its text is narrower.
     let cfg = &app.interact.chat_cfg;
     let input_rows = app.input.rows(input_box::text_width(inner.width)).len();
-    input_box::split(inner, cfg, input_rows)
+    let avail = input_box::queue_room(inner, cfg, input_rows);
+    input_box::split(inner, cfg, input_rows, app.queue_rows(avail))
 }
 
 /// Text box of the chat input inside the chat column `area`.
@@ -327,7 +363,19 @@ fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     let block = theme::panel_block(chat_title(app, focused), focused);
     frame.render_widget(block, area);
 
-    let [messages_area, input_area] = chat_split(app, area);
+    let [messages_area, queue_area, input_area] = chat_parts(app, area);
+    if queue_area.height > 0
+        && let Some(id) = app.active.as_deref()
+    {
+        let ui = crate::queue_panel::QueueUi::default();
+        crate::queue_panel::render(
+            frame,
+            queue_area,
+            &app.queue_view(id),
+            app.queue_uis.get(id).unwrap_or(&ui),
+            app.interact.chat_cfg.queue_send,
+        );
+    }
 
     if show_welcome(app) {
         render_welcome(frame, messages_area, app);
