@@ -6,7 +6,7 @@
 //! in the Enrage role panels (`EnrageState::selected_instance_id`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -36,15 +36,13 @@ use crate::orchestrator::{self, OrchState};
 use crate::panels::agents::AgentInfo;
 use crate::panels::detail::{self, AgentDetail};
 use crate::panels::roles::label;
+use crate::queue::{self, QueueItem, QueueMode, QueueSet, UserLine};
 use crate::roles::Role;
 use crate::roles::pool::{AdapterFactory, RolePool};
 use crate::session::store::SessionMeta;
 use crate::stitch::StitchRef;
 use crate::text_input::{TextInput, is_text_key};
 use crate::theme::{self, Status};
-
-/// Most messages kept per instance while its turn is still running.
-pub const MAX_QUEUED: usize = 16;
 
 const ROLES: [Role; 5] = [
     Role::Orquestador,
@@ -167,6 +165,16 @@ pub struct ChatLine {
     pub block: Option<Block>,
 }
 
+impl UserLine for ChatLine {
+    fn user_text(&self) -> Option<&str> {
+        (self.user && !self.system && self.block.is_none()).then_some(self.text.as_str())
+    }
+
+    fn set_user_text(&mut self, text: String) {
+        self.text = text;
+    }
+}
+
 /// What `Interact::handle_key` did with a key.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct KeyOutcome {
@@ -205,8 +213,9 @@ pub struct Interact {
     rx: Receiver<(String, AgentEvent)>,
     forwards: HashMap<String, JoinHandle<()>>,
     stopped: HashSet<String>,
-    /// Messages waiting for the running turn of an instance to end (feature 060).
-    queued: HashMap<String, VecDeque<String>>,
+    /// Messages waiting for the running turn of an instance to end (features
+    /// 060 and 071; the same `MessageQueue` as the normal chat).
+    queues: QueueSet,
     pub details: HashMap<String, AgentDetail>,
     pub chats: HashMap<String, Vec<ChatLine>>,
     pub input: TextInput,
@@ -250,7 +259,7 @@ impl Interact {
             rx,
             forwards: HashMap::new(),
             stopped: HashSet::new(),
-            queued: HashMap::new(),
+            queues: QueueSet::default(),
             details: HashMap::new(),
             chats: HashMap::new(),
             input: TextInput::new(),
@@ -571,26 +580,25 @@ impl Interact {
         }
     }
 
-    /// Sends `text` to the adapter of `id` only.
+    /// Sends `text` to the adapter of `id` only. Typed by the user, so it shows in
+    /// the chat; while the agent works it waits in the queue, marked "en cola".
     pub fn send(&mut self, id: &str, text: &str) -> Result<(), String> {
-        self.send_raw(id, text)?;
-        self.chats
-            .entry(id.to_string())
-            .or_default()
-            .push(ChatLine {
-                user: true,
-                system: false,
-                text: text.to_string(),
-                block: None,
-            });
-        Ok(())
+        self.submit(id, text, false)
     }
 
-    /// Sends `text` to `id` without adding it to the transcript.
+    /// Sends `text` to `id` without adding it to the transcript. Always goes
+    /// through the queue, whatever the queue mode: app feedback must not be lost.
     pub(crate) fn send_raw(&mut self, id: &str, text: &str) -> Result<(), String> {
+        self.submit(id, text, true)
+    }
+
+    fn submit(&mut self, id: &str, text: &str, silent: bool) -> Result<(), String> {
         if self.pool.get(id).is_none() {
             if self.orch.bound() == Some(id) {
                 self.orch.queue(text);
+                if !silent {
+                    self.push_user_line(id, text.to_string());
+                }
                 return Ok(());
             }
             return Err(format!("no existe la instancia {id}"));
@@ -598,55 +606,194 @@ impl Interact {
         if !self.pool.is_launched(id) {
             return Err(format!("{id} esta detenido: r para reanudar"));
         }
-        if self.queued.get(id).is_some_and(|q| !q.is_empty()) {
-            return self.enqueue(id, text);
+        if !silent && self.chat_cfg.queue_mode == QueueMode::Direct {
+            let handle = self.handle()?;
+            handle.block_on(self.pool.send(id, text.to_string()))?;
+            self.push_user_line(id, text.to_string());
+            return Ok(());
         }
-        let handle = self.handle()?;
-        match handle.block_on(self.pool.send(id, text.to_string())) {
-            Err(err) if err == TURN_BUSY => self.enqueue(id, text),
-            other => other,
+        let item = self
+            .queues
+            .entry(id, self.chat_cfg.queue_cap())
+            .push(text, silent)
+            .map_err(|e| format!("{id}: {e}"))?;
+        if !silent {
+            self.push_user_line(id, queue::marked(text));
+        }
+        match self.deliver_next(id) {
+            Some((failed, err)) if failed == item => Err(err),
+            Some((_, err)) => {
+                self.note_failure(id, &err);
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 
-    /// Keeps `text` until the running turn of `id` ends (feature 060).
-    fn enqueue(&mut self, id: &str, text: &str) -> Result<(), String> {
-        let queue = self.queued.entry(id.to_string()).or_default();
-        if queue.len() >= MAX_QUEUED {
-            return Err(format!("{id}: cola llena ({MAX_QUEUED} mensajes)"));
+    fn push_user_line(&mut self, id: &str, text: String) {
+        self.chats
+            .entry(id.to_string())
+            .or_default()
+            .push(ChatLine {
+                user: true,
+                system: false,
+                text,
+                block: None,
+            });
+    }
+
+    /// Tells the user, in the chat of `id`, that a queued message was lost.
+    fn note_failure(&mut self, id: &str, err: &str) {
+        self.chats
+            .entry(id.to_string())
+            .or_default()
+            .push(ChatLine {
+                user: false,
+                system: true,
+                text: format!("no se pudo entregar un mensaje de la cola: {err}"),
+                block: None,
+            });
+    }
+
+    /// Hands the next ready queued message of `id` to its adapter. One message
+    /// per call: a delivered one starts a turn, the next waits for it to end.
+    /// A busy adapter keeps the message queued; any other error drops only that
+    /// message and is returned with its item id.
+    fn deliver_next(&mut self, id: &str) -> Option<(u64, String)> {
+        if !self.pool.is_launched(id) {
+            return None;
         }
-        queue.push_back(text.to_string());
-        Ok(())
+        let auto = self.chat_cfg.queue_send.is_auto();
+        let item = self.queues.get_mut(id)?.begin_send(auto)?;
+        let sent = match self.handle() {
+            Ok(handle) => handle.block_on(self.pool.send(id, item.text.clone())),
+            Err(err) => Err(err),
+        };
+        let queue = self.queues.get_mut(id)?;
+        match sent {
+            Ok(()) => {
+                queue.confirm_inflight();
+                if !item.silent {
+                    let chat = self.chats.entry(id.to_string()).or_default();
+                    queue::clear_mark(chat, &item.text);
+                }
+                None
+            }
+            Err(err) if err == TURN_BUSY => {
+                queue.fail_inflight();
+                None
+            }
+            Err(err) => {
+                queue.drop_inflight();
+                if !item.silent {
+                    let chat = self.chats.entry(id.to_string()).or_default();
+                    queue::remove_marked(chat, &item.text);
+                }
+                Some((item.id, err))
+            }
+        }
     }
 
     /// Messages of `id` still waiting for its turn to end.
     #[cfg(test)]
     pub fn queued_len(&self, id: &str) -> usize {
-        self.queued.get(id).map_or(0, VecDeque::len)
+        self.queues.len(id)
     }
 
     /// Delivers the oldest queued message of each instance once its turn ended
-    /// (the adapter stops answering busy). Other errors drop the message.
+    /// (the adapter stops answering busy). Other errors drop that message only.
     fn flush_queues(&mut self) {
-        let ids: Vec<String> = self
-            .queued
-            .iter()
-            .filter(|(_, q)| !q.is_empty())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if !self.pool.is_launched(&id) {
-                continue;
+        for id in self.queues.pending_ids() {
+            if let Some((_, err)) = self.deliver_next(&id) {
+                self.note_failure(&id, &err);
             }
-            let Ok(handle) = self.handle() else { return };
-            let Some(text) = self.queued.get(&id).and_then(|q| q.front()).cloned() else {
-                continue;
-            };
-            // One message per call: a delivered one starts a turn, the next waits.
-            let busy =
-                matches!(handle.block_on(self.pool.send(&id, text)), Err(e) if e == TURN_BUSY);
-            if !busy && let Some(q) = self.queued.get_mut(&id) {
-                q.pop_front();
-            }
+        }
+    }
+
+    /// Queued messages of `id`, for the management UI (feature 072).
+    #[allow(dead_code)] // API for feature 072
+    pub fn queue_items(&self, id: &str) -> Vec<QueueItem> {
+        self.queues
+            .get(id)
+            .map_or_else(Vec::new, |q| q.items().to_vec())
+    }
+
+    /// Replaces the text of a waiting message, also in the chat.
+    #[allow(dead_code)] // API for feature 072
+    pub fn queue_edit(&mut self, id: &str, item: u64, text: &str) -> bool {
+        let Some(old) = self.queues.get(id).and_then(|q| q.get(item)).cloned() else {
+            return false;
+        };
+        let Some(queue) = self.queues.get_mut(id) else {
+            return false;
+        };
+        if !queue.edit(item, text) {
+            return false;
+        }
+        if !old.silent {
+            let chat = self.chats.entry(id.to_string()).or_default();
+            queue::rewrite_marked(chat, &old.text, text);
+        }
+        true
+    }
+
+    /// Removes a waiting message from the queue and the chat.
+    #[allow(dead_code)] // API for feature 072
+    pub fn queue_remove(&mut self, id: &str, item: u64) -> bool {
+        let Some(removed) = self.queues.get_mut(id).and_then(|q| q.remove(item)) else {
+            return false;
+        };
+        if !removed.silent {
+            let chat = self.chats.entry(id.to_string()).or_default();
+            queue::remove_marked(chat, &removed.text);
+        }
+        true
+    }
+
+    /// Moves a waiting message `delta` places (negative = earlier).
+    #[allow(dead_code)] // API for feature 072
+    pub fn queue_move(&mut self, id: &str, item: u64, delta: isize) -> bool {
+        self.queues
+            .get_mut(id)
+            .is_some_and(|q| q.move_by(item, delta))
+    }
+
+    /// Drops every waiting message of `id`; returns how many.
+    #[allow(dead_code)] // API for feature 072
+    pub fn queue_clear(&mut self, id: &str) -> usize {
+        let gone = self
+            .queues
+            .get_mut(id)
+            .map(|q| q.clear())
+            .unwrap_or_default();
+        let chat = self.chats.entry(id.to_string()).or_default();
+        for item in gone.iter().filter(|i| !i.silent) {
+            queue::remove_marked(chat, &item.text);
+        }
+        gone.len()
+    }
+
+    /// Releases a waiting message now, even in manual mode and ahead of the
+    /// others. It leaves as soon as the adapter accepts it.
+    #[allow(dead_code)] // API for feature 072
+    pub fn queue_send_now(&mut self, id: &str, item: u64) -> Result<(), String> {
+        if !self.queues.get_mut(id).is_some_and(|q| q.send_now(item)) {
+            return Err(format!("{id}: el mensaje ya no esta en la cola"));
+        }
+        match self.deliver_next(id) {
+            Some((_, err)) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Forgets the queue of `id` and the "en cola" lines it left in the chat.
+    fn discard_queue(&mut self, id: &str) {
+        let Some(queue) = self.queues.remove(id) else {
+            return;
+        };
+        let chat = self.chats.entry(id.to_string()).or_default();
+        for item in queue.items().iter().filter(|i| !i.silent) {
+            queue::remove_marked(chat, &item.text);
         }
     }
 
@@ -655,7 +802,7 @@ impl Interact {
         if self.pool.get(id).is_none() {
             return Err(format!("no existe la instancia {id}"));
         }
-        self.queued.remove(id);
+        self.discard_queue(id);
         let handle = self.handle()?;
         let result = handle.block_on(self.pool.stop_adapter(id));
         if let Some(task) = self.forwards.remove(id) {
@@ -711,7 +858,7 @@ impl Interact {
 
     /// Closes `id`: stops it and removes it from the pool.
     pub fn close(&mut self, id: &str) -> Result<(), String> {
-        self.queued.remove(id);
+        self.queues.remove(id);
         let handle = self.handle()?;
         let result = handle.block_on(self.pool.close(id));
         if let Some(task) = self.forwards.remove(id) {
@@ -1406,6 +1553,9 @@ mod tests {
             if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(TURN_BUSY.to_string());
             }
+            if message == "mala" {
+                return Err("boom".to_string());
+            }
             self.log.lock().unwrap().push(message);
             Ok(())
         }
@@ -1454,8 +1604,7 @@ mod tests {
         assert_eq!(entries(&log), ["uno"]);
         // Order is kept even for a message sent while the queue is not empty.
         it.send("programador-1", "tres").unwrap();
-        assert_eq!(entries(&log), ["uno"]);
-        it.pump();
+        assert_eq!(entries(&log), ["uno", "dos"], "one per call, oldest first");
         it.pump();
         assert_eq!(entries(&log), ["uno", "dos", "tres"]);
         assert_eq!(it.queued_len("programador-1"), 0);
@@ -1464,10 +1613,117 @@ mod tests {
     #[test]
     fn queue_is_bounded() {
         let (mut it, _busy, _log) = busy_setup();
-        for n in 0..MAX_QUEUED {
+        for n in 0..it.chat_cfg.queue_cap() {
             it.send("programador-1", &format!("m{n}")).unwrap();
         }
         assert!(it.send("programador-1", "extra").is_err());
+    }
+
+    #[test]
+    fn queued_message_shows_en_cola_until_delivered() {
+        let (mut it, busy, _log) = busy_setup();
+        it.send("programador-1", "uno").unwrap();
+        let chat = &it.chats["programador-1"];
+        assert_eq!(chat.len(), 1);
+        assert!(chat[0].user);
+        assert_eq!(chat[0].text, queue::marked("uno"));
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        it.pump();
+        assert_eq!(it.chats["programador-1"][0].text, "uno", "mark removed");
+        assert_eq!(it.queue_items("programador-1").len(), 0);
+    }
+
+    #[test]
+    fn idle_agent_gets_the_message_at_once_without_mark() {
+        let (mut it, busy, log) = busy_setup();
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        it.send("programador-1", "hola").unwrap();
+        assert_eq!(entries(&log), ["hola"]);
+        assert_eq!(it.chats["programador-1"][0].text, "hola");
+        assert_eq!(it.queued_len("programador-1"), 0);
+    }
+
+    #[test]
+    fn direct_mode_skips_the_queue_and_reports_busy() {
+        let (mut it, _busy, _log) = busy_setup();
+        it.chat_cfg.queue_mode = QueueMode::Direct;
+        assert!(it.send("programador-1", "uno").is_err());
+        assert_eq!(it.queued_len("programador-1"), 0);
+        assert!(it.chats.get("programador-1").is_none_or(|c| c.is_empty()));
+    }
+
+    #[test]
+    fn queue_cap_follows_the_config() {
+        let (mut it, _busy, _log) = busy_setup();
+        it.chat_cfg.queue_max = 5;
+        for n in 0..5 {
+            it.send("programador-1", &format!("m{n}")).unwrap();
+        }
+        assert!(it.send("programador-1", "extra").is_err());
+        assert_eq!(it.chats["programador-1"].len(), 5, "refused one not shown");
+        it.chat_cfg.queue_max = 20;
+        assert!(it.send("programador-1", "extra").is_ok());
+    }
+
+    #[test]
+    fn manual_send_waits_for_send_now() {
+        let (mut it, busy, log) = busy_setup();
+        it.chat_cfg.queue_send = queue::QueueSend::Manual;
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        it.send("programador-1", "uno").unwrap();
+        it.send("programador-1", "dos").unwrap();
+        it.pump();
+        assert!(entries(&log).is_empty(), "manual mode holds everything");
+        let second = it.queue_items("programador-1")[1].id;
+        it.queue_send_now("programador-1", second).unwrap();
+        assert_eq!(entries(&log), ["dos"]);
+        assert_eq!(it.queued_len("programador-1"), 1);
+    }
+
+    #[test]
+    fn delivery_failure_keeps_the_rest_and_warns() {
+        let (mut it, busy, log) = busy_setup();
+        it.send("programador-1", "mala").unwrap();
+        it.send("programador-1", "buena").unwrap();
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        it.pump();
+        assert!(entries(&log).is_empty());
+        assert_eq!(
+            it.queued_len("programador-1"),
+            1,
+            "only the bad one is lost"
+        );
+        let chat = &it.chats["programador-1"];
+        assert!(chat.iter().any(|l| l.system && l.text.contains("boom")));
+        assert!(chat.iter().all(|l| !l.text.starts_with("mala")));
+        it.pump();
+        assert_eq!(entries(&log), ["buena"]);
+    }
+
+    #[test]
+    fn queue_api_edits_moves_removes_and_clears() {
+        let (mut it, _busy, _log) = busy_setup();
+        for t in ["a", "b", "c"] {
+            it.send("programador-1", t).unwrap();
+        }
+        let ids: Vec<u64> = it
+            .queue_items("programador-1")
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        assert!(it.queue_edit("programador-1", ids[0], "A"));
+        assert!(it.queue_move("programador-1", ids[2], -2));
+        let texts: Vec<String> = it
+            .queue_items("programador-1")
+            .iter()
+            .map(|i| i.text.clone())
+            .collect();
+        assert_eq!(texts, ["c", "A", "b"]);
+        assert_eq!(it.chats["programador-1"][0].text, queue::marked("A"));
+        assert!(it.queue_remove("programador-1", ids[1]));
+        assert_eq!(it.chats["programador-1"].len(), 2);
+        assert_eq!(it.queue_clear("programador-1"), 2);
+        assert!(it.chats["programador-1"].is_empty());
     }
 
     #[test]

@@ -27,6 +27,7 @@ use crate::ui;
 use crate::viewer::Viewer;
 
 mod lifecycle;
+mod queue_ops;
 
 use crate::confirm::ConfirmModal;
 use crate::dialog::{DialogResult, NewConversationDialog};
@@ -187,6 +188,8 @@ pub struct App {
     chats: HashMap<String, Vec<ChatMessage>>,
     /// Sessions whose last chat message is an agent reply still being streamed.
     streaming: HashSet<String>,
+    /// Queued messages of the conversations (feature 071).
+    queues: crate::queue::QueueSet,
     hub: Hub,
     /// Pending agent questions per session. While the active session has one,
     /// the picker takes every key (feature 034).
@@ -283,6 +286,7 @@ impl App {
             conv_selected: 0,
             chats: HashMap::new(),
             streaming: HashSet::new(),
+            queues: crate::queue::QueueSet::default(),
             hub,
             pickers: HashMap::new(),
             interact,
@@ -355,29 +359,28 @@ impl App {
         let extra = std::mem::take(&mut self.bound_events);
         self.interact.pump_into_with(self.enrage.as_mut(), extra);
         self.flush_orchestrator_outbox();
+        self.pump_queues();
     }
 
     /// Hands the orchestrator's messages to the bound conversation's agent (046).
     fn flush_orchestrator_outbox(&mut self) {
-        let mut texts = self.interact.orch.take_outbox().into_iter();
-        while let Some(text) = texts.next() {
-            let Some(id) = self.interact.orch.bound().map(str::to_string) else {
-                return;
-            };
-            let Some(meta) = self.conversations.iter().find(|c| c.id == id).cloned() else {
-                self.notice = Some("orquestador: la conversacion ya no existe".into());
-                let mut rest = vec![text];
-                rest.extend(texts);
-                self.interact.orch.requeue(rest);
-                return;
-            };
-            if !self.dispatch_text(&meta, text.clone()) {
-                // Keep what could not be delivered; retried on the next tick.
-                let mut rest = vec![text];
-                rest.extend(texts);
-                self.interact.orch.requeue(rest);
-                return;
-            }
+        let texts = self.interact.orch.take_outbox();
+        if texts.is_empty() {
+            return;
+        }
+        let Some(id) = self.interact.orch.bound().map(str::to_string) else {
+            return;
+        };
+        if !self.conversations.iter().any(|c| c.id == id) {
+            self.notice = Some("orquestador: la conversacion ya no existe".into());
+            self.interact.orch.requeue(texts);
+            return;
+        }
+        // The queue keeps them in order behind what the user already sent.
+        let rest = self.queue_silent(&id, texts);
+        if !rest.is_empty() {
+            self.notice = Some("orquestador: cola llena, se reintenta".into());
+            self.interact.orch.requeue(rest);
         }
     }
 
@@ -406,7 +409,11 @@ impl App {
                     self.set_status(session_id, Status::Waiting);
                 }
             }
+            LiveMsg::Sent => self.on_queue_sent(session_id),
             LiveMsg::Error(err) => {
+                if self.on_queue_error(session_id, &err) {
+                    return;
+                }
                 self.set_status(session_id, Status::Error);
                 self.notice = Some(format!("{}: {err}", self.title_of(session_id)));
             }
@@ -835,6 +842,7 @@ impl App {
         self.conversations = SessionStore::new(self.store_root.clone())
             .list()
             .unwrap_or_default();
+        self.load_saved_queues();
     }
 
     /// Persists a new session and lists it in the Conversaciones panel.
@@ -2047,16 +2055,17 @@ impl App {
             self.notice = Some("sin conversacion activa: Ctrl+N crea una".into());
             return;
         };
+        if self.queue_blocks_send(&meta.id) {
+            return;
+        }
         let text = self.input.take();
         self.send_user_text(&meta, text);
     }
 
-    /// Adds `text` to the chat of `meta` as a user message and hands it to its adapter.
+    /// Adds `text` to the chat of `meta` as a user message and hands it to its
+    /// adapter, through the message queue unless "enviar directo" is on (071).
     fn send_user_text(&mut self, meta: &SessionMeta, text: String) {
-        self.chat_mut(&meta.id)
-            .push(ChatMessage::new(Role::User, text.clone()));
-        self.scroll = 0;
-        self.dispatch_text(meta, text);
+        self.submit_text(meta, text);
     }
 
     /// Hands `text` to the adapter of `meta` without touching the visible chat.

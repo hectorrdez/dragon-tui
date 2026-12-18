@@ -70,6 +70,7 @@ impl App {
     fn stop_session(&mut self, id: &str) {
         self.hub.close(id);
         self.closed.insert(id.to_string());
+        self.reset_queue_inflight(id);
         self.pickers.remove(id);
         self.streaming.remove(id);
         self.agents.clear_children(id);
@@ -110,6 +111,7 @@ impl App {
         let title = self.conversation_title(id);
         self.conversations.retain(|c| c.id != id);
         self.chats.remove(id);
+        self.queues.remove(id);
         self.agents.remove_agent(id);
         self.details.remove(id);
         if self.open_detail.as_deref() == Some(id) {

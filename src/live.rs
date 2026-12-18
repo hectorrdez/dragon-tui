@@ -29,6 +29,8 @@ pub const STRATA_BASE_URL: &str = "http://127.0.0.1:8080";
 pub enum LiveMsg {
     Event(AgentEvent),
     Error(String),
+    /// The adapter accepted the last message handed to the hub (feature 071).
+    Sent,
 }
 
 /// Builds the adapter of a conversation. Injectable so tests never touch
@@ -252,13 +254,15 @@ async fn run_session(
             });
             adapter = Some(fresh);
             if one_shot {
+                report(LiveMsg::Sent);
                 continue;
             }
         }
-        if let Some(current) = adapter.as_mut()
-            && let Err(err) = current.send(text).await
-        {
-            report(LiveMsg::Error(err));
+        if let Some(current) = adapter.as_mut() {
+            match current.send(text).await {
+                Ok(()) => report(LiveMsg::Sent),
+                Err(err) => report(LiveMsg::Error(err)),
+            }
         }
     }
     if let Some(mut current) = adapter {
@@ -322,6 +326,7 @@ mod smoke_tests {
                         events.push(e);
                     }
                     LiveMsg::Error(e) => errors.push(e),
+                    LiveMsg::Sent => {}
                 }
             }
             let has_text = events.iter().any(|e| matches!(e, AgentEvent::Text(_)));

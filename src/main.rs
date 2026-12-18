@@ -24,6 +24,7 @@ mod orchestrator;
 mod panels;
 mod picker;
 mod pipeline;
+mod queue;
 mod roles;
 mod session;
 mod settings;

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::event::AgentEvent;
+use crate::queue::MessageQueue;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -61,6 +62,30 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Queue sidecar of `id` (feature 071): `.json`, so `list` never mistakes it
+    /// for a session.
+    fn queue_path(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.queue.json"))
+    }
+
+    /// Saves the queued messages of `id`; an empty queue removes the file.
+    pub fn save_queue(&self, id: &str, queue: &MessageQueue) -> io::Result<()> {
+        if queue.is_empty() {
+            return match fs::remove_file(self.queue_path(id)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        self.ensure_root()?;
+        fs::write(self.queue_path(id), queue.to_json())
+    }
+
+    /// Queued messages saved for `id`; `None` when there are none.
+    pub fn load_queue(&self, id: &str, max: usize) -> Option<MessageQueue> {
+        let text = fs::read_to_string(self.queue_path(id)).ok()?;
+        MessageQueue::from_json(&text, max).filter(|q| !q.is_empty())
+    }
+
     pub fn load(&self, id: &str) -> io::Result<(SessionMeta, Vec<AgentEvent>)> {
         let file = File::open(self.path(id))?;
         let mut lines = BufReader::new(file).lines();
@@ -93,6 +118,7 @@ impl SessionStore {
                 format!("id de sesion no valido: {id}"),
             ));
         }
+        let _ = fs::remove_file(self.queue_path(id));
         match fs::remove_file(self.path(id)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
@@ -187,6 +213,32 @@ mod tests {
         let ids: Vec<&str> = metas.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["b", "c", "a"]);
 
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn queue_survives_reopen_and_empty_queue_removes_file() {
+        let root = temp_root("queue");
+        let store = SessionStore::new(root.clone());
+        store.create(&meta("s1", 1)).expect("create");
+        let mut q = MessageQueue::new(10);
+        q.push("uno", false).unwrap();
+        q.push("dos", true).unwrap();
+        q.begin_send(true).unwrap();
+        store.save_queue("s1", &q).expect("save");
+        assert_eq!(store.list().unwrap().len(), 1, "sidecar is not a session");
+        let back = SessionStore::new(root.clone())
+            .load_queue("s1", 10)
+            .expect("load");
+        assert_eq!(back.len(), 2);
+        assert!(back.in_flight().is_none());
+        store
+            .save_queue("s1", &MessageQueue::new(10))
+            .expect("save");
+        assert!(store.load_queue("s1", 10).is_none());
+        store.save_queue("s1", &q).expect("save");
+        store.delete("s1").expect("delete");
+        assert!(store.load_queue("s1", 10).is_none(), "delete removes it");
         fs::remove_dir_all(&root).expect("cleanup");
     }
 

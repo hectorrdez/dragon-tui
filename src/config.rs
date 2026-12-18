@@ -264,6 +264,11 @@ pub struct ChatConfig {
     pub fold_long: u16,
     /// Model, tokens and cost under each answer, when known.
     pub turn_footer: bool,
+    /// Message queue while the agent works (feature 071).
+    pub queue_mode: crate::queue::QueueMode,
+    /// Most messages a queue holds: 5, 10 or 20.
+    pub queue_max: u8,
+    pub queue_send: crate::queue::QueueSend,
 }
 
 impl Default for ChatConfig {
@@ -280,11 +285,24 @@ impl Default for ChatConfig {
             group_tools: true,
             fold_long: 40,
             turn_footer: true,
+            queue_mode: crate::queue::QueueMode::default(),
+            queue_max: crate::queue::DEFAULT_MAX as u8,
+            queue_send: crate::queue::QueueSend::default(),
         }
     }
 }
 
 impl ChatConfig {
+    /// `queue_max` snapped to 5, 10 or 20.
+    pub fn queue_cap(&self) -> usize {
+        usize::from(crate::queue::snap_max(self.queue_max))
+    }
+
+    /// Moves `queue_max` by `step` through 5, 10 and 20, wrapping.
+    pub fn step_queue_max(&mut self, step: isize) {
+        self.queue_max = crate::queue::step_max(self.queue_max, step);
+    }
+
     /// `input_max_lines` kept inside its bounds (a hand-edited file may not).
     pub fn max_lines(&self) -> usize {
         usize::from(self.input_max_lines.clamp(INPUT_LINES_MIN, INPUT_LINES_MAX))
@@ -819,6 +837,9 @@ mod tests {
                 group_tools: false,
                 fold_long: 80,
                 turn_footer: false,
+                queue_mode: crate::queue::QueueMode::Direct,
+                queue_max: 20,
+                queue_send: crate::queue::QueueSend::Manual,
             },
             ..AppConfig::default()
         };
@@ -841,6 +862,15 @@ mod tests {
         assert_eq!(partial.thinking_indicator, ThinkingIndicator::Animated);
         assert!(partial.group_tools && partial.turn_footer);
         assert_eq!(partial.fold_long, 40);
+        assert_eq!(
+            partial.queue_mode,
+            crate::queue::QueueMode::Queue,
+            "071 keys"
+        );
+        assert_eq!(partial.queue_cap(), 10);
+        assert_eq!(partial.queue_send, crate::queue::QueueSend::Automatic);
+        std::fs::write(dir.join(CONFIG_FILE), r#"{"chat": {"queue_max": 7}}"#).unwrap();
+        assert_eq!(AppConfig::load(&dir).0.chat.queue_cap(), 10, "snapped");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -868,6 +898,18 @@ mod tests {
         );
         assert_eq!(yes_no(true), "si");
         assert_eq!(yes_no(false), "no");
+    }
+
+    #[test]
+    fn queue_max_steps_through_5_10_20() {
+        let mut chat = ChatConfig::default();
+        assert_eq!(chat.queue_max, 10);
+        chat.step_queue_max(1);
+        assert_eq!(chat.queue_max, 20);
+        chat.step_queue_max(1);
+        assert_eq!(chat.queue_max, 5);
+        chat.step_queue_max(-1);
+        assert_eq!(chat.queue_cap(), 20);
     }
 
     #[test]

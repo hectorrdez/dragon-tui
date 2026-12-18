@@ -94,6 +94,12 @@ pub enum Field {
     ChatGroupTools,
     ChatFold,
     ChatFooter,
+    /// Chat row only: queue or send straight to a busy agent (feature 071).
+    ChatQueueMode,
+    /// Chat row only: most queued messages per conversation.
+    ChatQueueMax,
+    /// Chat row only: queued messages leave by themselves or by key.
+    ChatQueueSend,
 }
 
 /// Model choice that opens the text input of the orchestrator model.
@@ -104,7 +110,7 @@ const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
 const NO_FIELDS: [Field; 0] = [];
 const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
 const GENERAL_FIELDS: [Field; 1] = [Field::ReducedMotion];
-const CHAT_FIELDS: [Field; 11] = [
+const CHAT_FIELDS: [Field; 14] = [
     Field::ChatHeaders,
     Field::ChatDensity,
     Field::ChatSystem,
@@ -116,6 +122,9 @@ const CHAT_FIELDS: [Field; 11] = [
     Field::ChatGroupTools,
     Field::ChatFold,
     Field::ChatFooter,
+    Field::ChatQueueMode,
+    Field::ChatQueueMax,
+    Field::ChatQueueSend,
 ];
 
 pub struct SettingsScreen {
@@ -239,6 +248,9 @@ impl SettingsScreen {
                     | Field::ChatGroupTools
                     | Field::ChatFold
                     | Field::ChatFooter
+                    | Field::ChatQueueMode
+                    | Field::ChatQueueMax
+                    | Field::ChatQueueSend
             )
     }
 
@@ -295,6 +307,18 @@ impl SettingsScreen {
             }
             Field::ChatFooter => {
                 self.config.chat.turn_footer = !self.config.chat.turn_footer;
+                self.save();
+            }
+            Field::ChatQueueMode => {
+                self.config.chat.queue_mode = self.config.chat.queue_mode.step(step);
+                self.save();
+            }
+            Field::ChatQueueMax => {
+                self.config.chat.step_queue_max(step);
+                self.save();
+            }
+            Field::ChatQueueSend => {
+                self.config.chat.queue_send = self.config.chat.queue_send.step(step);
                 self.save();
             }
             Field::Args => {}
@@ -455,7 +479,10 @@ impl SettingsScreen {
             | Field::ChatThinking
             | Field::ChatGroupTools
             | Field::ChatFold
-            | Field::ChatFooter => self.step(1),
+            | Field::ChatFooter
+            | Field::ChatQueueMode
+            | Field::ChatQueueMax
+            | Field::ChatQueueSend => self.step(1),
             Field::Args => {
                 let current = if self.on_orchestrator() {
                     self.orch().extra_args
@@ -942,6 +969,27 @@ fn chat_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
             Field::ChatFooter,
             "Pie de turno:   ",
             format!("< {} >", config::yes_no(chat.turn_footer)),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatQueueMode,
+            "Cola mensajes:  ",
+            format!("< {} >", chat.queue_mode.label()),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatQueueMax,
+            "Tope de cola:   ",
+            format!("< {} >", chat.queue_cap()),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatQueueSend,
+            "Envio de cola:  ",
+            format!("< {} >", chat.queue_send.label()),
             false,
         ),
         Line::styled(
@@ -1716,6 +1764,15 @@ mod tests {
             assert_eq!(screen.field, field);
             screen.step(1);
         }
+        for field in [
+            Field::ChatQueueMode,
+            Field::ChatQueueMax,
+            Field::ChatQueueSend,
+        ] {
+            screen.toggle_field();
+            assert_eq!(screen.field, field);
+            screen.step(1);
+        }
         let saved = AppConfig::load(&dir).0.chat;
         assert_eq!(saved.turn_separator, crate::config::TurnSeparator::Space);
         assert_eq!(saved.code_frames, crate::config::CodeFrames::Simple);
@@ -1726,6 +1783,9 @@ mod tests {
         assert!(!saved.group_tools);
         assert_eq!(saved.fold_long, 80);
         assert!(!saved.turn_footer);
+        assert_eq!(saved.queue_mode, crate::queue::QueueMode::Direct);
+        assert_eq!(saved.queue_max, 20);
+        assert_eq!(saved.queue_send, crate::queue::QueueSend::Manual);
         screen.toggle_field();
         assert_eq!(screen.field, Field::ChatHeaders, "tab wraps");
         assert_eq!(saved.input_style, crate::config::InputStyle::Line);
@@ -1733,7 +1793,7 @@ mod tests {
         assert_eq!(saved.headers, HeaderStyle::Compact);
         assert_eq!(saved.density, Density::Compact);
         assert_eq!(saved.system_lines, SystemLines::Hide);
-        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 32)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 40)).unwrap();
         terminal
             .draw(|frame| render(frame, frame.area(), &screen))
             .unwrap();
