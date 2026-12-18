@@ -194,6 +194,11 @@ impl Picker {
         }
     }
 
+    /// Pasted text goes to the free-text answer while it is being typed (feature 070).
+    pub fn paste(&mut self, text: &str) -> bool {
+        self.typing && crate::text_input::paste_line(&mut self.other, text)
+    }
+
     fn on_text_key(&mut self, key: KeyEvent) -> PickerResult {
         match key.code {
             KeyCode::Esc => {
@@ -608,5 +613,27 @@ mod tests {
     fn empty_picker_renders_nothing() {
         let text = draw(&Picker::default(), 40, 10);
         assert!(text.trim().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn paste_goes_to_free_text_only_while_typing() {
+        let mut p = Picker::default();
+        p.push(PickerQuestion {
+            id: "q".into(),
+            header: "h".into(),
+            question: "pregunta".into(),
+            options: vec![],
+            multi_select: false,
+        });
+        assert!(!p.paste("ignorado"), "not typing");
+        assert!(p.other.is_empty());
+        p.typing = true;
+        assert!(!p.paste("uno\r\ndos"));
+        assert_eq!(p.other, "uno dos");
     }
 }

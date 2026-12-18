@@ -235,6 +235,15 @@ impl NewConversationDialog {
         }
     }
 
+    /// Pasted text goes to the focused text field, on one line (feature 070).
+    /// True when the paste was truncated.
+    pub fn paste(&mut self, text: &str) -> bool {
+        match self.text_mut() {
+            Some(buf) => crate::text_input::paste_line(buf, text),
+            None => false,
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
         self.sync_models();
         match key.code {
@@ -830,5 +839,23 @@ mod tests {
             let expected = format!("{} {}", kind.icon().unicode(), kind.label());
             assert!(text.contains(&expected), "missing {expected}");
         }
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn paste_into_title_stays_on_one_line() {
+        let mut dialog = NewConversationDialog::new();
+        dialog.field = Field::Title;
+        assert!(!dialog.paste("proyecto\r\nnuevo"));
+        assert_eq!(dialog.title, "proyecto nuevo");
+        // Paste never confirms: the dialog is still pending.
+        assert!(matches!(
+            dialog.handle_key(KeyEvent::from(KeyCode::Char('x'))),
+            DialogResult::Pending
+        ));
     }
 }

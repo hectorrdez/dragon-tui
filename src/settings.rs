@@ -418,6 +418,14 @@ impl SettingsScreen {
         }
     }
 
+    /// Pasted text goes to the field being edited, on one line (feature 070).
+    pub fn paste(&mut self, text: &str) -> bool {
+        match self.editing.as_mut() {
+            Some(buffer) => crate::text_input::paste_line(buffer, text),
+            None => false,
+        }
+    }
+
     /// Keys while typing: Enter saves, Esc cancels.
     pub fn edit_key(&mut self, key: KeyEvent) {
         let Some(buffer) = self.editing.as_mut() else {
@@ -1606,5 +1614,19 @@ mod tests {
             "{text}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn paste_into_edited_field_is_one_line() {
+        let mut screen = SettingsScreen::open(std::env::temp_dir().join("dragon-070-settings"));
+        assert!(!screen.paste("x"), "nothing is being edited");
+        screen.editing = Some(String::new());
+        assert!(!screen.paste("--a\r\n--b"));
+        assert_eq!(screen.editing.as_deref(), Some("--a --b"));
     }
 }

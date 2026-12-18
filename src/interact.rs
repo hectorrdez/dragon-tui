@@ -467,6 +467,16 @@ impl Interact {
         it
     }
 
+    /// Pasted text for the open prompt or the typed line, following the key
+    /// routing of `handle_key` (feature 070). Never sends. True when truncated.
+    pub fn paste(&mut self, text: &str) -> bool {
+        if let Some(prompt) = self.prompt.as_mut() {
+            return prompt.field == PromptField::Model
+                && crate::text_input::paste_line(&mut prompt.model, text);
+        }
+        self.typing && self.input.paste(text)
+    }
+
     /// True while keys must reach `handle_key` untouched (typing or prompt open).
     pub fn captures_input(&self) -> bool {
         self.typing || self.prompt.is_some()
@@ -1992,5 +2002,40 @@ mod tests {
         );
         assert_eq!(chat_top(total, 8, used), 0);
         assert_eq!(chat_top(total, 8, 0), total - 8);
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    struct NullFactory;
+
+    impl AdapterFactory for NullFactory {
+        fn make(&self, _kind: &str, _model: &str) -> Box<dyn AgentAdapter> {
+            unimplemented!("paste never starts an agent")
+        }
+    }
+
+    #[test]
+    fn multiline_paste_fills_the_typed_line_without_sending() {
+        let mut it = Interact::new(Arc::new(NullFactory));
+        assert!(!it.paste("ignorado"), "not typing, no prompt");
+        assert!(it.input.is_empty());
+        it.start_typing(None);
+        assert!(!it.paste("linea uno\r\nlinea dos\n"));
+        assert_eq!(it.input.as_str(), "linea uno\nlinea dos\n");
+        assert!(it.typing, "paste keeps typing mode, nothing was sent");
+    }
+
+    #[test]
+    fn paste_into_spawn_prompt_model_is_one_line() {
+        let mut it = Interact::new(Arc::new(NullFactory));
+        it.prompt = Some(SpawnPrompt::new());
+        it.prompt.as_mut().unwrap().field = PromptField::Model;
+        assert!(!it.paste("modelo\r\nnuevo"));
+        assert_eq!(it.prompt.as_ref().unwrap().model, "modelo nuevo");
+        // The typed line is not touched while the prompt is open.
+        assert!(it.input.is_empty());
     }
 }

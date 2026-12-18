@@ -30,6 +30,31 @@ pub fn is_text_key(key: &KeyEvent) -> Option<char> {
     (ctrl == alt).then_some(c)
 }
 
+/// Largest paste taken at once, in chars. Longer text is cut and the user is told (feature 070).
+pub const PASTE_MAX_CHARS: usize = 100_000;
+
+/// Pasted text ready for a field: CRLF and CR become LF, and a single-line field
+/// turns every line break into a space. Cut to `PASTE_MAX_CHARS`; the flag is
+/// true when something was cut.
+pub fn clean_paste(text: &str, single_line: bool) -> (String, bool) {
+    let mut out = text.replace("\r\n", "\n").replace('\r', "\n");
+    if single_line {
+        out = out.replace('\n', " ");
+    }
+    let truncated = out.chars().count() > PASTE_MAX_CHARS;
+    if truncated {
+        out = out.chars().take(PASTE_MAX_CHARS).collect();
+    }
+    (out, truncated)
+}
+
+/// Appends pasted text to a single-line `String` field. True when it was truncated.
+pub fn paste_line(buf: &mut String, text: &str) -> bool {
+    let (clean, truncated) = clean_paste(text, true);
+    buf.push_str(&clean);
+    truncated
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TextInput {
     text: String,
@@ -88,6 +113,14 @@ impl TextInput {
     pub fn take(&mut self) -> String {
         self.cursor = 0;
         std::mem::take(&mut self.text)
+    }
+
+    /// Inserts pasted text at the cursor (multi-line allowed). True when it was truncated.
+    pub fn paste(&mut self, text: &str) -> bool {
+        let (clean, truncated) = clean_paste(text, false);
+        self.text.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
+        truncated
     }
 
     pub fn insert(&mut self, c: char) {
@@ -578,5 +611,51 @@ mod tests {
         );
         assert_eq!(is_text_key(&enter), None);
         assert_eq!(is_text_key(&backspace), None);
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn crlf_and_cr_become_lf() {
+        assert_eq!(
+            clean_paste("a\r\nb\rc\n", false),
+            ("a\nb\nc\n".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn single_line_turns_breaks_into_spaces() {
+        assert_eq!(
+            clean_paste("uno\r\ndos\ntres", true),
+            ("uno dos tres".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn long_paste_is_cut_and_flagged() {
+        let text = "é".repeat(PASTE_MAX_CHARS + 5);
+        let (clean, truncated) = clean_paste(&text, false);
+        assert!(truncated);
+        assert_eq!(clean.chars().count(), PASTE_MAX_CHARS);
+    }
+
+    #[test]
+    fn paste_inserts_at_cursor_and_keeps_the_rest() {
+        let mut input = TextInput::new();
+        input.set("hola fin");
+        input.cursor = 5;
+        assert!(!input.paste("mundo\r\nun"));
+        assert_eq!(input.as_str(), "hola mundo\nunfin");
+        assert_eq!(input.before_cursor(), "hola mundo\nun");
+    }
+
+    #[test]
+    fn paste_line_pushes_one_line() {
+        let mut buf = String::from("a");
+        assert!(!paste_line(&mut buf, "b\r\nc"));
+        assert_eq!(buf, "ab c");
     }
 }

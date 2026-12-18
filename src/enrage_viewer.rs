@@ -290,6 +290,14 @@ impl EnrageViewer {
         self.prompt.is_some()
     }
 
+    /// Pasted text goes to the file path prompt, on one line (feature 070).
+    pub fn paste(&mut self, text: &str) -> bool {
+        match self.prompt.as_mut() {
+            Some(buf) => crate::text_input::paste_line(buf, text),
+            None => false,
+        }
+    }
+
     pub fn open_prompt(&mut self) {
         self.prompt = Some(String::new());
     }

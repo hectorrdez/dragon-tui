@@ -977,6 +977,55 @@ impl App {
         }
     }
 
+    /// Bracketed paste (feature 070): the text goes into the field that would
+    /// take typed keys, at the cursor. Nothing is sent or confirmed; the `/` and
+    /// `@` menus refresh with the new text.
+    pub fn on_paste(&mut self, text: &str) {
+        if self.transition.is_some() || self.confirm.is_some() {
+            return;
+        }
+        let truncated = if let Some(dialog) = self.dialog.as_mut() {
+            dialog.paste(text)
+        } else if self.viewer.is_some() {
+            return;
+        } else if let Some(prompt) = self.save_prompt.as_mut() {
+            prompt.paste(text)
+        } else if let Some(id) = self.active_picker_session() {
+            self.pickers
+                .get_mut(&id)
+                .is_some_and(|picker| picker.paste(text))
+        } else if let Some(settings) = self.settings.as_mut() {
+            settings.paste(text)
+        } else if self.open_detail.is_some() {
+            return;
+        } else if self.enrage_active {
+            self.enrage_paste(text)
+        } else if self.focus == Focus::Chat {
+            self.input.paste(text)
+        } else {
+            return;
+        };
+        if truncated {
+            self.notice = Some(format!(
+                "pegado recortado a {} caracteres",
+                crate::text_input::PASTE_MAX_CHARS
+            ));
+        }
+        self.after_menu_key();
+    }
+
+    /// Paste into Enrage: the file path prompt, else the typed line. Other
+    /// Enrage views take no text.
+    fn enrage_paste(&mut self, text: &str) -> bool {
+        let Some(state) = self.enrage.as_mut() else {
+            return false;
+        };
+        if state.viewer.prompting() {
+            return state.viewer.paste(text);
+        }
+        self.interact.paste(text)
+    }
+
     /// Active session that has a question waiting, if any.
     fn active_picker_session(&self) -> Option<String> {
         let id = self.active.as_ref()?;
@@ -4813,5 +4862,42 @@ mod tests {
             "reloads"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn chat_multiline_paste_inserts_whole_text_and_never_sends() {
+        let mut app = App::seeded();
+        app.focus = Focus::Chat;
+        let before = app.messages.len();
+        app.on_paste("uno\r\ndos\rtres");
+        assert_eq!(app.input.as_str(), "uno\ndos\ntres");
+        assert_eq!(app.messages.len(), before, "nothing was sent");
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn chat_paste_over_the_cap_is_cut_with_notice() {
+        let mut app = App::seeded();
+        app.focus = Focus::Chat;
+        app.on_paste(&"a".repeat(crate::text_input::PASTE_MAX_CHARS + 1));
+        assert_eq!(app.input.as_str().len(), crate::text_input::PASTE_MAX_CHARS);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("recortado"))
+        );
+    }
+
+    #[test]
+    fn paste_outside_text_fields_is_ignored() {
+        let mut app = App::seeded();
+        app.focus = Focus::Agents;
+        app.on_paste("texto\nsuelto");
+        assert!(app.input.is_empty());
     }
 }
