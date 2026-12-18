@@ -9,6 +9,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::actions::{self, Action, Launcher, SavePrompt, SaveResult};
 use crate::agent::event::AgentEvent;
 use crate::blocks::{self, Block, BlockState, HitTarget};
+use crate::chat_polish::spinner_frame;
 use crate::completion;
 use crate::config::AppConfig;
 use crate::enrage::EnrageState;
@@ -254,6 +255,7 @@ impl App {
         let reduced_motion_config = app_config.reduced_motion;
         let mut interact = interact;
         interact.chat_cfg = app_config.chat;
+        interact.reduced_motion = reduced_motion_env || app_config.reduced_motion;
         Self {
             should_quit: false,
             focus: Focus::Chat,
@@ -457,6 +459,34 @@ impl App {
                         result: None,
                     })
                 })
+            }
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                ..
+            } => {
+                let model = self
+                    .agents
+                    .agents
+                    .iter()
+                    .find(|a| a.id == session_id)
+                    .map(|a| a.model.clone())
+                    .unwrap_or_default();
+                // The report belongs to the turn being answered.
+                if let Some(last) = self
+                    .chat_mut(session_id)
+                    .last_mut()
+                    .filter(|m| m.role == Role::Agent)
+                {
+                    blocks::add_usage(
+                        &mut last.blocks,
+                        &model,
+                        *input_tokens,
+                        *output_tokens,
+                        *cost_usd,
+                    );
+                }
             }
             AgentEvent::ToolResult {
                 id,
@@ -1070,6 +1100,7 @@ impl App {
             // The chat options apply live to all three chats (feature 067).
             self.interact.chat_cfg = settings.config.chat;
         }
+        self.interact.reduced_motion = self.reduced_motion;
     }
 
     /// Keys while the settings screen is open: Esc or F2 closes it, Up/Down select.
@@ -1413,7 +1444,13 @@ impl App {
             return false;
         };
         let cwd = self.enrage_cwd();
-        let items = blocks::items(&self.interact.transcript(&id), &id);
+        let items = blocks::items_for(
+            &self.interact.transcript(&id),
+            &id,
+            &self.interact.chat_cfg,
+            &self.interact.blocks,
+            false,
+        );
         let focused = self
             .interact
             .blocks
@@ -1773,16 +1810,35 @@ impl App {
             state: &self.blocks,
             cwd: &self.session_cwd(),
             chat: self.interact.chat_cfg,
+            thinking: self
+                .active_busy()
+                .then(|| spinner_frame(self.reduced_motion)),
+        })
+    }
+
+    /// True while the active conversation's agent is working on a turn.
+    fn active_busy(&self) -> bool {
+        self.active.as_deref().is_some_and(|id| {
+            self.agents
+                .agents
+                .iter()
+                .any(|a| a.id == id && a.status == Status::Running)
         })
     }
 
     /// Moves the block focus by `delta` blocks; false when the chat has none.
     fn move_block_focus(&mut self, delta: isize) -> bool {
         let session = self.session_key();
-        let keys: Vec<String> = blocks::items(&self.messages, &session)
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
+        let keys: Vec<String> = blocks::items_for(
+            &self.messages,
+            &session,
+            &self.interact.chat_cfg,
+            &self.blocks,
+            false,
+        )
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
         if keys.is_empty() {
             return false;
         }
@@ -1831,9 +1887,15 @@ impl App {
 
     fn expand_all_blocks(&mut self) {
         let session = self.session_key();
-        let keys = blocks::items(&self.messages, &session)
-            .into_iter()
-            .map(|(key, _)| key);
+        let keys = blocks::items_for(
+            &self.messages,
+            &session,
+            &self.interact.chat_cfg,
+            &self.blocks,
+            true,
+        )
+        .into_iter()
+        .map(|(key, _)| key);
         self.blocks.expand_all(keys);
     }
 
@@ -4327,6 +4389,8 @@ mod tests {
             created_at: 1,
         };
         let mut app = App::with_store_root(root.join("store"));
+        // These tests click single tool rows; grouping has its own tests.
+        app.interact.chat_cfg.group_tools = false;
         SessionStore::new(root.join("store")).create(&meta).unwrap();
         app.conversations.push(meta);
         app.active = Some("s1".into());
@@ -4862,6 +4926,127 @@ mod tests {
             "reloads"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn usage_event(input: u64, output: u64, cost: Option<f64>) -> AgentEvent {
+        AgentEvent::Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: cost,
+        }
+    }
+
+    #[test]
+    fn usage_events_become_one_footer_per_turn_in_the_chat() {
+        let mut fx = fixture("footer");
+        let app = &mut fx.app;
+        app.agents
+            .agents
+            .push(AgentInfo::new("s1", "t", "sonnet-x", Status::Running));
+        live(app, AgentEvent::Text("respuesta".into()));
+        live(app, usage_event(1200, 300, Some(0.01)));
+        live(app, usage_event(100, 50, Some(0.02)));
+        let usage: Vec<&Block> = app
+            .messages
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .filter(|b| matches!(b, Block::Usage { .. }))
+            .collect();
+        assert_eq!(usage.len(), 1, "summed in one block");
+        let text = all_text(app);
+        assert!(text.contains("sonnet-x"), "{text}");
+        assert!(text.contains("1.3k ent / 350 sal"), "{text}");
+        assert!(text.contains("$0.0300"), "{text}");
+        app.interact.chat_cfg.turn_footer = false;
+        assert!(!all_text(app).contains("1.3k ent"));
+    }
+
+    #[test]
+    fn usage_without_an_agent_message_is_ignored_in_the_chat() {
+        let mut fx = fixture("footer-none");
+        live(&mut fx.app, usage_event(5, 5, None));
+        assert!(fx.app.messages.is_empty());
+    }
+
+    #[test]
+    fn grouped_tools_are_one_focus_stop_and_expand_with_enter() {
+        let mut fx = fixture("group-focus");
+        let app = &mut fx.app;
+        app.interact.chat_cfg.group_tools = true;
+        for i in 0..3 {
+            live(
+                app,
+                call(
+                    &format!("t{i}"),
+                    "Bash",
+                    serde_json::json!({"command": "ls"}),
+                ),
+            );
+        }
+        let text = all_text(app);
+        assert!(text.contains("3 herramientas"), "{text}");
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.blocks.focus.as_deref(), Some("s1/0/0/g"));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.blocks.is_expanded("s1/0/0/g"));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(
+            app.blocks.focus.as_deref(),
+            Some("s1/0/0/0"),
+            "calls reachable once open"
+        );
+        app.on_key(key(KeyCode::Char('-')));
+        assert!(app.blocks.expanded.is_empty());
+        app.on_key(key(KeyCode::Char('+')));
+        assert!(app.blocks.is_expanded("s1/0/0/g") && app.blocks.is_expanded("s1/0/2/0"));
+    }
+
+    #[test]
+    fn thinking_row_shows_while_the_agent_runs_and_obeys_the_option() {
+        let mut fx = fixture("thinking");
+        let app = &mut fx.app;
+        app.agents
+            .agents
+            .push(AgentInfo::new("s1", "t", "m", Status::Running));
+        app.messages.push(ChatMessage::new(Role::User, "hola"));
+        assert!(
+            app.chat_layout(40)
+                .lines
+                .iter()
+                .any(|l| l.to_string().contains("pensando"))
+        );
+        app.interact.chat_cfg.thinking_indicator = crate::config::ThinkingIndicator::Hidden;
+        assert!(
+            !app.chat_layout(40)
+                .lines
+                .iter()
+                .any(|l| l.to_string().contains("pensando"))
+        );
+        app.interact.chat_cfg.thinking_indicator = crate::config::ThinkingIndicator::Animated;
+        app.agents.agents[0].status = Status::Idle;
+        assert!(
+            !app.chat_layout(40)
+                .lines
+                .iter()
+                .any(|l| l.to_string().contains("pensando"))
+        );
+    }
+
+    #[test]
+    fn reduced_motion_freezes_the_spinner() {
+        let mut fx = fixture("thinking-still");
+        let app = &mut fx.app;
+        app.agents
+            .agents
+            .push(AgentInfo::new("s1", "t", "m", Status::Running));
+        app.messages.push(ChatMessage::new(Role::User, "hola"));
+        app.reduced_motion = true;
+        let a = app.chat_layout(40).lines.last().unwrap().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let b = app.chat_layout(40).lines.last().unwrap().to_string();
+        assert_eq!(a, b);
     }
 }
 

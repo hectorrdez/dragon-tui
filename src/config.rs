@@ -199,6 +199,46 @@ pub enum InputStyle {
     Line,
 }
 
+/// Separator drawn before each user turn (feature 069).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TurnSeparator {
+    /// A thin rule.
+    #[default]
+    Line,
+    /// An extra blank row.
+    Space,
+    /// Nothing.
+    None,
+}
+
+/// Look of the code blocks of the chat (feature 069).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeFrames {
+    /// Box with a language header.
+    #[default]
+    Frame,
+    /// Indented rows, as before.
+    Simple,
+}
+
+/// "Thinking..." row while an answer is awaited (feature 069).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingIndicator {
+    /// Moving spinner (still when motion is reduced).
+    #[default]
+    Animated,
+    /// Fixed glyph.
+    Static,
+    /// No row.
+    Hidden,
+}
+
+/// Longest answer (rows) before "ver mas" folds it; 0 = never (feature 069).
+pub const FOLD_STEPS: [u16; 4] = [0, 20, 40, 80];
+
 /// Bounds of `ChatConfig::input_max_lines`.
 pub const INPUT_LINES_MIN: u8 = 3;
 pub const INPUT_LINES_MAX: u8 = 12;
@@ -215,6 +255,15 @@ pub struct ChatConfig {
     pub input_style: InputStyle,
     /// Most text rows the input box grows to (3 to 12).
     pub input_max_lines: u8,
+    pub turn_separator: TurnSeparator,
+    pub code_frames: CodeFrames,
+    pub thinking_indicator: ThinkingIndicator,
+    /// Consecutive tool calls collapse into one summary row.
+    pub group_tools: bool,
+    /// Rows an answer may have before it is folded; 0 = never (see `FOLD_STEPS`).
+    pub fold_long: u16,
+    /// Model, tokens and cost under each answer, when known.
+    pub turn_footer: bool,
 }
 
 impl Default for ChatConfig {
@@ -225,6 +274,12 @@ impl Default for ChatConfig {
             system_lines: SystemLines::default(),
             input_style: InputStyle::default(),
             input_max_lines: INPUT_LINES_DEFAULT,
+            turn_separator: TurnSeparator::default(),
+            code_frames: CodeFrames::default(),
+            thinking_indicator: ThinkingIndicator::default(),
+            group_tools: true,
+            fold_long: 40,
+            turn_footer: true,
         }
     }
 }
@@ -240,6 +295,18 @@ impl ChatConfig {
         let span = isize::from(INPUT_LINES_MAX - INPUT_LINES_MIN) + 1;
         let at = self.max_lines() as isize - isize::from(INPUT_LINES_MIN);
         self.input_max_lines = (at + step).rem_euclid(span) as u8 + INPUT_LINES_MIN;
+    }
+}
+
+impl ChatConfig {
+    /// Moves `fold_long` through `FOLD_STEPS` (an unknown value counts as the first).
+    pub fn step_fold(&mut self, step: isize) {
+        self.fold_long = cycle(&FOLD_STEPS, self.fold_long, step);
+    }
+
+    /// Fold threshold in rows, `None` when answers are never folded.
+    pub fn fold_rows(&self) -> Option<usize> {
+        (self.fold_long > 0).then_some(usize::from(self.fold_long))
     }
 }
 
@@ -287,6 +354,52 @@ impl InputStyle {
             Self::Line => "linea",
         }
     }
+}
+
+impl TurnSeparator {
+    pub fn step(self, step: isize) -> Self {
+        cycle(&[Self::Line, Self::Space, Self::None], self, step)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Line => "linea",
+            Self::Space => "espacio",
+            Self::None => "ninguno",
+        }
+    }
+}
+
+impl CodeFrames {
+    pub fn step(self, step: isize) -> Self {
+        cycle(&[Self::Frame, Self::Simple], self, step)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Frame => "marco",
+            Self::Simple => "simple",
+        }
+    }
+}
+
+impl ThinkingIndicator {
+    pub fn step(self, step: isize) -> Self {
+        cycle(&[Self::Animated, Self::Static, Self::Hidden], self, step)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Animated => "animado",
+            Self::Static => "estatico",
+            Self::Hidden => "oculto",
+        }
+    }
+}
+
+/// "si" / "no" label of an on/off chat option.
+pub fn yes_no(on: bool) -> &'static str {
+    if on { "si" } else { "no" }
 }
 
 impl SystemLines {
@@ -700,6 +813,12 @@ mod tests {
                 system_lines: SystemLines::Hide,
                 input_style: InputStyle::Line,
                 input_max_lines: 9,
+                turn_separator: TurnSeparator::Space,
+                code_frames: CodeFrames::Simple,
+                thinking_indicator: ThinkingIndicator::Hidden,
+                group_tools: false,
+                fold_long: 80,
+                turn_footer: false,
             },
             ..AppConfig::default()
         };
@@ -713,7 +832,42 @@ mod tests {
         assert_eq!(partial.headers, HeaderStyle::Full);
         assert_eq!(partial.input_style, InputStyle::Box, "068 keys default");
         assert_eq!(partial.input_max_lines, 5);
+        assert_eq!(
+            partial.turn_separator,
+            TurnSeparator::Line,
+            "069 keys default"
+        );
+        assert_eq!(partial.code_frames, CodeFrames::Frame);
+        assert_eq!(partial.thinking_indicator, ThinkingIndicator::Animated);
+        assert!(partial.group_tools && partial.turn_footer);
+        assert_eq!(partial.fold_long, 40);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn polish_options_cycle_and_wrap() {
+        let mut chat = ChatConfig::default();
+        assert_eq!(chat.fold_rows(), Some(40));
+        chat.step_fold(1);
+        assert_eq!(chat.fold_long, 80);
+        chat.step_fold(1);
+        assert_eq!(chat.fold_long, 0);
+        assert_eq!(chat.fold_rows(), None, "0 = never");
+        chat.step_fold(-1);
+        assert_eq!(chat.fold_long, 80);
+        chat.fold_long = 33;
+        chat.step_fold(1);
+        assert_eq!(chat.fold_long, 20, "unknown value restarts the cycle");
+        assert_eq!(TurnSeparator::None.step(1), TurnSeparator::Line);
+        assert_eq!(TurnSeparator::Line.step(-1), TurnSeparator::None);
+        assert_eq!(CodeFrames::Frame.step(1), CodeFrames::Simple);
+        assert_eq!(CodeFrames::Simple.step(1), CodeFrames::Frame);
+        assert_eq!(
+            ThinkingIndicator::Hidden.step(1),
+            ThinkingIndicator::Animated
+        );
+        assert_eq!(yes_no(true), "si");
+        assert_eq!(yes_no(false), "no");
     }
 
     #[test]

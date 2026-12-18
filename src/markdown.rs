@@ -11,15 +11,16 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::blocks::wrap_hard;
 use crate::icons;
+use crate::md_table;
 use crate::theme;
 
-type Cell = (char, Style);
+pub(crate) type Cell = (char, Style);
 
-fn cw(c: char) -> usize {
+pub(crate) fn cw(c: char) -> usize {
     c.width().unwrap_or(0)
 }
 
-fn text_style() -> Style {
+pub(crate) fn text_style() -> Style {
     Style::new().fg(theme::TEXT)
 }
 
@@ -77,7 +78,42 @@ fn find_single(chars: &[char], from: usize, m: char) -> Option<usize> {
     None
 }
 
-fn parse_inline(chars: &[char], base: Style, out: &mut Vec<Cell>) {
+fn link_style() -> Style {
+    Style::new()
+        .fg(theme::ACCENT)
+        .add_modifier(Modifier::UNDERLINED)
+}
+
+/// `[text](url)` opening at `at`: index of the `]` and of the closing `)`.
+fn find_link(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    let close = chars[at + 1..].iter().position(|&c| c == ']')? + at + 1;
+    if close == at + 1 || chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let end = chars[close + 2..].iter().position(|&c| c == ')')? + close + 2;
+    let url = &chars[close + 2..end];
+    (!url.is_empty() && !url.iter().any(|c| c.is_whitespace())).then_some((close, end))
+}
+
+/// End (exclusive) of a bare `http(s)://` address starting at `at`; `at` when
+/// there is none. Trailing punctuation is left out.
+fn url_end(chars: &[char], at: usize) -> usize {
+    let rest: String = chars[at..].iter().take(8).collect();
+    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+        return at;
+    }
+    let mut end = at;
+    while end < chars.len() && !chars[end].is_whitespace() {
+        end += 1;
+    }
+    while end > at && matches!(chars[end - 1], '.' | ',' | ';' | ':' | ')' | '!' | '?') {
+        end -= 1;
+    }
+    let scheme = if rest.starts_with("https") { 8 } else { 7 };
+    if end > at + scheme { end } else { at }
+}
+
+pub(crate) fn parse_inline(chars: &[char], base: Style, out: &mut Vec<Cell>) {
     let n = chars.len();
     let mut i = 0;
     while i < n {
@@ -86,6 +122,24 @@ fn parse_inline(chars: &[char], base: Style, out: &mut Vec<Cell>) {
             out.push((chars[i + 1], base));
             i += 2;
             continue;
+        }
+        if c == '[' {
+            if let Some((text_end, url_end)) = find_link(chars, i) {
+                parse_inline(&chars[i + 1..text_end], base.patch(link_style()), out);
+                i = url_end + 1;
+                continue;
+            }
+            out.push((c, base));
+            i += 1;
+            continue;
+        }
+        if c == 'h' && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '(') {
+            let end = url_end(chars, i);
+            if end > i {
+                out.extend(chars[i..end].iter().map(|&x| (x, base.patch(link_style()))));
+                i = end;
+                continue;
+            }
         }
         if c == '`' {
             if let Some(off) = chars[i + 1..].iter().position(|&x| x == '`')
@@ -138,7 +192,7 @@ fn parse_inline(chars: &[char], base: Style, out: &mut Vec<Cell>) {
 }
 
 /// Greedy word wrap of styled chars; words longer than a row are hard-broken.
-fn wrap_cells(cells: &[Cell], width: usize) -> Vec<Vec<Cell>> {
+pub(crate) fn wrap_cells(cells: &[Cell], width: usize) -> Vec<Vec<Cell>> {
     let width = width.max(1);
     let mut words: Vec<(Style, Vec<Cell>)> = Vec::new();
     let mut gap: Option<Style> = None;
@@ -181,7 +235,7 @@ fn wrap_cells(cells: &[Cell], width: usize) -> Vec<Vec<Cell>> {
     rows
 }
 
-fn spans_of(cells: &[Cell]) -> Vec<Span<'static>> {
+pub(crate) fn spans_of(cells: &[Cell]) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut cur = String::new();
     let mut cur_style = Style::new();
@@ -251,25 +305,53 @@ fn split_lines(s: &str) -> Vec<String> {
     lines
 }
 
+/// Leading `[ ]` / `[x]` of a task item: (checked, rest of the text).
+fn task_marker(rest: &str) -> Option<(bool, &str)> {
+    if let Some(t) = rest.strip_prefix("[ ] ") {
+        return Some((false, t));
+    }
+    let tail = rest
+        .strip_prefix("[x] ")
+        .or_else(|| rest.strip_prefix("[X] "))?;
+    Some((true, tail))
+}
+
+/// Bullet glyph by nesting depth (two spaces per level).
+fn bullet_glyph(ascii: bool, depth: usize) -> &'static str {
+    if ascii {
+        return ["* ", "- ", "+ "][depth % 3];
+    }
+    ["• ", "◦ ", "▪ "][depth % 3]
+}
+
 /// Renders `text` as styled rows, each at most `width` columns wide.
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     let ascii = icons::ascii_mode();
+    let lines = split_lines(text);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_fence = false;
-    for line in split_lines(text) {
+    let mut at = 0;
+    while at < lines.len() {
+        let line = &lines[at];
+        at += 1;
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
             continue;
         }
         if in_fence {
-            for row in wrap_hard(&line, width) {
+            for row in wrap_hard(line, width) {
                 let pad = width.saturating_sub(row.chars().map(cw).sum());
                 out.push(Line::from(Span::styled(
                     format!("{row}{}", " ".repeat(pad)),
                     fence_style(),
                 )));
             }
+            continue;
+        }
+        if let Some((table, used)) = md_table::parse(&lines[at - 1..]) {
+            out.extend(md_table::render(&table, width));
+            at += used - 1;
             continue;
         }
         let indent = line.len() - line.trim_start_matches(' ').len();
@@ -302,26 +384,48 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             );
             continue;
         }
-        if let Some(rest) = body.strip_prefix('>') {
-            let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        if body.starts_with('>') {
+            // One bar per nesting level (`> > text`).
+            let mut rest = body;
+            let mut depth = 0;
+            while let Some(r) = rest.strip_prefix('>') {
+                rest = r.strip_prefix(' ').unwrap_or(r);
+                depth += 1;
+            }
+            let depth = depth.min(width.saturating_sub(4) / 2).max(1);
             let bar = if ascii { "| " } else { "│ " };
-            let span = Span::styled(bar, Style::new().fg(theme::ACCENT));
-            emit(&mut out, rest, base, vec![span.clone()], &[span], 2, width);
+            let span = Span::styled(bar.repeat(depth), Style::new().fg(theme::ACCENT));
+            emit(
+                &mut out,
+                rest,
+                base.add_modifier(Modifier::ITALIC),
+                vec![span.clone()],
+                &[span],
+                2 * depth,
+                width,
+            );
             continue;
         }
-        let bullet = ["- ", "* ", "+ "]
-            .iter()
-            .find_map(|m| body.strip_prefix(m).map(|r| (r, indent)));
-        if let Some((rest, _)) = bullet {
+        let bullet = ["- ", "* ", "+ "].iter().find_map(|m| body.strip_prefix(m));
+        if let Some(rest) = bullet {
             let n = max_indent(2);
-            let glyph = match (ascii, n > 0) {
-                (true, _) => "* ",
-                (false, false) => "• ",
-                (false, true) => "◦ ",
-            };
+            if let Some((checked, rest)) = task_marker(rest) {
+                let (glyph, color) = match (checked, ascii) {
+                    (true, false) => ("☑ ", theme::STATUS_RUNNING),
+                    (false, false) => ("☐ ", theme::ACCENT),
+                    (true, true) => ("[x] ", theme::STATUS_RUNNING),
+                    (false, true) => ("[ ] ", theme::ACCENT),
+                };
+                let marker_w = glyph.chars().map(cw).sum::<usize>();
+                let first = vec![spaces(n), Span::styled(glyph, Style::new().fg(color))];
+                let style = if checked { theme::dim() } else { base };
+                let cont = [spaces(n + marker_w)];
+                emit(&mut out, rest, style, first, &cont, n + marker_w, width);
+                continue;
+            }
             let first = vec![
                 spaces(n),
-                Span::styled(glyph, Style::new().fg(theme::ACCENT)),
+                Span::styled(bullet_glyph(ascii, n / 2), Style::new().fg(theme::ACCENT)),
             ];
             emit(&mut out, rest, base, first, &[spaces(n + 2)], n + 2, width);
             continue;
@@ -337,7 +441,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             emit(&mut out, rest, base, first, &cont, n + marker_w, width);
             continue;
         }
-        emit(&mut out, &line, base, Vec::new(), &[], 0, width);
+        emit(&mut out, line, base, Vec::new(), &[], 0, width);
     }
     out
 }
@@ -512,5 +616,79 @@ mod tests {
     fn long_word_is_hard_broken() {
         let got = rows("abcdefghij", 4);
         assert_eq!(got, vec!["abcd", "efgh", "ij"]);
+    }
+
+    #[test]
+    fn table_renders_aligned_columns_and_streams() {
+        let got = rows("| a | b |\n|---|---|\n| 1 | 22 |\nfin", 30);
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert!(got[1].contains('─') || got[1].contains('-'));
+        assert_eq!(got[3], "fin");
+        // Header alone is still plain text while streaming.
+        assert_eq!(rows("| a | b |", 30), vec!["| a | b |"]);
+        // A half-written row renders as a short row.
+        let partial = rows("| a | b |\n|---|---|\n| 1", 30);
+        assert_eq!(partial.len(), 3);
+    }
+
+    #[test]
+    fn table_rows_never_exceed_the_width() {
+        let text = "| clave | descripcion |\n|---|---|\n| a | texto largo de la celda |\n";
+        for w in [8usize, 14, 22, 40] {
+            let l = render(text, w);
+            assert!(
+                l.iter()
+                    .all(|r| plain(r).chars().map(cw).sum::<usize>() <= w)
+            );
+        }
+    }
+
+    #[test]
+    fn links_are_underlined_and_drop_their_target() {
+        let l = render("ver [la doc](https://x.io/a) y https://y.io/b.", 80);
+        assert_eq!(plain(&l[0]), "ver la doc y https://y.io/b.");
+        assert!(
+            style_of(&l, "la doc")
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert!(
+            style_of(&l, "https://y.io/b")
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        let dot = l[0].spans.last().unwrap();
+        assert!(!dot.style.add_modifier.contains(Modifier::UNDERLINED));
+        // Unclosed forms stay literal.
+        assert_eq!(rows("[txt](sin cierre", 80), vec!["[txt](sin cierre"]);
+        assert_eq!(rows("[solo] texto", 80), vec!["[solo] texto"]);
+    }
+
+    #[test]
+    fn task_items_show_check_boxes() {
+        let got = rows("- [ ] pendiente\n- [x] hecha\n  - [X] anidada", 80);
+        assert!(got[0].starts_with(['☐', '[']), "{got:?}");
+        assert!(got[1].starts_with(['☑', '[']));
+        assert!(got[1].ends_with("hecha") && !got[1].contains("[x]") || icons::ascii_mode());
+        assert!(got[2].starts_with("  "));
+        assert!(got[0].ends_with("pendiente"));
+        let l = render("- [x] hecha", 80);
+        assert_eq!(style_of(&l, "hecha").fg, theme::dim().fg);
+    }
+
+    #[test]
+    fn nested_quotes_repeat_bars_and_nested_bullets_change_glyph() {
+        let got = rows("> > hondo", 20);
+        assert!(
+            got[0].starts_with("│ │ ") || got[0].starts_with("| | "),
+            "{got:?}"
+        );
+        let got = rows("- a\n  - b\n    - c", 20);
+        let glyphs: Vec<char> = got
+            .iter()
+            .map(|r| r.trim_start().chars().next().unwrap())
+            .collect();
+        assert_eq!(glyphs.len(), 3);
+        assert!(glyphs[0] != glyphs[1] && glyphs[1] != glyphs[2]);
     }
 }

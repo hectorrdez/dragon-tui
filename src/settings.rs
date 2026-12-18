@@ -87,6 +87,13 @@ pub enum Field {
     ChatInputStyle,
     /// Chat row only: most rows the input box grows to.
     ChatInputLines,
+    /// Chat row only: separator between turns (feature 069).
+    ChatSeparator,
+    ChatCodeFrames,
+    ChatThinking,
+    ChatGroupTools,
+    ChatFold,
+    ChatFooter,
 }
 
 /// Model choice that opens the text input of the orchestrator model.
@@ -97,12 +104,18 @@ const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
 const NO_FIELDS: [Field; 0] = [];
 const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
 const GENERAL_FIELDS: [Field; 1] = [Field::ReducedMotion];
-const CHAT_FIELDS: [Field; 5] = [
+const CHAT_FIELDS: [Field; 11] = [
     Field::ChatHeaders,
     Field::ChatDensity,
     Field::ChatSystem,
     Field::ChatInputStyle,
     Field::ChatInputLines,
+    Field::ChatSeparator,
+    Field::ChatCodeFrames,
+    Field::ChatThinking,
+    Field::ChatGroupTools,
+    Field::ChatFold,
+    Field::ChatFooter,
 ];
 
 pub struct SettingsScreen {
@@ -220,6 +233,12 @@ impl SettingsScreen {
                     | Field::ChatSystem
                     | Field::ChatInputStyle
                     | Field::ChatInputLines
+                    | Field::ChatSeparator
+                    | Field::ChatCodeFrames
+                    | Field::ChatThinking
+                    | Field::ChatGroupTools
+                    | Field::ChatFold
+                    | Field::ChatFooter
             )
     }
 
@@ -251,6 +270,31 @@ impl SettingsScreen {
             }
             Field::ChatInputLines => {
                 self.config.chat.step_max_lines(step);
+                self.save();
+            }
+            Field::ChatSeparator => {
+                self.config.chat.turn_separator = self.config.chat.turn_separator.step(step);
+                self.save();
+            }
+            Field::ChatCodeFrames => {
+                self.config.chat.code_frames = self.config.chat.code_frames.step(step);
+                self.save();
+            }
+            Field::ChatThinking => {
+                self.config.chat.thinking_indicator =
+                    self.config.chat.thinking_indicator.step(step);
+                self.save();
+            }
+            Field::ChatGroupTools => {
+                self.config.chat.group_tools = !self.config.chat.group_tools;
+                self.save();
+            }
+            Field::ChatFold => {
+                self.config.chat.step_fold(step);
+                self.save();
+            }
+            Field::ChatFooter => {
+                self.config.chat.turn_footer = !self.config.chat.turn_footer;
                 self.save();
             }
             Field::Args => {}
@@ -405,7 +449,13 @@ impl SettingsScreen {
             | Field::ChatDensity
             | Field::ChatSystem
             | Field::ChatInputStyle
-            | Field::ChatInputLines => self.step(1),
+            | Field::ChatInputLines
+            | Field::ChatSeparator
+            | Field::ChatCodeFrames
+            | Field::ChatThinking
+            | Field::ChatGroupTools
+            | Field::ChatFold
+            | Field::ChatFooter => self.step(1),
             Field::Args => {
                 let current = if self.on_orchestrator() {
                     self.orch().extra_args
@@ -852,11 +902,62 @@ fn chat_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
             format!("< {} >", chat.max_lines()),
             false,
         ),
+        value_line(
+            screen,
+            Field::ChatSeparator,
+            "Separador turno:",
+            format!("< {} >", chat.turn_separator.label()),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatCodeFrames,
+            "Codigo:         ",
+            format!("< {} >", chat.code_frames.label()),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatThinking,
+            "Pensando:       ",
+            format!("< {} >", chat.thinking_indicator.label()),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatGroupTools,
+            "Agrupar tools:  ",
+            format!("< {} >", config::yes_no(chat.group_tools)),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatFold,
+            "Plegar largas:  ",
+            format!("< {} >", fold_label(chat.fold_long)),
+            false,
+        ),
+        value_line(
+            screen,
+            Field::ChatFooter,
+            "Pie de turno:   ",
+            format!("< {} >", config::yes_no(chat.turn_footer)),
+            false,
+        ),
         Line::styled(
             "Se aplica en vivo al chat, al orquestador y a la sesion de agente.",
             Style::new().fg(theme::TEXT_SECONDARY),
         ),
     ]
+}
+
+/// Label of the fold threshold: rows, or "nunca" for 0.
+fn fold_label(rows: u16) -> String {
+    if rows == 0 {
+        "nunca".to_string()
+    } else {
+        format!("{rows} lineas")
+    }
 }
 
 /// Summary shown in the chat row of the list.
@@ -1602,15 +1703,46 @@ mod tests {
         assert_eq!(screen.field, Field::ChatInputLines);
         screen.step(1);
         screen.step(1);
+        let expect = [
+            Field::ChatSeparator,
+            Field::ChatCodeFrames,
+            Field::ChatThinking,
+            Field::ChatGroupTools,
+            Field::ChatFold,
+            Field::ChatFooter,
+        ];
+        for field in expect {
+            screen.toggle_field();
+            assert_eq!(screen.field, field);
+            screen.step(1);
+        }
         let saved = AppConfig::load(&dir).0.chat;
+        assert_eq!(saved.turn_separator, crate::config::TurnSeparator::Space);
+        assert_eq!(saved.code_frames, crate::config::CodeFrames::Simple);
+        assert_eq!(
+            saved.thinking_indicator,
+            crate::config::ThinkingIndicator::Static
+        );
+        assert!(!saved.group_tools);
+        assert_eq!(saved.fold_long, 80);
+        assert!(!saved.turn_footer);
+        screen.toggle_field();
+        assert_eq!(screen.field, Field::ChatHeaders, "tab wraps");
         assert_eq!(saved.input_style, crate::config::InputStyle::Line);
         assert_eq!(saved.input_max_lines, 7);
         assert_eq!(saved.headers, HeaderStyle::Compact);
         assert_eq!(saved.density, Density::Compact);
         assert_eq!(saved.system_lines, SystemLines::Hide);
-        let text = buffer_text(&render_screen(&screen));
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 32)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), &screen))
+            .unwrap();
+        let text = buffer_text(terminal.backend().buffer());
         assert!(
-            text.contains("Cabeceras") && text.contains("< ocultar >"),
+            text.contains("Cabeceras")
+                && text.contains("< ocultar >")
+                && text.contains("Pie de turno")
+                && text.contains("< 80 lineas >"),
             "{text}"
         );
         std::fs::remove_dir_all(&dir).ok();

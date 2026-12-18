@@ -1562,6 +1562,7 @@ mod tests {
             state: &crate::blocks::BlockState::default(),
             cwd: Path::new("."),
             chat: crate::config::ChatConfig::default(),
+            thinking: None,
         })
         .lines
         .iter()

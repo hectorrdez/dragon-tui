@@ -11,7 +11,8 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::actions::{self, Action};
 use crate::app::{ChatMessage, Role};
-use crate::config::{ChatConfig, Density, HeaderStyle, SystemLines};
+use crate::chat_polish;
+use crate::config::{ChatConfig, CodeFrames, Density, HeaderStyle, SystemLines, TurnSeparator};
 use crate::icons::{self, Icon};
 use crate::markdown;
 use crate::stitch::{self, StitchRef};
@@ -36,6 +37,67 @@ pub enum Block {
         lang: String,
         text: String,
     },
+    /// Tokens and cost of the turn (feature 069); never a collapsible block:
+    /// the layout turns it into the turn footer.
+    Usage {
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        /// Cost in millionths of a dollar (keeps `Block` comparable).
+        cost_micros: Option<u64>,
+    },
+}
+
+/// Adds one usage report to `block` when it is a `Block::Usage`; false otherwise.
+pub fn merge_usage(
+    block: &mut Block,
+    model: &str,
+    input: u64,
+    output: u64,
+    cost: Option<f64>,
+) -> bool {
+    let Block::Usage {
+        model: m,
+        input_tokens,
+        output_tokens,
+        cost_micros,
+    } = block
+    else {
+        return false;
+    };
+    if m.is_empty() {
+        *m = model.to_string();
+    }
+    *input_tokens = input_tokens.saturating_add(input);
+    *output_tokens = output_tokens.saturating_add(output);
+    if let Some(c) = cost {
+        *cost_micros = Some(cost_micros.unwrap_or(0).saturating_add(micros(c)));
+    }
+    true
+}
+
+/// A fresh usage block holding one report.
+pub fn usage_block(model: &str, input: u64, output: u64, cost: Option<f64>) -> Block {
+    Block::Usage {
+        model: model.to_string(),
+        input_tokens: input,
+        output_tokens: output,
+        cost_micros: cost.map(micros),
+    }
+}
+
+/// Adds one usage report to the turn held by `blocks` (one `Block::Usage` per turn).
+pub fn add_usage(blocks: &mut Vec<Block>, model: &str, input: u64, output: u64, cost: Option<f64>) {
+    if !blocks
+        .iter_mut()
+        .any(|b| merge_usage(b, model, input, output, cost))
+    {
+        blocks.push(usage_block(model, input, output, cost));
+    }
+}
+
+fn micros(usd: f64) -> u64 {
+    (usd.max(0.0) * 1_000_000.0).round() as u64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,7 +267,7 @@ pub fn agent_content(block: &Block) -> Option<String> {
             Kind::Edit => arg_str(args, &["new_string", "newString", "new_text", "content"])?,
             _ => return None,
         },
-        Block::Text(_) => return None,
+        Block::Text(_) | Block::Usage { .. } => return None,
     };
     (!text.is_empty()).then_some(text)
 }
@@ -331,6 +393,13 @@ pub fn summary(block: &Block) -> Summary {
                 lang.clone()
             },
             text: format!("{} lineas", count_lines(text)),
+            added: 0,
+            removed: 0,
+        },
+        Block::Usage { model, .. } => Summary {
+            icon: Icon::Dot,
+            name: "uso".into(),
+            text: model.clone(),
             added: 0,
             removed: 0,
         },
@@ -473,7 +542,86 @@ pub fn items(messages: &[ChatMessage], session: &str) -> Vec<(String, Block)> {
                         }
                     }
                 }
+                Block::Usage { .. } => {}
                 other => out.push((block_key(session, mi, bi, 0), other.clone())),
+            }
+        }
+    }
+    out
+}
+
+/// Key of the summary row of a run of tool calls starting at block `first`.
+pub fn group_key(session: &str, message: usize, first: usize) -> String {
+    format!("{session}/{message}/{first}/g")
+}
+
+/// Blocks of a message that draw rows (the usage report becomes the footer),
+/// with their index in the message.
+fn visible_blocks(message: &ChatMessage) -> Vec<(usize, &Block)> {
+    message
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !matches!(b, Block::Usage { .. }))
+        .collect()
+}
+
+/// Runs of the visible blocks of an agent message under `chat.group_tools`.
+fn message_runs(visible: &[(usize, &Block)], chat: &ChatConfig) -> Vec<chat_polish::Run> {
+    let kinds: Vec<bool> = visible
+        .iter()
+        .map(|(_, b)| matches!(b, Block::Tool { .. }))
+        .collect();
+    chat_polish::runs(&kinds, chat.group_tools)
+}
+
+/// Like `items`, but as the layout shows them (feature 069): a run of grouped
+/// tool calls is one entry (a stand-in text block) and its calls count only
+/// while the group is expanded, or when `all` is set.
+pub fn items_for(
+    messages: &[ChatMessage],
+    session: &str,
+    chat: &ChatConfig,
+    state: &BlockState,
+    all: bool,
+) -> Vec<(String, Block)> {
+    let mut out = Vec::new();
+    for (mi, message) in messages.iter().enumerate() {
+        if message.role != Role::Agent {
+            continue;
+        }
+        let visible = visible_blocks(message);
+        for run in message_runs(&visible, chat) {
+            match run {
+                chat_polish::Run::One(k) => {
+                    let (bi, block) = visible[k];
+                    match block {
+                        Block::Text(text) => {
+                            for (pi, piece) in split_fences(text).into_iter().enumerate() {
+                                if let Piece::Code { lang, text, .. } = piece {
+                                    out.push((
+                                        block_key(session, mi, bi, pi),
+                                        Block::Code { lang, text },
+                                    ));
+                                }
+                            }
+                        }
+                        other => out.push((block_key(session, mi, bi, 0), other.clone())),
+                    }
+                }
+                chat_polish::Run::Tools(ks) => {
+                    let key = group_key(session, mi, visible[ks[0]].0);
+                    let open = all || state.is_expanded(&key);
+                    out.push((key, Block::Text(String::new())));
+                    if open {
+                        out.extend(ks.iter().map(|&k| {
+                            (
+                                block_key(session, mi, visible[k].0, 0),
+                                visible[k].1.clone(),
+                            )
+                        }));
+                    }
+                }
             }
         }
     }
@@ -536,6 +684,9 @@ pub struct LayoutInput<'a> {
     pub state: &'a BlockState,
     pub cwd: &'a Path,
     pub chat: ChatConfig,
+    /// `Some(frame)` while an answer is awaited; the frame drives the spinner
+    /// (callers pass 0 under reduced motion).
+    pub thinking: Option<usize>,
 }
 
 fn cw(c: char) -> usize {
@@ -659,6 +810,7 @@ fn body_lines(block: &Block) -> Vec<(String, Tone)> {
     match block {
         Block::Code { text, .. } => plain(text),
         Block::Text(text) => plain(text),
+        Block::Usage { .. } => Vec::new(),
         Block::Tool { name, args, .. } => match kind_of(name) {
             Kind::Shell => plain(&arg_str(args, &["command", "cmd", "script"]).unwrap_or_default()),
             Kind::Write => plain(&arg_str(args, &["content", "text"]).unwrap_or_default()),
@@ -711,6 +863,13 @@ fn body_lines(block: &Block) -> Vec<(String, Tone)> {
     }
 }
 
+/// Fold of one run of prose rows (feature 069).
+struct Fold {
+    key: String,
+    limit: usize,
+    full: bool,
+}
+
 struct Builder {
     width: usize,
     lines: Vec<Line<'static>>,
@@ -724,9 +883,10 @@ impl Builder {
         self.lines.push(Line::default());
     }
 
-    fn text_rows(&mut self, text: &str, md: bool) {
+    fn text_rows(&mut self, text: &str, md: bool, fold: Option<&Fold>) {
         if md {
-            self.lines.extend(markdown::render(text, self.width));
+            let rows = markdown::render(text, self.width);
+            self.push_folded(rows, fold);
             return;
         }
         for row in wrap_words(text, self.width) {
@@ -738,8 +898,8 @@ impl Builder {
     /// Text rows plus, for each Stitch reference in `text`, a highlighted link
     /// line and (when the reference has an id) blank rows for its thumbnail.
     /// `md` renders Markdown (assistant prose only, feature 065).
-    fn text_with_refs(&mut self, text: &str, md: bool) {
-        self.text_rows(text, md);
+    fn text_with_refs(&mut self, text: &str, md: bool, fold: Option<&Fold>) {
+        self.text_rows(text, md, fold);
         for r in stitch::extract_refs(text) {
             let shown = r.link.clone().or_else(|| r.id.clone()).unwrap_or_default();
             let label = if shown.is_empty() { r.title() } else { shown };
@@ -764,8 +924,45 @@ impl Builder {
         }
     }
 
-    fn section(&mut self, key: &str, rows: Vec<(String, Tone)>, full: bool) {
-        let inner = self.width.saturating_sub(BODY_INDENT).max(1);
+    /// Pushes `rows`, cut after `fold.limit` rows behind a "ver mas (N lineas)"
+    /// row unless the block is expanded (feature 069). The cut is counted on
+    /// the wrapped rows, so what is painted is what is counted.
+    fn push_folded(&mut self, rows: Vec<Line<'static>>, fold: Option<&Fold>) {
+        let Some(fold) = fold.filter(|f| rows.len() > f.limit) else {
+            self.lines.extend(rows);
+            return;
+        };
+        let hidden = rows.len() - fold.limit;
+        let (shown, label, glyph) = if fold.full {
+            (rows.len(), "ver menos".to_string(), Icon::Expanded)
+        } else {
+            (
+                fold.limit,
+                format!("ver mas ({hidden} lineas)"),
+                Icon::Collapsed,
+            )
+        };
+        self.lines.extend(rows.into_iter().take(shown));
+        self.hits.push(Hit {
+            row: self.lines.len(),
+            x0: 0,
+            x1: self.width as u16,
+            target: HitTarget::More(fold.key.clone()),
+        });
+        self.lines.push(Line::from(vec![
+            Span::styled(icons::g(glyph), Style::new().fg(theme::ACCENT)),
+            Span::raw(" "),
+            Span::styled(label, Style::new().fg(theme::ACCENT)),
+        ]));
+    }
+
+    fn section(&mut self, key: &str, rows: Vec<(String, Tone)>, full: bool, frame: Option<&str>) {
+        let chrome = if frame.is_some() {
+            chat_polish::FRAME_CHROME
+        } else {
+            0
+        };
+        let inner = self.width.saturating_sub(BODY_INDENT + chrome).max(1);
         let wrapped: Vec<(String, Tone)> = rows
             .into_iter()
             .flat_map(|(line, tone)| {
@@ -781,11 +978,31 @@ impl Builder {
         } else {
             total.min(MAX_BODY_LINES)
         };
+        let indented = |line: Line<'static>| {
+            let mut spans = vec![Span::raw(" ".repeat(BODY_INDENT))];
+            spans.extend(line.spans);
+            Line::from(spans)
+        };
+        if let Some(title) = frame {
+            self.lines
+                .push(indented(chat_polish::frame_top(title, inner)));
+        }
         for (row, tone) in wrapped.into_iter().take(shown) {
-            self.lines.push(Line::from(vec![
-                Span::raw(" ".repeat(BODY_INDENT)),
-                Span::styled(row, tone_style(tone)),
-            ]));
+            if frame.is_some() {
+                self.lines.push(indented(chat_polish::frame_row(
+                    &row,
+                    tone_style(tone),
+                    inner,
+                )));
+            } else {
+                self.lines.push(Line::from(vec![
+                    Span::raw(" ".repeat(BODY_INDENT)),
+                    Span::styled(row, tone_style(tone)),
+                ]));
+            }
+        }
+        if frame.is_some() {
+            self.lines.push(indented(chat_polish::frame_bottom(inner)));
         }
         if total > MAX_BODY_LINES {
             let label = if full {
@@ -806,7 +1023,14 @@ impl Builder {
         }
     }
 
-    fn item(&mut self, key: String, block: &Block, state: &BlockState, cwd: &Path) {
+    fn item(
+        &mut self,
+        key: String,
+        block: &Block,
+        state: &BlockState,
+        cwd: &Path,
+        chat: &ChatConfig,
+    ) {
         let expanded = state.is_expanded(&key);
         let focused = state.focus.as_deref() == Some(key.as_str());
         let s = summary(block);
@@ -908,12 +1132,27 @@ impl Builder {
 
         let full = state.full.contains(&key);
         let body = body_lines(block);
+        let frame = match block {
+            Block::Code { lang, .. } if chat.code_frames == CodeFrames::Frame => {
+                Some(if lang.is_empty() {
+                    "codigo".to_string()
+                } else {
+                    lang.clone()
+                })
+            }
+            _ => None,
+        };
         if !body.is_empty() {
-            self.section(&key, body, full);
+            self.section(&key, body, full, frame.as_deref());
         }
         if let Block::Tool { result, .. } = block {
             match result {
-                None => self.section(&key, vec![("(ejecutando...)".into(), Tone::Dim)], full),
+                None => self.section(
+                    &key,
+                    vec![("(ejecutando...)".into(), Tone::Dim)],
+                    full,
+                    None,
+                ),
                 Some((output, is_error)) => {
                     let tone = if *is_error { Tone::Error } else { Tone::Dim };
                     let mut rows = vec![(
@@ -922,7 +1161,7 @@ impl Builder {
                     )];
                     let tone = if *is_error { Tone::Error } else { Tone::Normal };
                     rows.extend(split_lines(output).into_iter().map(|l| (l, tone)));
-                    self.section(&key, rows, full);
+                    self.section(&key, rows, full, None);
                 }
             }
         }
@@ -930,6 +1169,61 @@ impl Builder {
 }
 
 impl Builder {
+    /// Summary row of a run of grouped tool calls; click or Enter expands it.
+    fn group_row(&mut self, key: String, tools: &[&Block], state: &BlockState) {
+        let expanded = state.is_expanded(&key);
+        let focused = state.focus.as_deref() == Some(key.as_str());
+        let (running, ok, error) = chat_polish::tool_counts(tools.iter().copied());
+        let (status_icon, color) = if running > 0 {
+            (Icon::Running, theme::STATUS_IDLE)
+        } else if error > 0 {
+            (Icon::Error, theme::STATUS_ERROR)
+        } else {
+            (Icon::Ok, theme::STATUS_RUNNING)
+        };
+        let marker = icons::g(if expanded {
+            Icon::Expanded
+        } else {
+            Icon::Collapsed
+        });
+        let name = format!("{} herramientas", tools.len());
+        let right = format!("  {}", icons::g(status_icon));
+        let counts = chat_polish::counts_text(running, ok, error);
+        let prefix_w = 6 + text_width(&name) + 1;
+        let budget = self
+            .width
+            .saturating_sub(prefix_w + text_width(&right))
+            .max(4);
+        let lead = if focused { theme::selected_bar() } else { " " };
+        let mut line = Line::from(vec![
+            Span::styled(lead, Style::new().fg(theme::ACCENT)),
+            Span::raw(" "),
+            Span::styled(marker, Style::new().fg(theme::ACCENT)),
+            Span::raw(" "),
+            Span::styled(icons::g(Icon::ToolCall), Style::new().fg(theme::ACCENT)),
+            Span::raw(" "),
+            Span::styled(
+                name,
+                Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(truncate(&counts, budget), theme::dim()),
+            Span::styled(right, Style::new().fg(color)),
+        ]);
+        if focused {
+            line = line.style(Style::new().bg(theme::SURFACE_HIGH));
+        }
+        let row = self.lines.len();
+        self.block_rows.push((key.clone(), row));
+        self.hits.push(Hit {
+            row,
+            x0: 0,
+            x1: self.width as u16,
+            target: HitTarget::Toggle(key),
+        });
+        self.lines.push(line);
+    }
+
     /// Dim icon row(s) of an app-generated note; errors use the error color.
     fn system_rows(&mut self, text: &str) {
         let error = text.starts_with("ERR");
@@ -983,6 +1277,27 @@ fn message_text(message: &ChatMessage) -> String {
         .join("\n")
 }
 
+/// True while the chat waits for the agent to start answering: the last
+/// message is the user's (an empty chat waits for nothing), or the agent's last block is a finished tool call.
+fn awaiting(messages: &[ChatMessage]) -> bool {
+    let Some(last) = messages.iter().rev().find(|m| m.role != Role::System) else {
+        return false;
+    };
+    match last.role {
+        Role::User => true,
+        _ => matches!(
+            visible_blocks(last).last(),
+            None | Some((
+                _,
+                Block::Tool {
+                    result: Some(_),
+                    ..
+                }
+            ))
+        ),
+    }
+}
+
 /// Turns the chat into wrapped rows plus the hit-map of its clickable spans.
 /// The one builder of the normal chat, the orchestrator panel and the agent
 /// session view (feature 067).
@@ -995,6 +1310,10 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
         thumbs: Vec::new(),
         block_rows: Vec::new(),
     };
+    let comfortable = cfg.density == Density::Comfortable;
+    let streaming_at = input
+        .thinking
+        .map(|_| input.messages.len().saturating_sub(1));
     let mut any = false;
     let mut prev_system = false;
     for (mi, message) in input.messages.iter().enumerate() {
@@ -1002,8 +1321,17 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
         if system && cfg.system_lines == SystemLines::Hide {
             continue;
         }
-        if any && cfg.density == Density::Comfortable && !(system && prev_system) {
+        let turn_start = any && message.role == Role::User;
+        let own_blank = turn_start && cfg.turn_separator == TurnSeparator::Line;
+        if any && comfortable && !(system && prev_system) && !own_blank {
             b.blank();
+        }
+        if turn_start {
+            b.lines.extend(chat_polish::separator_rows(
+                cfg.turn_separator,
+                b.width,
+                comfortable,
+            ));
         }
         any = true;
         prev_system = system;
@@ -1012,30 +1340,105 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
             continue;
         }
         b.header(message.role, input.agent, cfg.headers);
-        for (bi, block) in message.blocks.iter().enumerate() {
-            match block {
-                Block::Text(text) if message.role == Role::Agent => {
-                    for (pi, piece) in split_fences(text).into_iter().enumerate() {
-                        match piece {
-                            Piece::Text(t) => b.text_with_refs(&t, true),
-                            Piece::Code { lang, text, .. } => b.item(
-                                block_key(input.session, mi, bi, pi),
-                                &Block::Code { lang, text },
+        let visible = visible_blocks(message);
+        let agent = message.role == Role::Agent;
+        let kinds: Vec<bool> = visible
+            .iter()
+            .map(|(_, bl)| matches!(bl, Block::Tool { .. }))
+            .collect();
+        for run in chat_polish::runs(&kinds, agent && cfg.group_tools) {
+            match run {
+                chat_polish::Run::Tools(ks) => {
+                    let tools: Vec<&Block> = ks.iter().map(|&k| visible[k].1).collect();
+                    let key = group_key(input.session, mi, visible[ks[0]].0);
+                    let open = input.state.is_expanded(&key);
+                    b.group_row(key, &tools, input.state);
+                    if open {
+                        for &k in &ks {
+                            let (bi, block) = visible[k];
+                            b.item(
+                                block_key(input.session, mi, bi, 0),
+                                block,
                                 input.state,
                                 input.cwd,
-                            ),
+                                &cfg,
+                            );
                         }
                     }
                 }
-                Block::Text(text) => b.text_with_refs(text, false),
-                other => b.item(
-                    block_key(input.session, mi, bi, 0),
-                    other,
-                    input.state,
-                    input.cwd,
-                ),
+                chat_polish::Run::One(k) => {
+                    let (bi, block) = visible[k];
+                    match block {
+                        Block::Text(text) if agent => {
+                            // The answer still arriving is never folded.
+                            let fold_limit = cfg
+                                .fold_rows()
+                                .filter(|_| streaming_at != Some(mi) || k + 1 < visible.len());
+                            for (pi, piece) in split_fences(text).into_iter().enumerate() {
+                                let key = block_key(input.session, mi, bi, pi);
+                                match piece {
+                                    Piece::Text(t) => {
+                                        let fold = fold_limit.map(|limit| Fold {
+                                            full: input.state.full.contains(&key),
+                                            key,
+                                            limit,
+                                        });
+                                        b.text_with_refs(&t, true, fold.as_ref());
+                                    }
+                                    Piece::Code { lang, text, .. } => b.item(
+                                        key,
+                                        &Block::Code { lang, text },
+                                        input.state,
+                                        input.cwd,
+                                        &cfg,
+                                    ),
+                                }
+                            }
+                        }
+                        Block::Text(text) => b.text_with_refs(text, false, None),
+                        other => b.item(
+                            block_key(input.session, mi, bi, 0),
+                            other,
+                            input.state,
+                            input.cwd,
+                            &cfg,
+                        ),
+                    }
+                }
             }
         }
+        if agent && cfg.turn_footer {
+            let (mut model, mut inp, mut out, mut cost) = (String::new(), 0u64, 0u64, None);
+            for block in &message.blocks {
+                if let Block::Usage {
+                    model: m,
+                    input_tokens,
+                    output_tokens,
+                    cost_micros,
+                } = block
+                {
+                    if model.is_empty() {
+                        model.clone_from(m);
+                    }
+                    inp += input_tokens;
+                    out += output_tokens;
+                    if let Some(c) = cost_micros {
+                        cost = Some(cost.unwrap_or(0.0) + *c as f64 / 1_000_000.0);
+                    }
+                }
+            }
+            if let Some(line) = chat_polish::footer_line(&model, inp, out, cost, b.width) {
+                b.lines.push(line);
+            }
+        }
+    }
+    if let Some(frame) = input.thinking.filter(|_| awaiting(input.messages))
+        && let Some(line) = chat_polish::thinking_line(cfg.thinking_indicator, frame)
+    {
+        if any && comfortable {
+            b.blank();
+        }
+        b.lines.push(line);
     }
     ChatLayout {
         lines: b.lines,
@@ -1048,6 +1451,7 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ThinkingIndicator;
     use serde_json::json;
 
     fn code(lang: &str, text: &str, closed: bool) -> Piece {
@@ -1194,6 +1598,7 @@ mod tests {
             state,
             cwd: Path::new("."),
             chat: ChatConfig::default(),
+            thinking: None,
         })
     }
 
@@ -1434,6 +1839,7 @@ mod tests {
             state: &BlockState::default(),
             cwd: Path::new("."),
             chat,
+            thinking: None,
         });
         (0..l.lines.len()).map(|r| row_text(&l, r)).collect()
     }
@@ -1491,6 +1897,7 @@ mod tests {
             state: &BlockState::default(),
             cwd: Path::new("."),
             chat: ChatConfig::default(),
+            thinking: None,
         });
         assert_eq!(l.lines.len(), 2, "consecutive notes are tight, no header");
         assert!(row_text(&l, 0).ends_with("OK hecho"));
@@ -1523,10 +1930,499 @@ mod tests {
                     headers,
                     ..ChatConfig::default()
                 },
+                thinking: None,
             });
             let row = l.block_rows[0].1;
             assert_eq!(row, usize::from(headers != HeaderStyle::None));
             assert_eq!(l.hit_at(2, row), Some(&HitTarget::Toggle("s/0/0/0".into())));
+        }
+    }
+
+    // ------------------------------------------------ feature 069
+
+    fn lay_all(
+        messages: &[ChatMessage],
+        state: &BlockState,
+        chat: ChatConfig,
+        thinking: Option<usize>,
+        width: usize,
+    ) -> (ChatLayout, Vec<String>) {
+        let l = layout(&LayoutInput {
+            messages,
+            session: "s",
+            width,
+            agent: "claude-code",
+            state,
+            cwd: Path::new("."),
+            chat,
+            thinking,
+        });
+        let rows = (0..l.lines.len()).map(|r| row_text(&l, r)).collect();
+        (l, rows)
+    }
+
+    fn cfg(f: impl FnOnce(&mut ChatConfig)) -> ChatConfig {
+        let mut c = ChatConfig::default();
+        f(&mut c);
+        c
+    }
+
+    fn bash(id: &str, ok: bool) -> Block {
+        Block::Tool {
+            id: id.into(),
+            name: "Bash".into(),
+            args: json!({"command": id}),
+            result: Some(("out".into(), !ok)),
+        }
+    }
+
+    #[test]
+    fn turn_separator_modes_between_turns_only() {
+        let msgs = [
+            user("uno"),
+            agent(vec![Block::Text("r1".into())]),
+            user("dos"),
+        ];
+        let rows = |sep, density| {
+            let (_, r) = lay_all(
+                &msgs,
+                &BlockState::default(),
+                cfg(|c| {
+                    c.turn_separator = sep;
+                    c.density = density;
+                    c.headers = HeaderStyle::None;
+                }),
+                None,
+                20,
+            );
+            r
+        };
+        let none = rows(TurnSeparator::None, Density::Comfortable);
+        let space = rows(TurnSeparator::Space, Density::Comfortable);
+        let line = rows(TurnSeparator::Line, Density::Comfortable);
+        assert_eq!(space.len(), none.len() + 1);
+        assert_eq!(line.len(), none.len() + 1);
+        assert!(
+            line.iter()
+                .any(|r| r.chars().count() == 20 && r.chars().all(|c| c == '─' || c == '-'))
+        );
+        assert_eq!(
+            line.iter().filter(|r| r.starts_with(['─', '-'])).count(),
+            1,
+            "first turn has none"
+        );
+        let compact = rows(TurnSeparator::Line, Density::Compact);
+        assert_eq!(compact.len(), 4, "u, a, rule, u");
+    }
+
+    #[test]
+    fn framed_code_has_header_and_borders_simple_does_not() {
+        let msgs = vec![agent(vec![Block::Text("```rust\nlet a = 1;\n```".into())])];
+        let mut state = BlockState::default();
+        state.toggle("s/0/0/0");
+        let (_, framed) = lay_all(&msgs, &state, ChatConfig::default(), None, 30);
+        let top = framed
+            .iter()
+            .position(|r| r.contains("rust") && r.contains(['┌', '+']))
+            .unwrap();
+        let body = &framed[top + 1];
+        assert!(
+            body.trim_start().starts_with(['│', '|']) && body.contains("let a = 1;"),
+            "{body:?}"
+        );
+        assert!(framed[top + 2].trim_start().starts_with(['└', '+']));
+        let width = |r: &String| r.trim_end().chars().count();
+        assert_eq!(width(&framed[top]), width(&framed[top + 1]));
+        assert_eq!(width(&framed[top]), width(&framed[top + 2]));
+        let (_, simple) = lay_all(
+            &msgs,
+            &state,
+            cfg(|c| c.code_frames = CodeFrames::Simple),
+            None,
+            30,
+        );
+        assert!(simple.iter().all(|r| !r.contains(['┌', '└'])));
+        assert!(simple.iter().any(|r| r == "    let a = 1;"));
+    }
+
+    #[test]
+    fn framed_code_wraps_inside_the_frame() {
+        let msgs = vec![agent(vec![Block::Text(format!(
+            "```\n{}\n```",
+            "x".repeat(50)
+        ))])];
+        let mut state = BlockState::default();
+        state.toggle("s/0/0/0");
+        let (l, rows) = lay_all(&msgs, &state, ChatConfig::default(), None, 24);
+        assert!(rows.iter().any(|r| r.contains("codigo")));
+        // The action buttons row is not wrapped (pre-existing); the frame is.
+        for line in l.lines.iter().filter(|line| line.width() > 0).skip(2) {
+            assert!(
+                line.width() <= 24 || line.spans.len() > 6,
+                "{:?}",
+                line.spans
+            );
+        }
+        assert!(rows.iter().any(|r| r.trim_start().starts_with(['│', '|'])));
+    }
+
+    #[test]
+    fn consecutive_tools_group_into_one_row_with_counts() {
+        let msgs = vec![agent(vec![
+            Block::Text("antes".into()),
+            bash("a", true),
+            bash("b", true),
+            bash("c", false),
+            Block::Text("despues".into()),
+        ])];
+        let (l, rows) = lay_all(
+            &msgs,
+            &BlockState::default(),
+            ChatConfig::default(),
+            None,
+            60,
+        );
+        let g = rows
+            .iter()
+            .position(|r| r.contains("3 herramientas"))
+            .unwrap();
+        assert!(
+            rows[g].contains("2 ok") && rows[g].contains("1 error"),
+            "{:?}",
+            rows[g]
+        );
+        assert_eq!(rows.len(), 4, "header, text, group, text: {rows:?}");
+        assert_eq!(l.hit_at(3, g), Some(&HitTarget::Toggle("s/0/1/g".into())));
+        // Expanding shows each call.
+        let mut state = BlockState::default();
+        state.toggle("s/0/1/g");
+        let (l, rows) = lay_all(&msgs, &state, ChatConfig::default(), None, 60);
+        assert_eq!(
+            rows.len(),
+            7,
+            "the three calls show under the group: {rows:?}"
+        );
+        assert!(l.block_rows.iter().any(|(k, _)| k == "s/0/1/g"));
+        assert!(l.block_rows.iter().any(|(k, _)| k == "s/0/2/0"));
+    }
+
+    #[test]
+    fn single_tool_and_group_off_stay_individual() {
+        let one = vec![agent(vec![bash("a", true)])];
+        let (_, rows) = lay_all(
+            &one,
+            &BlockState::default(),
+            ChatConfig::default(),
+            None,
+            60,
+        );
+        assert!(!rows.iter().any(|r| r.contains("herramientas")));
+        let two = vec![agent(vec![bash("a", true), bash("b", true)])];
+        let (l, rows) = lay_all(
+            &two,
+            &BlockState::default(),
+            cfg(|c| c.group_tools = false),
+            None,
+            60,
+        );
+        assert!(!rows.iter().any(|r| r.contains("herramientas")));
+        assert_eq!(l.block_rows.len(), 2);
+    }
+
+    #[test]
+    fn running_tool_marks_the_group_as_running() {
+        let running = Block::Tool {
+            id: "r".into(),
+            name: "Bash".into(),
+            args: json!({"command": "r"}),
+            result: None,
+        };
+        let msgs = vec![agent(vec![bash("a", true), running])];
+        let (_, rows) = lay_all(
+            &msgs,
+            &BlockState::default(),
+            ChatConfig::default(),
+            None,
+            60,
+        );
+        assert!(rows.iter().any(|r| r.contains("1 en curso")), "{rows:?}");
+    }
+
+    #[test]
+    fn items_for_hides_grouped_calls_until_expanded() {
+        let msgs = vec![agent(vec![
+            Block::Text("t".into()),
+            bash("a", true),
+            bash("b", true),
+        ])];
+        let chat = ChatConfig::default();
+        let closed = items_for(&msgs, "s", &chat, &BlockState::default(), false);
+        let keys: Vec<&str> = closed.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["s/0/1/g"]);
+        let mut state = BlockState::default();
+        state.toggle("s/0/1/g");
+        let open = items_for(&msgs, "s", &chat, &state, false);
+        let keys: Vec<&str> = open.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["s/0/1/g", "s/0/1/0", "s/0/2/0"]);
+        let all = items_for(&msgs, "s", &chat, &BlockState::default(), true);
+        assert_eq!(all.len(), 3);
+        let off = items_for(
+            &msgs,
+            "s",
+            &cfg(|c| c.group_tools = false),
+            &BlockState::default(),
+            false,
+        );
+        assert_eq!(off.len(), 2);
+    }
+
+    fn long_text(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("fila {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    #[test]
+    fn long_answers_fold_behind_ver_mas_and_expand() {
+        // 30 paragraphs = 59 rows (blank rows between).
+        let msgs = vec![agent(vec![Block::Text(long_text(30))])];
+        let chat = cfg(|c| c.fold_long = 20);
+        let (l, rows) = lay_all(&msgs, &BlockState::default(), chat, None, 40);
+        let more = rows
+            .iter()
+            .position(|r| r.contains("ver mas (39 lineas)"))
+            .unwrap_or_else(|| panic!("{rows:?}"));
+        assert!(!rows.iter().any(|r| r.contains("fila 29")));
+        assert!(matches!(l.hit_at(3, more), Some(HitTarget::More(k)) if k == "s/0/0/0"));
+        let mut state = BlockState::default();
+        state.toggle_full("s/0/0/0");
+        let (_, rows) = lay_all(&msgs, &state, chat, None, 40);
+        assert!(rows.iter().any(|r| r.contains("fila 29")));
+        assert!(rows.iter().any(|r| r.contains("ver menos")));
+    }
+
+    #[test]
+    fn fold_never_and_short_answers_are_untouched() {
+        let msgs = vec![agent(vec![Block::Text(long_text(30))])];
+        let (_, rows) = lay_all(
+            &msgs,
+            &BlockState::default(),
+            cfg(|c| c.fold_long = 0),
+            None,
+            40,
+        );
+        assert!(rows.iter().any(|r| r.contains("fila 29")));
+        assert!(!rows.iter().any(|r| r.contains("ver mas")));
+        let short = vec![agent(vec![Block::Text(long_text(5))])];
+        let (_, rows) = lay_all(
+            &short,
+            &BlockState::default(),
+            cfg(|c| c.fold_long = 20),
+            None,
+            40,
+        );
+        assert!(!rows.iter().any(|r| r.contains("ver mas")));
+    }
+
+    #[test]
+    fn fold_threshold_counts_wrapped_rows() {
+        // One paragraph wrapping to many rows is folded too.
+        let text = "palabra ".repeat(60);
+        let msgs = vec![agent(vec![Block::Text(text)])];
+        let (_, rows) = lay_all(
+            &msgs,
+            &BlockState::default(),
+            cfg(|c| c.fold_long = 20),
+            None,
+            12,
+        );
+        let more = rows
+            .iter()
+            .find(|r| r.contains("ver mas"))
+            .unwrap_or_else(|| panic!("{rows:?}"));
+        let shown = rows.iter().filter(|r| r.contains("palabra")).count();
+        assert_eq!(shown, 20);
+        assert!(more.contains("lineas"));
+    }
+
+    #[test]
+    fn answer_still_streaming_is_not_folded() {
+        let msgs = vec![user("q"), agent(vec![Block::Text(long_text(30))])];
+        let chat = cfg(|c| c.fold_long = 20);
+        let (_, rows) = lay_all(&msgs, &BlockState::default(), chat, Some(0), 40);
+        assert!(rows.iter().any(|r| r.contains("fila 29")));
+        assert!(!rows.iter().any(|r| r.contains("ver mas")));
+    }
+
+    fn usage(model: &str, i: u64, o: u64, cost: Option<f64>) -> Block {
+        let mut v = Vec::new();
+        add_usage(&mut v, model, i, o, cost);
+        v.pop().unwrap()
+    }
+
+    #[test]
+    fn add_usage_sums_into_one_block_and_keeps_unknown_cost_unknown() {
+        let mut v = vec![Block::Text("x".into())];
+        add_usage(&mut v, "m", 10, 5, None);
+        add_usage(&mut v, "", 1, 1, None);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1], usage("m", 11, 6, None));
+        add_usage(&mut v, "m", 0, 0, Some(0.25));
+        add_usage(&mut v, "m", 0, 0, Some(0.5));
+        assert_eq!(v[1], usage("m", 11, 6, Some(0.75)));
+    }
+
+    #[test]
+    fn turn_footer_shows_model_tokens_and_cost_when_known() {
+        let msgs = vec![agent(vec![
+            Block::Text("hola".into()),
+            usage("sonnet", 1200, 340, Some(0.0123)),
+        ])];
+        let (l, rows) = lay_all(
+            &msgs,
+            &BlockState::default(),
+            ChatConfig::default(),
+            None,
+            80,
+        );
+        let foot = rows.last().unwrap();
+        assert!(
+            foot.contains("sonnet")
+                && foot.contains("1.2k ent / 340 sal")
+                && foot.contains("$0.0123"),
+            "{foot:?}"
+        );
+        assert!(
+            l.block_rows.is_empty(),
+            "the usage block is not collapsible"
+        );
+        assert!(items(&msgs, "s").is_empty());
+        let (_, off) = lay_all(
+            &msgs,
+            &BlockState::default(),
+            cfg(|c| c.turn_footer = false),
+            None,
+            80,
+        );
+        assert!(!off.iter().any(|r| r.contains("sonnet")));
+        let none = vec![agent(vec![
+            Block::Text("hola".into()),
+            usage("sonnet", 0, 0, None),
+        ])];
+        let (_, rows) = lay_all(
+            &none,
+            &BlockState::default(),
+            ChatConfig::default(),
+            None,
+            80,
+        );
+        assert!(
+            !rows.iter().any(|r| r.contains("sonnet")),
+            "no data, no footer"
+        );
+    }
+
+    #[test]
+    fn footer_goes_after_the_last_block_even_when_usage_came_first() {
+        let msgs = vec![agent(vec![
+            usage("m", 5, 5, None),
+            Block::Text("cuerpo".into()),
+        ])];
+        let (_, rows) = lay_all(
+            &msgs,
+            &BlockState::default(),
+            ChatConfig::default(),
+            None,
+            40,
+        );
+        let body = rows.iter().position(|r| r.contains("cuerpo")).unwrap();
+        assert!(rows[body + 1].contains("5 ent"));
+    }
+
+    #[test]
+    fn thinking_row_follows_the_user_turn_and_options() {
+        let msgs = [user("hola")];
+        let at = |c: ChatConfig, t| lay_all(&msgs, &BlockState::default(), c, t, 30).1;
+        assert!(
+            !at(ChatConfig::default(), None)
+                .iter()
+                .any(|r| r.contains("pensando"))
+        );
+        assert!(
+            at(ChatConfig::default(), Some(0))
+                .last()
+                .unwrap()
+                .contains("pensando")
+        );
+        let hidden = at(
+            cfg(|c| c.thinking_indicator = ThinkingIndicator::Hidden),
+            Some(0),
+        );
+        assert!(!hidden.iter().any(|r| r.contains("pensando")));
+        let a0 = at(ChatConfig::default(), Some(0)).last().unwrap().clone();
+        let a1 = at(ChatConfig::default(), Some(1)).last().unwrap().clone();
+        assert_ne!(a0, a1);
+        let stat = cfg(|c| c.thinking_indicator = ThinkingIndicator::Static);
+        assert_eq!(at(stat, Some(0)).last(), at(stat, Some(5)).last());
+    }
+
+    #[test]
+    fn thinking_row_hides_while_text_streams_or_a_tool_runs() {
+        let streaming = [user("q"), agent(vec![Block::Text("respuesta".into())])];
+        let (_, rows) = lay_all(
+            &streaming,
+            &BlockState::default(),
+            ChatConfig::default(),
+            Some(0),
+            30,
+        );
+        assert!(!rows.iter().any(|r| r.contains("pensando")));
+        let running = Block::Tool {
+            id: "r".into(),
+            name: "Bash".into(),
+            args: json!({}),
+            result: None,
+        };
+        let msgs = [user("q"), agent(vec![running])];
+        let (_, rows) = lay_all(
+            &msgs,
+            &BlockState::default(),
+            ChatConfig::default(),
+            Some(0),
+            30,
+        );
+        assert!(!rows.iter().any(|r| r.contains("pensando")));
+        let done = [user("q"), agent(vec![bash("a", true)])];
+        let (_, rows) = lay_all(
+            &done,
+            &BlockState::default(),
+            ChatConfig::default(),
+            Some(0),
+            30,
+        );
+        assert!(
+            rows.last().unwrap().contains("pensando"),
+            "between tool and next step"
+        );
+    }
+
+    #[test]
+    fn markdown_rows_count_what_is_painted_for_tables() {
+        let text = "| a | b |\n|---|---|\n| uno | dos tres cuatro cinco |";
+        let msgs = vec![agent(vec![Block::Text(text.into())])];
+        for width in [10usize, 16, 40] {
+            let (l, rows) = lay_all(
+                &msgs,
+                &BlockState::default(),
+                ChatConfig::default(),
+                None,
+                width,
+            );
+            for line in l.lines.iter().skip(1) {
+                assert!(line.width() <= width, "{width}: {:?}", line.spans);
+            }
+            assert_eq!(rows.len(), l.lines.len());
         }
     }
 }

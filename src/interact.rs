@@ -232,6 +232,8 @@ pub struct Interact {
     session_scroll: RefCell<HashMap<String, usize>>,
     /// Look of every chat, from Ajustes > Chat (feature 067).
     pub chat_cfg: ChatConfig,
+    /// Motion reduced (054): the thinking spinner stays still (feature 069).
+    pub reduced_motion: bool,
     /// Stitch thumbnails of the Enrage chats painted this frame, drawn by the
     /// UI over their reserved rows (feature 067).
     pub thumb_draws: std::cell::RefCell<Vec<(Rect, StitchRef)>>,
@@ -262,6 +264,7 @@ impl Interact {
             orch_view: Cell::new((0, 0)),
             session_scroll: RefCell::new(HashMap::new()),
             chat_cfg: ChatConfig::default(),
+            reduced_motion: false,
             thumb_draws: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -323,7 +326,16 @@ impl Interact {
             state: &self.blocks,
             cwd,
             chat: self.chat_cfg,
+            thinking: self.thinking_frame(id),
         })
+    }
+
+    /// Spinner frame while instance `id` works on a turn (feature 069).
+    fn thinking_frame(&self, id: &str) -> Option<usize> {
+        self.details
+            .get(id)
+            .is_some_and(|d| d.status == crate::theme::Status::Running)
+            .then(|| crate::chat_polish::spinner_frame(self.reduced_motion))
     }
 
     /// Rows and hit-map of the orchestrator panel at `width`; empty without one.
@@ -338,6 +350,7 @@ impl Interact {
                 state: &self.blocks,
                 cwd,
                 chat: self.chat_cfg,
+                thinking: None,
             }),
         }
     }
@@ -749,6 +762,50 @@ impl Interact {
                         result: None,
                     }),
                 }),
+                AgentEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                    ..
+                } => {
+                    let model = self
+                        .details
+                        .get(id)
+                        .map(|d| d.model.clone())
+                        .unwrap_or_default();
+                    // Belongs to the agent turn being answered: lines after the
+                    // last user line, reusing its usage line when it has one.
+                    let from = chat
+                        .iter()
+                        .rposition(|l| l.user || l.system)
+                        .map_or(0, |t| t + 1);
+                    if from < chat.len() {
+                        let merged = chat[from..].iter_mut().any(|l| {
+                            l.block.as_mut().is_some_and(|b| {
+                                blocks::merge_usage(
+                                    b,
+                                    &model,
+                                    *input_tokens,
+                                    *output_tokens,
+                                    *cost_usd,
+                                )
+                            })
+                        });
+                        if !merged {
+                            chat.push(ChatLine {
+                                user: false,
+                                system: false,
+                                text: String::new(),
+                                block: Some(blocks::usage_block(
+                                    &model,
+                                    *input_tokens,
+                                    *output_tokens,
+                                    *cost_usd,
+                                )),
+                            });
+                        }
+                    }
+                }
                 AgentEvent::ToolResult {
                     id,
                     output,
@@ -1935,6 +1992,7 @@ mod tests {
             state: &it.blocks,
             cwd,
             chat: it.chat_cfg,
+            thinking: None,
         });
         assert_eq!(session.lines, normal.lines);
         assert_eq!(session.hits, normal.hits);
@@ -2002,6 +2060,74 @@ mod tests {
         );
         assert_eq!(chat_top(total, 8, used), 0);
         assert_eq!(chat_top(total, 8, 0), total - 8);
+    }
+
+    #[test]
+    fn usage_events_become_a_footer_block_of_the_current_turn() {
+        let mut it = Interact::new(Arc::new(RecFactory(Arc::default())));
+        let usage = |i, o, c| AgentEvent::Usage {
+            input_tokens: i,
+            output_tokens: o,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: c,
+        };
+        let id = "x".to_string();
+        it.pump_with(vec![
+            (id.clone(), AgentEvent::Text("hola".into())),
+            (id.clone(), usage(100, 20, Some(0.5))),
+            (id.clone(), usage(10, 2, None)),
+        ]);
+        let messages = it.transcript("x");
+        assert_eq!(messages.len(), 1);
+        let usage_blocks: Vec<&Block> = messages[0]
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Usage { .. }))
+            .collect();
+        assert_eq!(usage_blocks.len(), 1, "one footer per turn");
+        let rows: Vec<String> = it
+            .transcript_layout("x", 60, std::path::Path::new("."))
+            .lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("110 ent / 22 sal") && r.contains("$0.5000")),
+            "{rows:?}"
+        );
+        // A new user turn starts a new footer; usage before any answer is dropped.
+        it.chats.get_mut("x").unwrap().push(ChatLine {
+            user: true,
+            system: false,
+            text: "otra".into(),
+            block: None,
+        });
+        it.pump_with(vec![(id.clone(), usage(1, 1, None))]);
+        assert_eq!(it.chats["x"].len(), 3);
+    }
+
+    #[test]
+    fn transcript_layout_shows_thinking_only_for_running_instances() {
+        let mut it = Interact::new(Arc::new(RecFactory(Arc::default())));
+        let id = it.spawn(Role::Programador, "claude-code", "m1").unwrap();
+        it.chats.entry(id.clone()).or_default().push(ChatLine {
+            user: true,
+            system: false,
+            text: "hola".into(),
+            block: None,
+        });
+        let has = |it: &Interact| {
+            it.transcript_layout(&id, 40, std::path::Path::new("."))
+                .lines
+                .iter()
+                .any(|l| l.to_string().contains("pensando"))
+        };
+        it.details.get_mut(&id).unwrap().status = crate::theme::Status::Running;
+        assert!(has(&it));
+        it.details.get_mut(&id).unwrap().status = crate::theme::Status::Idle;
+        assert!(!has(&it));
     }
 }
 
