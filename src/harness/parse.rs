@@ -23,6 +23,7 @@ pub fn parse_history(text: &str) -> Vec<FeatureInfo> {
             commit: Some(field(4)).filter(|c| !c.is_empty()).map(str::to_string),
             title: None,
             board_stage: None,
+            repo: String::new(),
         });
     }
     rows

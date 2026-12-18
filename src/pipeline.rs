@@ -414,6 +414,27 @@ fn render_column(
     }
 }
 
+/// `id slug` on one row. When it does not fit, the id (long in workspace mode:
+/// `frontend-testing:004`) is ellipsized first so the slug stays visible.
+fn card_head(id: &str, slug: &str, width: u16) -> String {
+    let width = usize::from(width);
+    let slug_len = slug.chars().count();
+    let id_len = id.chars().count();
+    if id_len + 1 + slug_len <= width {
+        return format!("{id} {slug}");
+    }
+    // Keep at least 4 columns for the id; the slug gets the rest.
+    let id_room = width.saturating_sub(slug_len + 1).max(4).min(id_len);
+    let shown: String = if id_room < id_len {
+        let mut cut: String = id.chars().take(id_room.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    } else {
+        id.to_string()
+    };
+    format!("{shown} {slug}")
+}
+
 fn render_card(frame: &mut Frame, area: Rect, card: &Card, selected: bool) {
     let block = Block::bordered()
         .border_style(Style::new().fg(state_color(card.state)))
@@ -435,7 +456,7 @@ fn render_card(frame: &mut Frame, area: Rect, card: &Card, selected: bool) {
         )
     };
     let lines = vec![
-        Line::styled(format!("{} {}", card.id, card.slug), head_style),
+        Line::styled(card_head(&card.id, &card.slug, inner.width), head_style),
         Line::styled(format!("{} {}", card.role, commit), meta_style),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
@@ -459,6 +480,7 @@ mod tests {
             commit: None,
             title: None,
             board_stage: None,
+            repo: String::new(),
         }
     }
 
@@ -627,6 +649,31 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn long_workspace_id_is_ellipsized_and_keeps_the_slug_in_a_narrow_card() {
+        let card = Card {
+            id: "frontend-testing:004".into(),
+            slug: "login-flow".into(),
+            role: "backend".into(),
+            state: FeatureState::Pending,
+            commit: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(22, 4)).unwrap();
+        terminal
+            .draw(|frame| render_card(frame, frame.area(), &card, false))
+            .unwrap();
+        let row: String = (1..21)
+            .map(|x| terminal.backend().buffer()[(x, 1)].symbol().to_string())
+            .collect();
+        assert!(row.contains("login-flow"), "{row}");
+        assert!(row.contains('…'), "{row}");
+        assert_eq!(card_head("001", "x", 30), "001 x");
+        assert_eq!(
+            card_head("frontend-testing:004", "a", 80),
+            "frontend-testing:004 a"
+        );
     }
 
     #[test]

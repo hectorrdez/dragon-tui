@@ -135,14 +135,14 @@ impl EnrageState {
         let id = self
             .selected_card_id()
             .ok_or("sin tarjeta seleccionada en el pipeline")?;
-        let slug = self
+        let path = self
             .harness
             .features
             .iter()
             .find(|f| f.id == id)
-            .map(|f| f.slug.clone())
+            .map(|f| f.file_rel())
             .ok_or("tarjeta desconocida")?;
-        self.open_file(&format!(".claude/features/{id}_{slug}.md"))
+        self.open_file(&path)
     }
 
     pub fn focus_viewer(&mut self) {

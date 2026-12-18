@@ -34,6 +34,8 @@ pub fn for_role(role: Role) -> &'static str {
              ```dragon\n{\"cmd\":\"assign\",\"instance\":\"programador-1\",\"feature\":\"007\"}\n```\n\
              ```dragon\n{\"cmd\":\"say\",\"instance\":\"tester-1\",\"text\":\"...\"}\n```\n\
              ```dragon\n{\"cmd\":\"close\",\"instance\":\"programador-1\"}\n```\n\
+             En una carpeta con varios repositorios, spawn acepta además \"repo\" (carpeta del \
+             repo): la instancia trabaja dentro de ese repo y sus features se llaman repo:NNN. \
              Roles: refinador, programador, tester, desplegador (agent y model son opcionales). \
              Máximo 8 instancias. No puedes cerrarte ni escribirte a ti mismo. La aplicación \
              ejecuta cada bloque cuando está completo y te responde con \"resultados de \

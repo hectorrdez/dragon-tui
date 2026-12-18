@@ -37,6 +37,27 @@ pub struct FeatureInfo {
     /// Board stage key (a `stages` key of `kanban.json`, e.g. `testing`) of the
     /// card, when known. No local file records it yet, so it stays `None`.
     pub board_stage: Option<String>,
+    /// Folder (relative to the workspace root) of the repo this feature belongs
+    /// to. Empty in a plain single-harness project. In a workspace `id` is
+    /// `label:NNN` so ids stay unique across repos.
+    pub repo: String,
+}
+
+impl FeatureInfo {
+    /// The id as written in `history.md` and in the feature file name.
+    pub fn raw_id(&self) -> &str {
+        self.id.rsplit(':').next().unwrap_or(&self.id)
+    }
+
+    /// Feature file path relative to the harness root (workspace root or project).
+    pub fn file_rel(&self) -> String {
+        let name = format!(".claude/features/{}_{}.md", self.raw_id(), self.slug);
+        if self.repo.is_empty() {
+            name
+        } else {
+            format!("{}/{name}", self.repo)
+        }
+    }
 }
 
 /// One board stage from `kanban.json`. Missing fields become empty strings.

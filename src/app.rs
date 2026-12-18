@@ -3887,6 +3887,34 @@ mod tests {
     }
 
     #[test]
+    fn attach_harness_on_an_orchestrator_folder_loads_every_repo() {
+        let root = temp_store_root("ws-root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# orquestador\n").unwrap();
+        for (repo, row) in [
+            ("srv-a", "001|uno|PENDING|backend||\n"),
+            ("srv-b", "001|dos|ENDED|frontend||\n"),
+        ] {
+            let claude = root.join(repo).join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(claude.join("history.md"), row).unwrap();
+        }
+        let mut app = App::with_store_root(temp_store_root("ws-app"));
+        app.interact = fake_interact();
+        app.attach_harness(&root);
+        let enrage = app.enrage.as_ref().expect("workspace harness attached");
+        let ids: Vec<&str> = enrage
+            .harness
+            .features
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a:001", "b:001"]);
+        assert!(app.harness_watcher.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn e_without_harness_sets_notice_and_stays_off() {
         let mut app = App::with_store_root(temp_store_root("e-none"));
         app.attach_harness(&temp_store_root("e-none-dir"));

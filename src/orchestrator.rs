@@ -50,6 +50,9 @@ pub enum Command {
         agent: Option<String>,
         #[serde(default)]
         model: Option<String>,
+        /// Workspace mode: repo folder the instance works in (its working dir).
+        #[serde(default)]
+        repo: Option<String>,
     },
     Assign {
         instance: String,
@@ -251,8 +254,22 @@ pub fn summarize(pool: &RolePool, features: &[FeatureInfo]) -> String {
             format!("{}: {list}", stage.title())
         })
         .collect();
+    let mut repos: Vec<&str> = features
+        .iter()
+        .map(|f| f.repo.as_str())
+        .filter(|r| !r.is_empty())
+        .collect();
+    repos.dedup();
+    let repos = if repos.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n- repos (usa \"repo\" en spawn; las features se llaman repo:NNN): {}",
+            repos.join(", ")
+        )
+    };
     format!(
-        "Estado actual:\n- instancias ({}/{MAX_INSTANCES}): {}\n- pipeline: {}",
+        "Estado actual:\n- instancias ({}/{MAX_INSTANCES}): {}\n- pipeline: {}{repos}",
         instances.len(),
         instances.join("; "),
         stages.join(" | ")
@@ -278,6 +295,118 @@ pub fn team_context(pool: &RolePool, self_id: &str, orch_id: &str) -> String {
         peers.join(", ")
     };
     format!("Equipo: orquestador = {orch_id}; pares: {peers}")
+}
+
+/// Feature file as the assigned instance should open it: relative to its own
+/// working dir when that is the feature's repo (`in_repo`), else the absolute
+/// path (workspace `root` known) so a role in another repo never gets a wrong
+/// relative one.
+fn feature_file_hint(info: &FeatureInfo, in_repo: bool, root: Option<&std::path::Path>) -> String {
+    if in_repo {
+        format!(".claude/features/{}_{}.md", info.raw_id(), info.slug)
+    } else if let Some(root) = root.filter(|_| !info.repo.is_empty()) {
+        root.join(info.file_rel()).display().to_string()
+    } else {
+        info.file_rel()
+    }
+}
+
+/// Extra sentence for a workspace feature: the repo it lives in.
+fn repo_hint(info: &FeatureInfo, in_repo: bool, root: Option<&std::path::Path>) -> String {
+    if info.repo.is_empty() {
+        String::new()
+    } else if in_repo {
+        format!(". Es del repositorio {} (tu carpeta de trabajo)", info.repo)
+    } else {
+        let dir = root.map_or_else(
+            || format!("{}/", info.repo),
+            |r| r.join(&info.repo).display().to_string(),
+        );
+        format!(
+            ". Es del repositorio {}: trabaja dentro de {dir} (lee su CLAUDE.md o AGENTS.md y su .claude/)",
+            info.repo
+        )
+    }
+}
+
+/// True when `cwd` is the directory of `info`'s repo under `root`.
+fn cwd_is_repo(
+    cwd: Option<&std::path::Path>,
+    root: Option<&std::path::Path>,
+    info: &FeatureInfo,
+) -> bool {
+    let (Some(cwd), Some(root)) = (cwd, root) else {
+        return false;
+    };
+    if info.repo.is_empty() {
+        return false;
+    }
+    let repo = root.join(&info.repo);
+    cwd == repo || matches!((cwd.canonicalize(), repo.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Id without leading zeros in its numeric part: `001`, `01` -> `1`;
+/// `api:001` -> `api:1`.
+fn norm_id(id: &str) -> String {
+    match id.split_once(':') {
+        Some((label, n)) => format!("{label}:{}", norm_id(n)),
+        None => match id.trim_start_matches('0') {
+            "" => "0".to_string(),
+            n => n.to_string(),
+        },
+    }
+}
+
+/// Feature named by `wanted`: the full id, or the number without zeros
+/// (`1`, `01`) when exactly one repo has it. Several matches are "ambigua".
+fn find_feature<'a>(features: &'a [FeatureInfo], wanted: &str) -> Result<&'a FeatureInfo, String> {
+    if let Some(exact) = features.iter().find(|f| f.id == wanted) {
+        return Ok(exact);
+    }
+    let want = norm_id(wanted);
+    let hits: Vec<&FeatureInfo> = features
+        .iter()
+        .filter(|f| {
+            norm_id(&f.id) == want || (!wanted.contains(':') && norm_id(f.raw_id()) == want)
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!("la feature {wanted} no existe en el pipeline")),
+        many => Err(format!(
+            "feature ambigua: {wanted} existe en varios repos ({}); usa repo:NNN",
+            many.iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Launch overrides of a role spawned in a repo: exactly what a plain spawn
+/// uses (none: adapter defaults, no isolation) with only the cwd changed.
+fn repo_launch(cwd: std::path::PathBuf) -> LaunchOverride {
+    LaunchOverride {
+        cwd: Some(cwd),
+        ..LaunchOverride::default()
+    }
+}
+
+/// Repo folder for a `spawn` (workspace mode): `wanted` must be exactly one of
+/// the repos of the workspace root, so `..`, separators or unknown names fail.
+fn resolve_repo(
+    root: Option<&std::path::Path>,
+    wanted: &str,
+) -> Result<std::path::PathBuf, String> {
+    let root = root.ok_or_else(|| format!("repo desconocido: {wanted}"))?;
+    if crate::harness::workspace_repos(root)
+        .iter()
+        .any(|r| r == wanted)
+    {
+        Ok(root.join(wanted))
+    } else {
+        Err(format!("repo desconocido: {wanted}"))
+    }
 }
 
 /// Agent and model for the auto-created orchestrator: the configured pair,
@@ -790,7 +919,12 @@ fn execute(
     command: Command,
 ) -> Result<String, String> {
     match command {
-        Command::Spawn { role, agent, model } => {
+        Command::Spawn {
+            role,
+            agent,
+            model,
+            repo,
+        } => {
             let parsed = parse_role(&role).ok_or_else(|| format!("rol desconocido: {role}"))?;
             if parsed.is_singleton() {
                 return Err("solo puede haber un orquestador".into());
@@ -814,7 +948,11 @@ fn execute(
                 None if kind == own_kind => own_model,
                 None => String::new(),
             };
-            let id = it.spawn(parsed, &kind, &model)?;
+            let launch = match repo.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                None => None,
+                Some(wanted) => Some(repo_launch(resolve_repo(it.orch.root.as_deref(), wanted)?)),
+            };
+            let id = it.spawn_with(parsed, &kind, &model, launch)?;
             let team = team_context(&it.pool, &id, orch_id);
             it.send_raw(&id, &format!("{}\n\n{team}", parsed.prompt()))?;
             it.system_line(&id, "rol indicado por el orquestador");
@@ -826,20 +964,29 @@ fn execute(
                 return Err("sin features del pipeline".into());
             }
             let wanted = feature.trim();
-            let info = features
-                .iter()
-                .find(|f| f.id == wanted || f.id.trim_start_matches('0') == wanted)
-                .ok_or_else(|| format!("la feature {wanted} no existe en el pipeline"))?;
+            let info = find_feature(features, wanted)?;
             if !it.pool.is_launched(&target) {
                 return Err(format!("{target} esta detenido"));
             }
             it.pool.assign_feature(&target, &info.id)?;
             let team = team_context(&it.pool, &target, orch_id);
+            let root = it.orch.root.clone();
+            let in_repo = cwd_is_repo(
+                it.pool
+                    .get(&target)
+                    .and_then(|i| i.launch.as_ref())
+                    .and_then(|l| l.cwd.as_deref()),
+                root.as_deref(),
+                info,
+            );
             it.send(
                 &target,
                 &format!(
-                    "Se te asigna la feature {} ({}). Lee .claude/features/{}_{}.md y trabaja segun tu rol.\n{team}",
-                    info.id, info.slug, info.id, info.slug
+                    "Se te asigna la feature {} ({}). Lee {} y trabaja segun tu rol{}.\n{team}",
+                    info.id,
+                    info.slug,
+                    feature_file_hint(info, in_repo, root.as_deref()),
+                    repo_hint(info, in_repo, root.as_deref()),
                 ),
             )?;
             Ok(format!("assign {target} <- {}", info.id))
@@ -988,6 +1135,7 @@ mod tests {
             role: "programador".into(),
             agent: Some("claude-code".into()),
             model: Some("haiku".into()),
+            repo: None,
         }
     }
 
@@ -1591,6 +1739,94 @@ mod tests {
     }
 
     #[test]
+    fn spawn_with_repo_sets_the_working_dir_and_rejects_unknown_repos() {
+        let (_fx, mut it, mut enrage, _log) = fixture("repo-spawn");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        let ws = std::env::temp_dir().join(format!("dragon-ws-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("srv-api/.claude")).unwrap();
+        std::fs::create_dir_all(ws.join("plain")).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "x").unwrap();
+        std::fs::write(
+            ws.join("srv-api/.claude/history.md"),
+            "001|login|PENDING|backend||\n",
+        )
+        .unwrap();
+        it.orch.root = Some(ws.clone());
+        let feature = FeatureInfo {
+            id: "api:001".into(),
+            slug: "login".into(),
+            state: crate::harness::FeatureState::Pending,
+            role: "backend".into(),
+            commit: None,
+            title: None,
+            board_stage: None,
+            repo: "srv-api".into(),
+        };
+        let spawn = |repo: &str| Command::Spawn {
+            role: "programador".into(),
+            agent: Some("claude-code".into()),
+            model: Some("haiku".into()),
+            repo: Some(repo.into()),
+        };
+        let features = [feature.clone()];
+        for bad in [
+            "otro",
+            "..",
+            "../srv-api",
+            "srv-api/..",
+            "plain",
+            "srv-api/x",
+            ".",
+        ] {
+            let err = execute(&mut it, "orquestador-1", &features, spawn(bad)).unwrap_err();
+            assert!(err.contains("repo desconocido"), "{bad}: {err}");
+        }
+        assert!(it.pool.get("programador-1").is_none(), "nothing spawned");
+        execute(&mut it, "orquestador-1", &features, spawn("srv-api")).unwrap();
+        let launch = it
+            .pool
+            .get("programador-1")
+            .unwrap()
+            .launch
+            .clone()
+            .unwrap();
+        assert_eq!(launch.cwd, Some(ws.join("srv-api")));
+        let _ = std::fs::remove_dir_all(&ws);
+        assert!(repo_hint(&feature, false, Some(&ws)).contains("srv-api"));
+        assert!(feature_file_hint(&feature, true, Some(&ws)).starts_with(".claude/"));
+        assert_eq!(
+            feature_file_hint(&feature, false, None),
+            "srv-api/.claude/features/001_login.md"
+        );
+        // A role in the spawned repo gets a relative path; one elsewhere an absolute one.
+        assert!(cwd_is_repo(Some(&ws.join("srv-api")), Some(&ws), &feature));
+        assert!(!cwd_is_repo(Some(&ws.join("plain")), Some(&ws), &feature));
+        assert!(!cwd_is_repo(None, Some(&ws), &feature));
+        assert!(
+            feature_file_hint(&feature, false, Some(&ws)).starts_with(&ws.display().to_string())
+        );
+        assert_eq!(
+            repo_launch(ws.clone()),
+            LaunchOverride {
+                cwd: Some(ws.clone()),
+                ..LaunchOverride::default()
+            }
+        );
+        let mk = |id: &str, repo: &str| FeatureInfo {
+            id: id.into(),
+            repo: repo.into(),
+            ..feature.clone()
+        };
+        let two = [mk("a:001", "ra"), mk("b:001", "rb"), mk("b:002", "rb")];
+        assert_eq!(find_feature(&two, "2").unwrap().id, "b:002");
+        assert_eq!(find_feature(&two, "02").unwrap().id, "b:002");
+        assert_eq!(find_feature(&two, "b:1").unwrap().id, "b:001");
+        assert!(find_feature(&two, "1").unwrap_err().contains("ambigua"));
+        assert!(find_feature(&two, "9").is_err());
+    }
+
+    #[test]
     fn spawn_limit_and_validation() {
         let (_fx, mut it, mut enrage, _log) = fixture("limits");
         ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
@@ -1614,6 +1850,7 @@ mod tests {
             role: "root".into(),
             agent: None,
             model: None,
+            repo: None,
         };
         assert!(
             run(&mut it, bad_role)
@@ -1624,6 +1861,7 @@ mod tests {
             role: "tester".into(),
             agent: Some("bash".into()),
             model: None,
+            repo: None,
         };
         assert!(
             run(&mut it, bad_agent)
@@ -1634,6 +1872,7 @@ mod tests {
             role: "tester".into(),
             agent: None,
             model: Some("a b".into()),
+            repo: None,
         };
         assert!(
             run(&mut it, bad_model)
