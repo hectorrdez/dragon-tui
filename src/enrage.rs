@@ -283,9 +283,9 @@ impl EnrageState {
         if pipeline_area.contains(point) {
             self.focus_pipeline();
             if let Some(hit) = pipeline::hit(pipeline_area, &self.view, col, row) {
-                self.view.select_column(hit.column);
-                if let Some(card) = hit.card {
-                    self.view.cursor.rows[hit.column] = card;
+                match hit.card {
+                    Some(card) => self.view.select_card(hit.column, card),
+                    None => self.view.select_column(hit.column),
                 }
             }
             return true;
@@ -299,6 +299,29 @@ impl EnrageState {
             return true;
         }
         false
+    }
+
+    /// Mouse wheel at (`col`, `row`) over a column of the pipeline in the Enrage
+    /// main area `area`: scrolls that column by one notch (`lines` as cards, at
+    /// least one) without changing focus or selection. False when the point is
+    /// not on a pipeline column.
+    pub fn wheel_pipeline(
+        &mut self,
+        area: Rect,
+        col: u16,
+        row: u16,
+        up: bool,
+        lines: usize,
+    ) -> bool {
+        let [_, pipeline_area, _, _] = areas(area);
+        let Some(hit) = pipeline::hit(pipeline_area, &self.view, col, row) else {
+            return false;
+        };
+        let cards = (lines / usize::from(pipeline::CARD_HEIGHT)).max(1) as isize;
+        let delta = if up { -cards } else { cards };
+        let visible = pipeline::visible_rows(pipeline_area);
+        self.view.scroll_by(hit.column, delta, visible);
+        true
     }
 
     /// Mouse wheel at (`col`, `row`) over the Enrage main area `area` (same
@@ -396,17 +419,11 @@ impl EnrageState {
         self.rebuild_view();
     }
 
-    /// Rebuilds the pipeline from `harness`, keeping the cursor where it was
-    /// (rows are clamped to the new column lengths).
+    /// Rebuilds the pipeline from `harness`, keeping the cursor and scroll where
+    /// they were (clamped to the new column lengths).
     fn rebuild_view(&mut self) {
-        let column = self.view.cursor.column;
-        let rows = self.view.cursor.rows;
         let mut view = PipelineView::from_state(&self.harness);
-        view.cursor.rows = rows;
-        for (cards, row) in view.columns.iter().zip(view.cursor.rows.iter_mut()) {
-            *row = (*row).min(cards.len().saturating_sub(1));
-        }
-        view.select_column(column);
+        view.keep_cursor_from(&self.view);
         self.view = view;
     }
 }

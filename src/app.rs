@@ -1253,7 +1253,7 @@ impl App {
     }
 
     /// Wheel in Enrage: scrolls the orchestrator panel when it is under the
-    /// cursor, else the file or session tab of the viewer. Focus and selection do
+    /// cursor, else a pipeline column, else the file or session tab of the viewer. Focus and selection do
     /// not change; nothing moves anywhere else.
     fn on_enrage_wheel(&mut self, mouse: MouseEvent, columns: [Rect; 3], up: bool) {
         if self.interact.prompt.is_some() {
@@ -1270,6 +1270,9 @@ impl App {
         let Some(state) = self.enrage.as_mut() else {
             return;
         };
+        if state.wheel_pipeline(enrage_main(columns), mouse.column, mouse.row, up, lines) {
+            return;
+        }
         let Some(id) = state.wheel(enrage_main(columns), mouse.column, mouse.row, up, lines) else {
             return;
         };
@@ -2767,6 +2770,99 @@ mod tests {
         turn(&mut app, true, viewer.x + 1, viewer.y + 1);
         assert_eq!(offset(&app), 0, "wheel elsewhere does not move the panel");
         assert_eq!(app.scroll, 0, "chat untouched");
+    }
+
+    #[test]
+    fn wheel_over_pipeline_column_scrolls_only_that_column() {
+        use crate::roles::Role as R;
+        let cards: String = (0..12)
+            .map(|i| format!("{i:03}|slug|PENDING|backend||\n"))
+            .collect();
+        let history = format!("id|slug|state|role|commit|commit_url\n{cards}");
+        let (mut app, _fx) = enrage_app_with(
+            "wheel-pipe-074",
+            &history,
+            vec![R::Orquestador, R::Programador],
+        );
+        let (pipeline, viewer, panel) = enrage_areas();
+        let columns = crate::pipeline::column_areas(pipeline);
+        let on_first = (columns[0].x + 1, columns[0].y + 1);
+        let on_second = (columns[1].x + 1, columns[1].y + 1);
+
+        let text = (0..60)
+            .map(|i| format!("fila {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.enrage.as_mut().unwrap().open_text("doc.txt", &text);
+        let cursor = |app: &App| app.enrage.as_ref().unwrap().view.cursor.clone();
+        let doc_scroll = |app: &App| match &app.enrage.as_ref().unwrap().viewer.tabs[0].content {
+            crate::enrage_viewer::Content::File(doc) => doc.scroll,
+            crate::enrage_viewer::Content::Agent(_) => panic!("expected a file tab"),
+        };
+        let before = cursor(&app);
+        let focus_before = app.enrage.as_ref().unwrap().focus;
+
+        // One notch = one card (WHEEL_LINES is less than a card height).
+        turn(&mut app, false, on_first.0, on_first.1);
+        turn(&mut app, false, on_first.0, on_first.1);
+        assert_eq!(cursor(&app).scroll[0], 2, "two notches down");
+        assert_eq!(cursor(&app).rows, before.rows, "selection not moved");
+        assert_eq!(cursor(&app).column, before.column, "column not changed");
+        assert_eq!(
+            app.enrage.as_ref().unwrap().focus,
+            focus_before,
+            "focus kept"
+        );
+        turn(&mut app, true, on_first.0, on_first.1);
+        assert_eq!(cursor(&app).scroll[0], 1, "up = towards the first card");
+
+        turn(&mut app, false, on_second.0, on_second.1);
+        assert_eq!(cursor(&app).scroll[0], 1, "other column untouched");
+        assert_eq!(
+            cursor(&app).scroll[1],
+            0,
+            "empty column has nothing to scroll"
+        );
+
+        let doc_before = doc_scroll(&app);
+        turn(&mut app, false, viewer.x + 1, viewer.y + 1);
+        assert_eq!(doc_scroll(&app), doc_before + usize::from(WHEEL_LINES));
+        assert_eq!(
+            cursor(&app).scroll[0],
+            1,
+            "viewer wheel leaves the pipeline"
+        );
+
+        let offset = |app: &App| app.interact.orch_scroll.get();
+        let orch_before = offset(&app);
+        turn(&mut app, true, panel.x + 1, panel.y + 1);
+        assert_ne!(offset(&app), orch_before, "orchestrator panel scrolled");
+        assert_eq!(
+            cursor(&app).scroll[0],
+            1,
+            "orchestrator wheel leaves the pipeline"
+        );
+    }
+
+    #[test]
+    fn enrage_pipeline_home_and_end_keys_move_the_card_cursor() {
+        let cards: String = (0..12)
+            .map(|i| format!("{i:03}|slug|PENDING|backend||\n"))
+            .collect();
+        let history = format!("id|slug|state|role|commit|commit_url\n{cards}");
+        let (mut app, _fx) = enrage_app_with("keys-pipe-074", &history, vec![]);
+        let row = |app: &App| app.enrage.as_ref().unwrap().view.cursor.rows[0];
+
+        app.on_key(key(KeyCode::End));
+        assert_eq!(row(&app), 11, "End goes to the last card");
+        app.on_key(key(KeyCode::Home));
+        assert_eq!(row(&app), 0, "Home goes to the first card");
+        app.on_key(key(KeyCode::PageDown));
+        assert!(row(&app) > 0, "PageDown moves the pipeline cursor");
+        assert!(
+            app.enrage.as_ref().unwrap().focus == 0,
+            "pipeline keeps focus"
+        );
     }
 
     /// Left click at (`x`, `y`) on the screen of the wheel tests.
