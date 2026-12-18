@@ -316,7 +316,10 @@ fn map_assistant(value: &Value) -> Vec<AgentEvent> {
                 }
             }
             Some("thinking") => {
-                if let Some(thinking) = str_field(block, "thinking") {
+                // Redacted reasoning arrives as an empty `thinking` plus a signature.
+                if let Some(thinking) =
+                    str_field(block, "thinking").filter(|text| !text.trim().is_empty())
+                {
                     events.push(AgentEvent::Thinking(thinking.to_string()));
                 }
             }
@@ -570,6 +573,7 @@ mod tests {
 
     const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"C:\\proj","session_id":"sess-1","tools":["Bash"],"model":"claude-sonnet-5-5"}"#;
     const THINKING: &str = r#"{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"plan the listing","signature":"sig"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":0,"output_tokens":1}},"session_id":"sess-1"}"#;
+    const REDACTED_THINKING: &str = r#"{"type":"assistant","message":{"id":"msg_4","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig-redacted"}],"usage":{"input_tokens":3,"output_tokens":1}},"session_id":"sess-1"}"#;
     const TEXT: &str = r#"{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"Hi. Ready. What need?"}],"usage":{"input_tokens":2,"output_tokens":4}},"session_id":"sess-1"}"#;
     const TOOL_USE: &str = r#"{"type":"assistant","message":{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"ls -la"}}]},"session_id":"sess-1"}"#;
     const TASK_USE: &str = r#"{"type":"assistant","message":{"id":"msg_3","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_02","name":"Task","input":{"description":"scan","prompt":"look around","subagent_type":"Explore"}}]},"session_id":"sess-1"}"#;
@@ -598,6 +602,17 @@ mod tests {
                 AgentEvent::Thinking("plan the listing".into()),
                 plain_usage(3, 1),
             ]
+        );
+    }
+
+    #[test]
+    fn redacted_empty_thinking_emits_no_thinking() {
+        let events = map_line(REDACTED_THINKING);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Thinking(_))),
+            "empty thinking must not become an event: {events:?}"
         );
     }
 

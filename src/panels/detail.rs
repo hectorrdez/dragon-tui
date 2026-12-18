@@ -101,7 +101,12 @@ impl AgentDetail {
     /// this view, so it is ignored. A `ToolResult` whose id matches no call is dropped.
     pub fn apply(&mut self, event: &AgentEvent) {
         match event {
-            AgentEvent::Thinking(text) => self.reasoning.push_str(text),
+            // Blank reasoning (e.g. redacted blocks) carries nothing to show.
+            AgentEvent::Thinking(text) => {
+                if !text.trim().is_empty() {
+                    self.reasoning.push_str(text);
+                }
+            }
             // Questions are answered through the picker, not shown here.
             AgentEvent::Text(_) | AgentEvent::Question { .. } => {}
             AgentEvent::ToolCall { id, name, args } => self.tools.push(ToolEntry {
@@ -180,6 +185,11 @@ impl AgentDetail {
                 }
             }
         }
+    }
+
+    /// True when there is reasoning to show. The panel is hidden otherwise.
+    pub fn has_reasoning(&self) -> bool {
+        !self.reasoning.trim().is_empty()
     }
 
     /// Handles keys that belong to this view. Returns true when consumed.
@@ -369,9 +379,11 @@ pub fn render(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
     } else {
         HEADER_ROWS
     };
-    // Too short for a header and two bordered panels: reasoning gives way and
-    // the tools keep every row left.
-    let show_reasoning = !compact || area.height >= COMPACT_HEADER_ROWS + 2 * MIN_PANEL_ROWS;
+    // No reasoning: the panel is hidden and the tools take its rows. Too short
+    // for a header and two bordered panels: reasoning gives way and the tools
+    // keep every row left.
+    let show_reasoning = detail.has_reasoning()
+        && (!compact || area.height >= COMPACT_HEADER_ROWS + 2 * MIN_PANEL_ROWS);
     let reasoning_height = if show_reasoning {
         Constraint::Fill(1)
     } else {
@@ -503,18 +515,12 @@ fn render_reasoning(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines: Vec<Line> = if detail.reasoning.is_empty() {
-        vec![Line::styled(
-            "sin razonamiento",
-            Style::new().fg(theme::TEXT_SECONDARY),
-        )]
-    } else {
-        detail
-            .reasoning
-            .split('\n')
-            .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
-            .collect()
-    };
+    // Only drawn when `has_reasoning()` (see `render`).
+    let lines: Vec<Line> = detail
+        .reasoning
+        .split('\n')
+        .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
+        .collect();
 
     // Tail-follow: the same paragraph that is drawn gives the row count (feature 056).
     let paragraph = wrap::paragraph(lines);
@@ -922,6 +928,7 @@ mod tests {
         for n in 0..6 {
             detail.apply(&call(&format!("t{n}")));
         }
+        detail.apply(&AgentEvent::Thinking("pensando".into()));
         detail.selected_tool = 5;
         let text = render_detail_sized(&detail, 12);
         assert!(text.contains("claude-1"), "compact header shows the name");
@@ -968,6 +975,50 @@ mod tests {
         }
         let text = render_detail_sized(&detail, 7);
         assert!(text.contains("Razonamiento"), "reasoning back at 7 rows");
+    }
+
+    #[test]
+    fn blank_thinking_is_ignored_and_panel_hidden() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&AgentEvent::Thinking(String::new()));
+        detail.apply(&AgentEvent::Thinking("  \n ".into()));
+        assert_eq!(detail.reasoning, "");
+        assert!(!detail.has_reasoning());
+        detail.apply(&AgentEvent::Thinking("algo".into()));
+        assert!(detail.has_reasoning());
+    }
+
+    #[test]
+    fn hidden_reasoning_gives_rows_to_tools_and_drops_empty_label() {
+        let mut detail = AgentDetail::new(&info());
+        for n in 0..8 {
+            detail.apply(&call(&format!("t{n}")));
+        }
+        let hidden = render_detail_sized(&detail, 20);
+        assert!(!hidden.contains("Razonamiento"));
+        assert!(!hidden.contains("sin razonamiento"));
+        assert!(hidden.contains("tool-t7"), "tools take the reasoning rows");
+
+        detail.apply(&AgentEvent::Thinking("pensando".into()));
+        let shown = render_detail_sized(&detail, 20);
+        assert!(shown.contains("Razonamiento"));
+        assert!(!shown.contains("tool-t7"), "reasoning takes rows back");
+    }
+
+    #[test]
+    fn hidden_reasoning_scroll_and_resize_do_not_panic() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&call("t1"));
+        detail.scroll_reasoning_up(usize::from(PAGE_LINES) * 3);
+        detail.scroll_reasoning_down(1000);
+        detail.scroll_reasoning_up(usize::MAX);
+        for height in 1..=HEIGHT {
+            let _ = render_detail_sized(&detail, height);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 10)).unwrap();
+        terminal
+            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, 0), &detail))
+            .unwrap();
     }
 
     #[test]

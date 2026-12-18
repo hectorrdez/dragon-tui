@@ -216,10 +216,11 @@ pub fn map_event(event: &Value, session_id: &str) -> Vec<AgentEvent> {
             vec![AgentEvent::Text(str_field(part, "text"))]
         }
         Some("reasoning") => {
-            if !is_finished(part) {
+            let text = str_field(part, "text");
+            if !is_finished(part) || text.trim().is_empty() {
                 return Vec::new();
             }
-            vec![AgentEvent::Thinking(str_field(part, "text"))]
+            vec![AgentEvent::Thinking(text)]
         }
         Some("tool") => map_tool_part(part),
         Some("step-finish") => {
@@ -351,6 +352,16 @@ mod tests {
             map_event(&ev, SES),
             vec![AgentEvent::Thinking("plan".into())]
         );
+    }
+
+    #[test]
+    fn blank_reasoning_is_skipped() {
+        let ev = part_event(json!({
+            "id": "prt_9", "sessionID": SES, "messageID": "msg_1",
+            "type": "reasoning", "text": "   ",
+            "time": { "start": 1, "end": 3 }
+        }));
+        assert!(map_event(&ev, SES).is_empty());
     }
 
     #[test]
