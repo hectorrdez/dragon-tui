@@ -1403,16 +1403,35 @@ pub(crate) fn session_areas(area: Rect, it: &Interact, id: &str) -> [Rect; 3] {
     [top, chat, input]
 }
 
+/// Transcript rows the session view never gives up (the former fixed size).
+const MIN_CHAT_ROWS: u16 = 8;
+/// Share of the session view the agent detail gets (feature 075).
+const DETAIL_PERCENT: u16 = 30;
+const MIN_DETAIL_ROWS: u16 = 6;
+const MAX_DETAIL_ROWS: u16 = 14;
+
+/// Detail rows wanted for a session view `height` rows tall (before the room check).
+fn detail_rows(height: u16) -> u16 {
+    let share = height.saturating_mul(DETAIL_PERCENT) / 100;
+    share.clamp(MIN_DETAIL_ROWS, MAX_DETAIL_ROWS)
+}
+
 /// Detail, transcript, queue panel (zero rows when hidden) and message box.
+/// The transcript takes the space left over; the detail is capped at
+/// `detail_rows` and at what input and queue leave above `MIN_CHAT_ROWS`.
 fn session_parts(area: Rect, it: &Interact, id: &str) -> [Rect; 4] {
-    const CHAT_ROWS: u16 = 8;
     let rows = it.input_rows(id, area.width);
     let input = input_box::height(&it.chat_cfg, rows);
-    let avail = area.height.saturating_sub(CHAT_ROWS + input);
+    let avail = area.height.saturating_sub(MIN_CHAT_ROWS + input);
+    let queue = it.queue_rows(Some(id), avail);
+    let room = area.height.saturating_sub(MIN_CHAT_ROWS + input + queue);
+    let detail = detail_rows(area.height).min(room);
+    // A sliver below the minimum is hidden, not drawn.
+    let detail = if detail < MIN_DETAIL_ROWS { 0 } else { detail };
     Layout::vertical([
+        Constraint::Max(detail),
         Constraint::Fill(1),
-        Constraint::Length(CHAT_ROWS),
-        Constraint::Length(it.queue_rows(Some(id), avail)),
+        Constraint::Length(queue),
         Constraint::Length(input),
     ])
     .areas(area)
@@ -2272,6 +2291,61 @@ mod tests {
             .collect();
         assert!(text.contains("Sesion programador-1"));
         assert!(text.contains("Nueva instancia"));
+    }
+
+    #[test]
+    fn session_parts_give_the_transcript_most_of_a_tall_view() {
+        let it = Interact::new(Arc::new(RecFactory(Arc::default())));
+        let [top, chat, queue, input] = session_parts(Rect::new(0, 0, 80, 40), &it, "x");
+        assert_eq!(top.height, detail_rows(40));
+        assert!(top.height <= MAX_DETAIL_ROWS);
+        assert!(chat.height > top.height, "transcript wins over detail");
+        assert_eq!(queue.height, 0);
+        assert!(input.height > 0);
+    }
+
+    #[test]
+    fn session_parts_hide_detail_instead_of_a_sliver() {
+        let it = Interact::new(Arc::new(RecFactory(Arc::default())));
+        let input_min = input_box::height(&it.chat_cfg, 1);
+        let mut saw_hidden = false;
+        for height in 0..=80u16 {
+            let top = session_parts(Rect::new(0, 0, 80, height), &it, "x")[0];
+            assert!(
+                top.height == 0 || top.height >= MIN_DETAIL_ROWS,
+                "detail is 0 or at least the minimum at height {height}"
+            );
+            saw_hidden |= top.height == 0 && height >= MIN_CHAT_ROWS + input_min;
+        }
+        assert!(saw_hidden, "some mid heights hide the detail");
+    }
+
+    #[test]
+    fn session_parts_tile_the_area_and_keep_the_transcript_minimum() {
+        let it = Interact::new(Arc::new(RecFactory(Arc::default())));
+        let input_min = input_box::height(&it.chat_cfg, 1);
+        for height in 0..=80u16 {
+            let area = Rect::new(3, 5, 80, height);
+            let parts = session_parts(area, &it, "x");
+            let total: u16 = parts.iter().map(|r| r.height).sum();
+            assert_eq!(total, height, "areas cover the view at height {height}");
+            let mut y = area.y;
+            for part in parts {
+                assert_eq!(part.y, y, "areas are stacked without gaps at {height}");
+                assert!(part.height <= height);
+                y += part.height;
+            }
+            assert!(
+                parts[0].height <= MAX_DETAIL_ROWS,
+                "detail capped at {height}"
+            );
+            if height >= MIN_CHAT_ROWS + input_min {
+                assert!(
+                    parts[1].height >= MIN_CHAT_ROWS,
+                    "transcript minimum at {height}"
+                );
+            }
+        }
     }
 
     /// Buffer of a test backend as text, one line per terminal row.

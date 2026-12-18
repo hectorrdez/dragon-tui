@@ -349,24 +349,100 @@ pub fn tokens_text(input: u64, output: u64, cache_read: u64, cache_creation: u64
     text
 }
 
-/// Draws the detail view into `area` (the whole main area).
+/// Areas shorter than this many rows use the compact layout (feature 075).
+const COMPACT_BELOW: u16 = 16;
+const HEADER_ROWS: u16 = 5;
+/// Compact header: one row with name, status and tokens, no border.
+const COMPACT_HEADER_ROWS: u16 = 1;
+/// A bordered panel with one visible row.
+const MIN_PANEL_ROWS: u16 = 3;
+
+/// Draws the detail view into `area`. Below `COMPACT_BELOW` rows the header
+/// shrinks to one row, subagents show only when they fit, and the tool list
+/// keeps the selected call in view (the newest ones when it is the last).
 pub fn render(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+    let compact = area.height < COMPACT_BELOW;
     let subagent_rows = subagent_tree(&detail.subagents);
-    let subagent_height = u16::try_from(subagent_rows.len().max(1))
-        .unwrap_or(u16::MAX)
-        .saturating_add(2);
+    let subagent_height = subagent_height(&subagent_rows, area.height, compact);
+    let header_height = if compact {
+        COMPACT_HEADER_ROWS
+    } else {
+        HEADER_ROWS
+    };
+    // Too short for a header and two bordered panels: reasoning gives way and
+    // the tools keep every row left.
+    let show_reasoning = !compact || area.height >= COMPACT_HEADER_ROWS + 2 * MIN_PANEL_ROWS;
+    let reasoning_height = if show_reasoning {
+        Constraint::Fill(1)
+    } else {
+        Constraint::Length(0)
+    };
     let [header, reasoning, tools, subagents] = Layout::vertical([
-        Constraint::Length(5),
-        Constraint::Fill(1),
+        Constraint::Length(header_height),
+        reasoning_height,
         Constraint::Fill(2),
         Constraint::Length(subagent_height),
     ])
     .areas(area);
 
-    render_header(frame, header, detail);
-    render_reasoning(frame, reasoning, detail);
+    if compact {
+        render_header_compact(frame, header, detail);
+    } else {
+        render_header(frame, header, detail);
+    }
+    if show_reasoning {
+        render_reasoning(frame, reasoning, detail);
+    }
     render_tools(frame, tools, detail);
-    render_subagents(frame, subagents, &subagent_rows, detail);
+    if !compact || subagent_height > 0 {
+        render_subagents(frame, subagents, &subagent_rows, detail);
+    }
+}
+
+/// Rows of the subagent panel. Full layout: always shown (`sin subagentes`).
+/// Compact: hidden without subagents, and only when the tools keep their rows.
+fn subagent_height(rows: &[(String, usize)], area_height: u16, compact: bool) -> u16 {
+    let wanted = u16::try_from(rows.len().max(1))
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    if !compact {
+        return wanted;
+    }
+    if rows.is_empty() {
+        return 0;
+    }
+    let room = area_height.saturating_sub(COMPACT_HEADER_ROWS + MIN_PANEL_ROWS);
+    let height = wanted.min(room);
+    if height < MIN_PANEL_ROWS { 0 } else { height }
+}
+
+/// One-row header of the compact layout: name, status, YOLO and tokens.
+fn render_header_compact(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+    let mut spans = vec![
+        Span::styled(
+            detail.name.as_str(),
+            Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        theme::status_badge(detail.status),
+    ];
+    if detail.yolo {
+        spans.push(Span::raw(" "));
+        spans.push(theme::yolo_badge());
+    }
+    spans.push(Span::styled(
+        format!(
+            "  {}",
+            tokens_text(
+                detail.input_tokens,
+                detail.output_tokens,
+                detail.cache_read_tokens,
+                detail.cache_creation_tokens,
+            )
+        ),
+        Style::new().fg(theme::TEXT_SECONDARY),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
@@ -545,12 +621,14 @@ fn render_tools(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
     }
 
     // Keep the highlighted tool call on screen. Lines are not wrapped so that
-    // line indexes match rows.
+    // line indexes match rows. A selection in the last `visible` rows shows the
+    // tail (the newest calls); otherwise it sits on the bottom row.
     let visible = inner.height as usize;
-    let top = if selected_line >= visible {
-        selected_line + 1 - visible
+    let tail = lines.len().saturating_sub(visible);
+    let top = if selected_line >= tail {
+        tail
     } else {
-        0
+        (selected_line + 1).saturating_sub(visible)
     };
     frame.render_widget(
         Paragraph::new(lines).scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
@@ -828,6 +906,79 @@ mod tests {
         let text = buffer_text(&render_detail(&detail));
         assert!(text.contains("linea 39"));
         assert!(!text.contains("linea 00"));
+    }
+
+    fn render_detail_sized(detail: &AgentDetail, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
+        terminal
+            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, height), detail))
+            .unwrap();
+        buffer_text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn compact_render_shows_header_title_count_and_newest_tools() {
+        let mut detail = AgentDetail::new(&info());
+        for n in 0..6 {
+            detail.apply(&call(&format!("t{n}")));
+        }
+        detail.selected_tool = 5;
+        let text = render_detail_sized(&detail, 12);
+        assert!(text.contains("claude-1"), "compact header shows the name");
+        assert!(text.contains("Herramientas"));
+        assert!(text.contains("Razonamiento"));
+        assert!(text.contains("tool-t5"), "newest call visible at the tail");
+        assert!(!text.contains("tool-t0"), "oldest call scrolled out");
+    }
+
+    #[test]
+    fn compact_render_keeps_selected_tool_visible() {
+        let mut detail = AgentDetail::new(&info());
+        for n in 0..6 {
+            detail.apply(&call(&format!("t{n}")));
+        }
+        detail.selected_tool = 0;
+        let text = render_detail_sized(&detail, 12);
+        assert!(text.contains("tool-t0"), "selected call stays on screen");
+        detail.select_next_tool();
+        detail.select_next_tool();
+        let text = render_detail_sized(&detail, 12);
+        assert!(text.contains("tool-t2"), "selected call stays on screen");
+    }
+
+    #[test]
+    fn very_short_compact_drops_reasoning_and_keeps_tools_visible() {
+        let mut detail = AgentDetail::new(&info());
+        for n in 0..6 {
+            detail.apply(&call(&format!("t{n}")));
+        }
+        detail.apply(&AgentEvent::Thinking("pensando".into()));
+        detail.selected_tool = 5;
+        for height in 4..=6 {
+            let text = render_detail_sized(&detail, height);
+            assert!(
+                !text.contains("Razonamiento"),
+                "reasoning dropped at {height}"
+            );
+            assert!(text.contains("Herramientas"), "tools shown at {height}");
+            assert!(
+                text.contains("tool-t5"),
+                "selected tool visible at {height}"
+            );
+        }
+        let text = render_detail_sized(&detail, 7);
+        assert!(text.contains("Razonamiento"), "reasoning back at 7 rows");
+    }
+
+    #[test]
+    fn zero_height_area_renders_without_panic() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&call("t1"));
+        detail.apply(&AgentEvent::Thinking("pensando".into()));
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 10)).unwrap();
+        terminal
+            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, 0), &detail))
+            .unwrap();
     }
 
     #[test]
