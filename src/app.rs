@@ -1125,6 +1125,8 @@ impl App {
             KeyCode::Up => settings.select_prev(),
             KeyCode::Down => settings.select_next(),
             KeyCode::Tab => settings.toggle_field(),
+            KeyCode::PageUp => settings.page(-1),
+            KeyCode::PageDown => settings.page(1),
             KeyCode::Left if settings.arrows_cycle() => settings.step(-1),
             KeyCode::Right if settings.arrows_cycle() => settings.step(1),
             KeyCode::Enter => settings.activate(),
@@ -1217,15 +1219,10 @@ impl App {
             return;
         }
         if let Some(settings) = self.settings.as_mut() {
-            // Same as the Up/Down arrows, one row per line of the step.
+            // Scrolls the view; the selection stays where it is (feature 073).
             if !settings.is_editing() {
-                for _ in 0..WHEEL_LINES {
-                    if up {
-                        settings.select_prev();
-                    } else {
-                        settings.select_next();
-                    }
-                }
+                let lines = WHEEL_LINES as isize;
+                settings.scroll_by(if up { -lines } else { lines });
             }
             return;
         }
@@ -2584,25 +2581,22 @@ mod tests {
     }
 
     #[test]
-    fn wheel_moves_settings_selection_like_arrows() {
+    fn wheel_scrolls_settings_view_and_keeps_selection() {
         let root = temp_store_root("wheel-settings");
         let mut app = App::new();
         app.settings = Some(SettingsScreen::open(root.clone()));
         turn(&mut app, false, 60, 10);
-        assert_eq!(
-            app.settings.as_ref().unwrap().selected,
-            usize::from(WHEEL_LINES)
-        );
-        for _ in 0..30 {
-            turn(&mut app, false, 60, 10);
-        }
-        assert_eq!(
-            app.settings.as_ref().unwrap().selected,
-            crate::settings::CHAT_ROW,
-            "clamped at the last row"
-        );
+        let settings = app.settings.as_ref().unwrap();
+        assert_eq!(settings.selected, 0, "wheel does not select");
+        assert_eq!(settings.scroll_offset(), usize::from(WHEEL_LINES));
         turn(&mut app, true, 60, 10);
-        assert!(app.settings.as_ref().unwrap().selected < crate::settings::ORCH_ROW);
+        assert_eq!(app.settings.as_ref().unwrap().scroll_offset(), 0);
+        turn(&mut app, true, 60, 10);
+        assert_eq!(
+            app.settings.as_ref().unwrap().scroll_offset(),
+            0,
+            "not below the top"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

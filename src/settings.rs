@@ -2,6 +2,7 @@
 //! Checks run on a background thread with its own tokio runtime, so the UI
 //! never waits on them. The result lands in a shared slot that `render` reads.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use reqwest::StatusCode;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -30,6 +31,9 @@ pub const KEY_HINTS: &str =
     " Up/Down elegir   Tab campo   Izq/Der/Enter cambiar   Esc volver   q salir";
 const TITLE: &str = "Ajustes - Adaptadores";
 const DETAIL_TITLE: &str = "Detalle";
+/// Lines shown above and below the list when it overflows (feature 073).
+const MORE_UP: &str = "▲ más";
+const MORE_DOWN: &str = "▼ más";
 
 /// Display order. Index 0 is Strata (HTTP); the rest are CLIs, see `CLI_BINARIES`.
 pub const ADAPTER_NAMES: [&str; 5] = ["Strata", "Claude Code", "Codex", "Pi", "Opencode"];
@@ -110,21 +114,51 @@ const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
 const NO_FIELDS: [Field; 0] = [];
 const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
 const GENERAL_FIELDS: [Field; 1] = [Field::ReducedMotion];
+/// Chat options, in Tab order, split under titled subsections (feature 073).
+/// To add a Chat row: add the `Field` variant, list it here in its group and
+/// in `CHAT_FIELDS` (same order; a test checks both), then add its label and
+/// value in `chat_value` and its step in `step`/`activate`.
+const CHAT_GROUPS: [(&str, &[Field]); 4] = [
+    (
+        "Mensajes",
+        &[Field::ChatHeaders, Field::ChatDensity, Field::ChatSystem],
+    ),
+    ("Entrada", &[Field::ChatInputStyle, Field::ChatInputLines]),
+    (
+        "Cola",
+        &[
+            Field::ChatQueueMode,
+            Field::ChatQueueMax,
+            Field::ChatQueueSend,
+        ],
+    ),
+    (
+        "Respuestas",
+        &[
+            Field::ChatSeparator,
+            Field::ChatCodeFrames,
+            Field::ChatThinking,
+            Field::ChatGroupTools,
+            Field::ChatFold,
+            Field::ChatFooter,
+        ],
+    ),
+];
 const CHAT_FIELDS: [Field; 14] = [
     Field::ChatHeaders,
     Field::ChatDensity,
     Field::ChatSystem,
     Field::ChatInputStyle,
     Field::ChatInputLines,
+    Field::ChatQueueMode,
+    Field::ChatQueueMax,
+    Field::ChatQueueSend,
     Field::ChatSeparator,
     Field::ChatCodeFrames,
     Field::ChatThinking,
     Field::ChatGroupTools,
     Field::ChatFold,
     Field::ChatFooter,
-    Field::ChatQueueMode,
-    Field::ChatQueueMax,
-    Field::ChatQueueSend,
 ];
 
 pub struct SettingsScreen {
@@ -140,6 +174,13 @@ pub struct SettingsScreen {
     editing_field: Field,
     /// Model lists (feature 032), shared with the rest of the session.
     models: ModelCache,
+    /// First visible line of the list (feature 073). Wheel and PgUp/PgDn move
+    /// it; `render` clamps it and, after a selection change, keeps the focused
+    /// field visible (`reveal`). Cells because `render` takes `&self`.
+    scroll: Cell<usize>,
+    reveal: Cell<bool>,
+    /// Body height of the last render, used by PgUp/PgDn.
+    view: Cell<usize>,
 }
 
 impl SettingsScreen {
@@ -174,6 +215,9 @@ impl SettingsScreen {
             editing: None,
             editing_field: Field::Args,
             models: models::shared(),
+            scroll: Cell::new(0),
+            reveal: Cell::new(false),
+            view: Cell::new(1),
         }
     }
 
@@ -226,6 +270,26 @@ impl SettingsScreen {
         }
         let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
         self.field = fields[(at + 1) % fields.len()];
+        self.reveal.set(true);
+    }
+
+    /// Moves the view by `lines` (negative = up) without changing the
+    /// selection. Clamped at render time, when the height is known.
+    pub fn scroll_by(&self, lines: isize) {
+        let next = self.scroll.get().saturating_add_signed(lines);
+        self.scroll.set(next);
+    }
+
+    /// PgUp/PgDn: one screen of the last render, keeping one line of overlap.
+    pub fn page(&self, direction: isize) {
+        let step = self.view.get().saturating_sub(1).max(1);
+        self.scroll_by(direction * step as isize);
+    }
+
+    /// First visible line, as left by the last render.
+    #[cfg(test)]
+    pub fn scroll_offset(&self) -> usize {
+        self.scroll.get()
     }
 
     /// True when Left/Right change the focused value.
@@ -546,11 +610,13 @@ impl SettingsScreen {
     pub fn select_next(&mut self) {
         self.selected = (self.selected + 1).min(CHAT_ROW);
         self.sync_field();
+        self.reveal.set(true);
     }
 
     pub fn select_prev(&mut self) {
         self.selected = self.selected.saturating_sub(1);
         self.sync_field();
+        self.reveal.set(true);
     }
 
     /// Keeps the focused field valid for the newly selected row.
@@ -889,114 +955,93 @@ fn general_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
     ]
 }
 
-/// "Chat" row: header, density and system lines (feature 067).
+/// "Chat" row: the options of `CHAT_GROUPS`, each group under its title
+/// (feature 067, subsections feature 073).
 fn chat_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::raw("")];
+    for (title, fields) in CHAT_GROUPS {
+        lines.push(Line::styled(
+            title,
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        for &field in fields {
+            let (label, value) = chat_value(screen, field);
+            lines.push(value_line(screen, field, label, value, false));
+        }
+    }
+    lines.push(Line::styled(
+        "Se aplica en vivo al chat, al orquestador y a la sesion de agente.",
+        Style::new().fg(theme::TEXT_SECONDARY),
+    ));
+    lines
+}
+
+/// Label and current value of one Chat option.
+fn chat_value(screen: &SettingsScreen, field: Field) -> (&'static str, String) {
     let chat = screen.config.chat;
-    vec![
-        Line::raw(""),
-        value_line(
-            screen,
-            Field::ChatHeaders,
-            "Cabeceras:      ",
-            format!("< {} >", chat.headers.label()),
-            false,
-        ),
-        value_line(
-            screen,
-            Field::ChatDensity,
-            "Densidad:       ",
-            format!("< {} >", chat.density.label()),
-            false,
-        ),
-        value_line(
-            screen,
-            Field::ChatSystem,
+    match field {
+        Field::ChatHeaders => ("Cabeceras:      ", format!("< {} >", chat.headers.label())),
+        Field::ChatDensity => ("Densidad:       ", format!("< {} >", chat.density.label())),
+        Field::ChatSystem => (
             "Lineas sistema: ",
             format!("< {} >", chat.system_lines.label()),
-            false,
         ),
-        value_line(
-            screen,
-            Field::ChatInputStyle,
+        Field::ChatInputStyle => (
             "Entrada:        ",
             format!("< {} >", chat.input_style.label()),
-            false,
         ),
-        value_line(
-            screen,
-            Field::ChatInputLines,
-            "Filas maximas:  ",
-            format!("< {} >", chat.max_lines()),
-            false,
-        ),
-        value_line(
-            screen,
-            Field::ChatSeparator,
+        Field::ChatInputLines => ("Filas maximas:  ", format!("< {} >", chat.max_lines())),
+        Field::ChatSeparator => (
             "Separador turno:",
             format!("< {} >", chat.turn_separator.label()),
-            false,
         ),
-        value_line(
-            screen,
-            Field::ChatCodeFrames,
+        Field::ChatCodeFrames => (
             "Codigo:         ",
             format!("< {} >", chat.code_frames.label()),
-            false,
         ),
-        value_line(
-            screen,
-            Field::ChatThinking,
+        Field::ChatThinking => (
             "Pensando:       ",
             format!("< {} >", chat.thinking_indicator.label()),
-            false,
         ),
-        value_line(
-            screen,
-            Field::ChatGroupTools,
+        Field::ChatGroupTools => (
             "Agrupar tools:  ",
             format!("< {} >", config::yes_no(chat.group_tools)),
-            false,
         ),
-        value_line(
-            screen,
-            Field::ChatFold,
+        Field::ChatFold => (
             "Plegar largas:  ",
             format!("< {} >", fold_label(chat.fold_long)),
-            false,
         ),
-        value_line(
-            screen,
-            Field::ChatFooter,
+        Field::ChatFooter => (
             "Pie de turno:   ",
             format!("< {} >", config::yes_no(chat.turn_footer)),
-            false,
         ),
-        value_line(
-            screen,
-            Field::ChatQueueMode,
+        Field::ChatQueueMode => (
             "Cola mensajes:  ",
             format!("< {} >", chat.queue_mode.label()),
-            false,
         ),
-        value_line(
-            screen,
-            Field::ChatQueueMax,
-            "Tope de cola:   ",
-            format!("< {} >", chat.queue_cap()),
-            false,
-        ),
-        value_line(
-            screen,
-            Field::ChatQueueSend,
+        Field::ChatQueueMax => ("Tope de cola:   ", format!("< {} >", chat.queue_cap())),
+        Field::ChatQueueSend => (
             "Envio de cola:  ",
             format!("< {} >", chat.queue_send.label()),
-            false,
         ),
-        Line::styled(
-            "Se aplica en vivo al chat, al orquestador y a la sesion de agente.",
-            Style::new().fg(theme::TEXT_SECONDARY),
-        ),
-    ]
+        _ => ("", String::new()),
+    }
+}
+
+/// Line of a Chat field inside `chat_lines` (titles and the leading blank
+/// line included), or None when the field is not a Chat option.
+fn chat_field_line(field: Field) -> Option<usize> {
+    let mut line = 1; // leading blank line
+    for (_, fields) in CHAT_GROUPS {
+        line += 1; // group title
+        for &candidate in fields {
+            if candidate == field {
+                return Some(line);
+            }
+            line += 1;
+        }
+    }
+    None
 }
 
 /// Label of the fold threshold: rows, or "nunca" for 0.
@@ -1049,12 +1094,9 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let [table, detail] =
-        Layout::vertical([Constraint::Length(ROW_COUNT as u16 + 1), Constraint::Min(0)])
-            .areas(inner);
-
     let statuses = screen.statuses();
-    let rows: Vec<Line> = (0..ROW_COUNT)
+    // Table rows, a spacer, then the detail: one list that scrolls as a whole.
+    let mut lines: Vec<Line> = (0..ROW_COUNT)
         .map(|index| {
             let selected = index == screen.selected;
             let (bar, name_style, row_style) = if selected {
@@ -1102,9 +1144,20 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
             .style(row_style)
         })
         .collect();
-    frame.render_widget(Paragraph::new(rows), table);
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{} ", icons::g(Icon::Folder)),
+            Style::new().fg(theme::ACCENT),
+        ),
+        Span::styled(
+            DETAIL_TITLE,
+            Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    let table_len = lines.len();
 
-    let (mut detail_lines, extra) = if screen.on_orchestrator() {
+    let (detail_lines, extra) = if screen.on_orchestrator() {
         (
             vec![Line::styled(
                 "Orquestador de Enrage: agente, modelo y permisos del que coordina.",
@@ -1154,16 +1207,85 @@ pub fn render(frame: &mut Frame, area: Rect, screen: &SettingsScreen) {
         };
         (lines, adapter_lines(screen))
     };
-    detail_lines.extend(extra);
-    frame.render_widget(
-        Paragraph::new(detail_lines)
-            .wrap(Wrap { trim: true })
-            .block(theme::panel_block(
-                theme::panel_title(Icon::Folder, DETAIL_TITLE, None, false),
-                false,
-            )),
-        detail,
-    );
+    let width = usize::from(inner.width);
+    let head = wrap_lines(detail_lines, width);
+    let extra = wrap_lines(extra, width);
+    // The focused field's line; the table row when the field is not a line.
+    let focus = match detail_focus(screen) {
+        Some(at) => table_len + head.len() + at,
+        None => screen.selected,
+    };
+    lines.extend(head);
+    lines.extend(extra);
+    let total = lines.len();
+
+    // With more lines than the panel, one line above and below hold the marks.
+    let marks = u16::from(total > usize::from(inner.height));
+    let [top, body, bottom] = Layout::vertical([
+        Constraint::Length(marks),
+        Constraint::Min(0),
+        Constraint::Length(marks),
+    ])
+    .areas(inner);
+    let height = usize::from(body.height);
+    screen.view.set(height.max(1));
+
+    let max_offset = total.saturating_sub(height);
+    let mut offset = screen.scroll.get().min(max_offset);
+    if screen.reveal.replace(false) {
+        let rows = height.max(1);
+        if focus < offset {
+            offset = focus;
+        } else if focus >= offset + rows {
+            offset = focus + 1 - rows;
+        }
+        offset = offset.min(max_offset);
+    }
+    screen.scroll.set(offset);
+
+    let mark_style = Style::new().fg(theme::TEXT_SECONDARY);
+    if marks > 0 && offset > 0 {
+        frame.render_widget(Line::styled(MORE_UP, mark_style), top);
+    }
+    if marks > 0 && offset < max_offset {
+        frame.render_widget(Line::styled(MORE_DOWN, mark_style), bottom);
+    }
+    let visible: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
+    frame.render_widget(Paragraph::new(visible), body);
+}
+
+/// Index, inside the detail lines after the table, of the focused field's line.
+fn detail_focus(screen: &SettingsScreen) -> Option<usize> {
+    if screen.on_chat() {
+        chat_field_line(screen.field)
+    } else {
+        // Field lines follow a leading blank line, in `row_fields` order.
+        screen
+            .row_fields()
+            .iter()
+            .position(|f| *f == screen.field)
+            .map(|at| 1 + at)
+    }
+}
+
+/// Splits lines wider than `width` into several lines, so the detail text
+/// stays readable without the paragraph wrap (feature 073). Only plain
+/// single-span lines are split; the rest are kept as they are.
+fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if width == 0 || line.width() <= width || line.spans.len() != 1 {
+            out.push(line);
+            continue;
+        }
+        let span_style = line.spans[0].style;
+        let chars: Vec<char> = line.spans[0].content.chars().collect();
+        for chunk in chars.chunks(width) {
+            let text: String = chunk.iter().collect();
+            out.push(Line::from(Span::styled(text, span_style)).style(line.style));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1751,6 +1873,15 @@ mod tests {
         assert_eq!(screen.field, Field::ChatInputLines);
         screen.step(1);
         screen.step(1);
+        for field in [
+            Field::ChatQueueMode,
+            Field::ChatQueueMax,
+            Field::ChatQueueSend,
+        ] {
+            screen.toggle_field();
+            assert_eq!(screen.field, field);
+            screen.step(1);
+        }
         let expect = [
             Field::ChatSeparator,
             Field::ChatCodeFrames,
@@ -1760,15 +1891,6 @@ mod tests {
             Field::ChatFooter,
         ];
         for field in expect {
-            screen.toggle_field();
-            assert_eq!(screen.field, field);
-            screen.step(1);
-        }
-        for field in [
-            Field::ChatQueueMode,
-            Field::ChatQueueMax,
-            Field::ChatQueueSend,
-        ] {
             screen.toggle_field();
             assert_eq!(screen.field, field);
             screen.step(1);
@@ -1806,6 +1928,96 @@ mod tests {
             "{text}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Renders at `height` rows and returns the buffer text.
+    fn text_at(screen: &SettingsScreen, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), screen))
+            .unwrap();
+        buffer_text(terminal.backend().buffer())
+    }
+
+    /// Settings on the Chat row with `field` focused and the view following it.
+    fn on_chat_with(field: Field) -> SettingsScreen {
+        let mut screen = pending();
+        screen.selected = CHAT_ROW;
+        screen.field = field;
+        screen.reveal.set(true);
+        screen
+    }
+
+    #[test]
+    fn chat_selected_field_is_rendered_at_15_25_and_40_rows() {
+        for height in [15, 25, 40] {
+            for field in CHAT_FIELDS {
+                let screen = on_chat_with(field);
+                let (label, _) = chat_value(&screen, field);
+                let text = text_at(&screen, height);
+                assert!(text.contains(label.trim()), "{field:?} at {height} rows");
+            }
+        }
+    }
+
+    #[test]
+    fn every_chat_field_is_reachable_by_tab_at_20_rows() {
+        let mut screen = pending();
+        for _ in 0..CHAT_ROW {
+            screen.select_next();
+        }
+        for _ in CHAT_FIELDS {
+            let (label, _) = chat_value(&screen, screen.field);
+            let text = text_at(&screen, 20);
+            assert!(text.contains(label.trim()), "{:?}", screen.field);
+            screen.toggle_field();
+        }
+        assert_eq!(screen.field, CHAT_FIELDS[0], "tab wraps");
+    }
+
+    #[test]
+    fn chat_options_are_grouped_under_titles() {
+        let text = text_at(&on_chat_with(Field::ChatHeaders), 40);
+        for title in ["Mensajes", "Entrada", "Cola", "Respuestas"] {
+            assert!(text.contains(title), "{title}");
+        }
+        let flat: Vec<Field> = CHAT_GROUPS
+            .iter()
+            .flat_map(|(_, fields)| fields.iter().copied())
+            .collect();
+        assert_eq!(flat, CHAT_FIELDS.to_vec(), "groups list every Chat field");
+    }
+
+    #[test]
+    fn more_marks_show_where_the_list_continues() {
+        // Focus on the last field: content above, the Chat hint below.
+        let text = text_at(&on_chat_with(Field::ChatFooter), 15);
+        assert!(text.contains(MORE_UP) && text.contains(MORE_DOWN), "{text}");
+        // Nothing scrolled yet: only the lower mark.
+        let text = text_at(&pending(), 15);
+        assert!(
+            text.contains(MORE_DOWN) && !text.contains(MORE_UP),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn page_keys_move_the_view_but_not_the_selection() {
+        let screen = on_chat_with(Field::ChatHeaders);
+        let _ = text_at(&screen, 15);
+        let before = screen.scroll_offset();
+        screen.page(1);
+        let _ = text_at(&screen, 15);
+        assert!(screen.scroll_offset() > before);
+        assert_eq!(screen.field, Field::ChatHeaders);
+        assert_eq!(screen.selected, CHAT_ROW);
+    }
+
+    #[test]
+    fn wrap_lines_splits_long_plain_lines() {
+        let lines = wrap_lines(vec![Line::raw("x".repeat(25))], 10);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2].width(), 5);
     }
 }
 
