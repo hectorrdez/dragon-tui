@@ -374,9 +374,43 @@ pub fn chat_input_text(app: &App, area: Rect) -> Rect {
     input_box::text_area(&app.interact.chat_cfg, input)
 }
 
+/// Text of the narrator control on the chat title row (feature 084).
+fn narrator_label(state: crate::config::Narrator) -> String {
+    format!(" narrador {} ", state.label())
+}
+
+/// Spot of the narrator control on the top border of the chat `area`, left of
+/// the corner. `None` when the label does not fit.
+fn narrator_rect(area: Rect, label: &str) -> Option<Rect> {
+    let width = u16::try_from(label.chars().count()).ok()?;
+    if area.width < width + 4 {
+        return None;
+    }
+    Some(Rect::new(area.right() - 2 - width, area.y, width, 1))
+}
+
+/// Narrator control of a Claude Code conversation, drawn on the chat title row
+/// and kept as a click target (feature 084). Hidden for other agents.
+fn render_narrator_control(frame: &mut Frame, area: Rect, app: &App) {
+    let shown = app
+        .active_agent()
+        .is_some_and(crate::config::narrator_applies);
+    let label = narrator_label(app.narrator);
+    let rect = shown.then(|| narrator_rect(area, &label)).flatten();
+    app.narrator_button.set(rect);
+    if let Some(rect) = rect {
+        let style = match app.narrator {
+            crate::config::Narrator::On => Style::new().fg(theme::ACCENT),
+            _ => theme::dim(),
+        };
+        frame.render_widget(Paragraph::new(Line::styled(label, style)), rect);
+    }
+}
+
 fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     let block = theme::panel_block(chat_title(app, focused), focused);
     frame.render_widget(block, area);
+    render_narrator_control(frame, area, app);
 
     let [messages_area, queue_area, input_area] = chat_parts(app, area);
     if queue_area.height > 0
@@ -1027,6 +1061,18 @@ mod tests {
         (0..WIDTH)
             .map(|x| buffer[(x, HEIGHT - 1)].symbol())
             .collect()
+    }
+
+    #[test]
+    fn narrator_control_sits_on_the_top_border_and_hides_when_narrow() {
+        use crate::config::Narrator;
+        let label = narrator_label(Narrator::Off);
+        assert_eq!(label, " narrador apagado ");
+        let area = Rect::new(0, 3, 60, 20);
+        let rect = narrator_rect(area, &label).expect("fits");
+        assert_eq!(rect.y, area.y, "title row");
+        assert_eq!(rect.right(), area.right() - 2, "left of the corner");
+        assert_eq!(narrator_rect(Rect::new(0, 0, 10, 5), &label), None);
     }
 
     #[test]

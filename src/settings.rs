@@ -81,6 +81,8 @@ pub enum Field {
     Args,
     /// General row only: "Reducir animacion" on/off (feature 054).
     ReducedMotion,
+    /// General row only: Claude Code narrator plugin, automatic/on/off (feature 084).
+    Narrator,
     /// Chat row only: header of each message (feature 067).
     ChatHeaders,
     /// Chat row only: spacing between messages.
@@ -115,7 +117,7 @@ const OTHER_MODEL: &str = "Otro...";
 const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
 const NO_FIELDS: [Field; 0] = [];
 const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
-const GENERAL_FIELDS: [Field; 1] = [Field::ReducedMotion];
+const GENERAL_FIELDS: [Field; 2] = [Field::ReducedMotion, Field::Narrator];
 /// Chat options, in Tab order, split under titled subsections (feature 073).
 /// To add a Chat row: add the `Field` variant, list it here in its group and
 /// in `CHAT_FIELDS` (same order; a test checks both), then add its label and
@@ -305,6 +307,7 @@ impl SettingsScreen {
                     | Field::Agent
                     | Field::Model
                     | Field::ReducedMotion
+                    | Field::Narrator
                     | Field::ChatHeaders
                     | Field::ChatDensity
                     | Field::ChatSystem
@@ -333,6 +336,10 @@ impl SettingsScreen {
             Field::Agent => self.cycle_agent(step),
             Field::Model => self.cycle_model(step),
             Field::ReducedMotion => self.toggle_reduced_motion(),
+            Field::Narrator => {
+                self.config.narrator = self.config.narrator.step(step);
+                self.save();
+            }
             Field::ChatHeaders => {
                 self.config.chat.headers = self.config.chat.headers.step(step);
                 self.save();
@@ -542,6 +549,7 @@ impl SettingsScreen {
             | Field::Agent
             | Field::Model
             | Field::ReducedMotion
+            | Field::Narrator
             | Field::ChatHeaders
             | Field::ChatDensity
             | Field::ChatSystem
@@ -946,7 +954,7 @@ fn orchestrator_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
     lines
 }
 
-/// "Reducir animacion" row (feature 054).
+/// "Reducir animacion" row (feature 054) and the Claude Code narrator (feature 084).
 fn general_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
     let value = if screen.reduced_motion() { "si" } else { "no" };
     vec![
@@ -960,6 +968,18 @@ fn general_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
         ),
         Line::styled(
             "Sin barrido de transicion al entrar o salir de Enrage. DRAGON_REDUCED_MOTION=1 la fuerza.",
+            Style::new().fg(theme::TEXT_SECONDARY),
+        ),
+        Line::raw(""),
+        value_line(
+            screen,
+            Field::Narrator,
+            "Narrador Claude:",
+            format!("< {} >", screen.config.narrator.label()),
+            false,
+        ),
+        Line::styled(
+            "Plugin narrator@better-claude en Claude Code. Automatico = el de tus ajustes de Claude. Alt+M o clic en el chat.",
             Style::new().fg(theme::TEXT_SECONDARY),
         ),
     ]
@@ -1624,7 +1644,9 @@ mod tests {
         assert_eq!(screen.selected, GENERAL_ROW);
         assert!(!screen.reduced_motion(), "default off");
         screen.toggle_field();
-        assert_eq!(screen.field, Field::ReducedMotion, "single field");
+        assert_eq!(screen.field, Field::Narrator, "Tab moves to the narrator");
+        screen.toggle_field();
+        assert_eq!(screen.field, Field::ReducedMotion, "two fields, Tab wraps");
         screen.activate();
         assert!(screen.reduced_motion());
         assert!(AppConfig::load(&dir).0.reduced_motion, "persisted");
@@ -1648,6 +1670,31 @@ mod tests {
         screen.step(1);
         let on = buffer_text(&render_screen(&screen));
         assert!(on.contains("< si >"), "{on}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn narrator_row_cycles_auto_on_off_and_saves() {
+        let dir = temp_dir("narrator-row");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = GENERAL_ROW;
+        screen.field = Field::Narrator;
+        let auto = buffer_text(&render_screen(&screen));
+        assert!(auto.contains("< automatico >"), "{auto}");
+        screen.activate();
+        assert_eq!(
+            AppConfig::load(&dir).0.narrator,
+            crate::config::Narrator::On
+        );
+        screen.step(1);
+        let off = buffer_text(&render_screen(&screen));
+        assert!(off.contains("< apagado >"), "{off}");
+        screen.step(1);
+        assert_eq!(
+            AppConfig::load(&dir).0.narrator,
+            crate::config::Narrator::Auto,
+            "wraps back to automatic"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

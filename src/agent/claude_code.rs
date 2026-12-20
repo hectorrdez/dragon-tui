@@ -1,20 +1,55 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
 use super::adapter::{AgentAdapter, EventStream, TURN_BUSY};
 use super::event::{AgentEvent, questions_from_args};
-use crate::config::PermissionMode;
+use crate::config::{AppConfig, Narrator, PermissionMode};
 
 const CLAUDE_BIN: &str = "claude";
+/// Claude Code plugin that narrates by voice (feature 084). Its name is the
+/// key of `enabledPlugins` in Claude's settings.
+pub const NARRATOR_PLUGIN: &str = "narrator@better-claude";
+
+/// `--settings` JSON that forces the narrator plugin on or off. `None` = Auto,
+/// which adds nothing so Claude's own settings decide.
+pub fn narrator_settings(state: Narrator) -> Option<Value> {
+    let on = match state {
+        Narrator::Auto => return None,
+        Narrator::On => true,
+        Narrator::Off => false,
+    };
+    Some(json!({ "enabledPlugins": { (NARRATOR_PLUGIN): on } }))
+}
+
+/// Flags that set the narrator for one launch: `--settings <file>` written
+/// into `dir` (a file, not inline JSON: quotes do not survive `.cmd` shims on
+/// Windows). Empty for Auto. The file is replaced atomically each time.
+pub fn narrator_args(dir: &Path, state: Narrator) -> io::Result<Vec<String>> {
+    let Some(json) = narrator_settings(state) else {
+        return Ok(Vec::new());
+    };
+    let name = if state == Narrator::On { "on" } else { "off" };
+    let path = dir.join(format!("claude-narrator-{name}.json"));
+    let tmp = path.with_extension("json.tmp");
+    fs::create_dir_all(dir)?;
+    fs::write(&tmp, json.to_string())?;
+    fs::rename(&tmp, &path)?;
+    Ok(vec![
+        "--settings".to_string(),
+        path.to_string_lossy().into_owned(),
+    ])
+}
 
 /// Drives the Claude Code CLI in headless mode (`claude -p --output-format stream-json`).
 ///
@@ -29,6 +64,8 @@ pub struct ClaudeCodeAdapter {
     tx: Option<mpsc::UnboundedSender<AgentEvent>>,
     child: Option<Child>,
     extra_args: Vec<String>,
+    /// Directory of `config.json`; read every turn for the narrator (feature 084).
+    config_dir: Option<PathBuf>,
 }
 
 /// Permission flags of `mode` (`claude --help`). `None` = unsupported.
@@ -89,6 +126,7 @@ impl ClaudeCodeAdapter {
             tx: None,
             child: None,
             extra_args: Vec::new(),
+            config_dir: None,
         }
     }
 
@@ -96,6 +134,23 @@ impl ClaudeCodeAdapter {
     pub fn with_extra_args(mut self, extra: Vec<String>) -> Self {
         self.extra_args = extra;
         self
+    }
+
+    /// Where `config.json` lives. The narrator setting is read on every turn,
+    /// so a change applies to the live session as well as to new ones.
+    pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
+        self.config_dir = Some(dir);
+        self
+    }
+
+    /// Narrator flags of this turn (empty without a config dir or in Auto).
+    fn narrator_flags(&self) -> Result<Vec<String>, String> {
+        let Some(dir) = &self.config_dir else {
+            return Ok(Vec::new());
+        };
+        let state = AppConfig::load(dir).0.narrator;
+        narrator_args(dir, state)
+            .map_err(|e| format!("no se pudo escribir el ajuste del narrador: {e}"))
     }
 
     /// Uses a specific executable (e.g. a resolved `claude.cmd` shim).
@@ -145,12 +200,9 @@ impl AgentAdapter for ClaudeCodeAdapter {
         }
 
         let session = self.session_id();
-        let args = turn_args(
-            &message,
-            session.as_deref(),
-            self.model.as_deref(),
-            &self.extra_args,
-        );
+        let mut extra = self.narrator_flags()?;
+        extra.extend(self.extra_args.iter().cloned());
+        let args = turn_args(&message, session.as_deref(), self.model.as_deref(), &extra);
         let mut cmd = Command::new(&self.program);
         cmd.args(args);
         if let Some(cwd) = &self.cwd {
@@ -514,6 +566,25 @@ mod tests {
                 "sess-1",
             ]
         );
+    }
+
+    #[test]
+    fn narrator_args_per_state() {
+        let dir = std::env::temp_dir().join(format!("dragon-narrator-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        assert_eq!(narrator_settings(Narrator::Auto), None);
+        assert!(narrator_args(&dir, Narrator::Auto).unwrap().is_empty());
+        assert!(!dir.exists(), "auto writes nothing");
+        for (state, on) in [(Narrator::On, true), (Narrator::Off, false)] {
+            let args = narrator_args(&dir, state).unwrap();
+            assert_eq!(args.len(), 2, "{state:?}");
+            assert_eq!(args[0], "--settings");
+            let value: Value =
+                serde_json::from_str(&fs::read_to_string(&args[1]).unwrap()).unwrap();
+            assert_eq!(value["enabledPlugins"][NARRATOR_PLUGIN], on, "{state:?}");
+        }
+        assert_eq!(NARRATOR_PLUGIN, "narrator@better-claude");
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

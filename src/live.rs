@@ -109,7 +109,8 @@ impl AdapterFactory for RealFactory {
                     ClaudeCodeAdapter::new(cwd, None)
                         .with_program(resolved("claude")?)
                         .with_model(model)
-                        .with_extra_args(args),
+                        .with_extra_args(args)
+                        .with_config_dir(self.config_dir.clone()),
                 )
             }
             "codex" => Box::new(

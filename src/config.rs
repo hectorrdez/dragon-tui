@@ -92,6 +92,36 @@ pub fn applies_launch_options(id: &str) -> bool {
     LAUNCH_OPTION_IDS.contains(&id)
 }
 
+/// Adapters whose launch can switch the Claude Code narrator plugin (feature 084).
+pub fn narrator_applies(id: &str) -> bool {
+    id == "claude-code"
+}
+
+/// Narrator plugin of Claude Code (feature 084). Auto leaves Claude's own
+/// settings alone; On and Off force `enabledPlugins` for the plugin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Narrator {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl Narrator {
+    pub fn step(self, step: isize) -> Self {
+        cycle(&[Self::Auto, Self::On, Self::Off], self, step)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "automatico",
+            Self::On => "activo",
+            Self::Off => "apagado",
+        }
+    }
+}
+
 /// Default mode of an adapter: always the CLI's own default (asks before
 /// acting). YOLO is never a shipped default; the user opts in from Ajustes.
 pub fn default_mode(_id: &str) -> PermissionMode {
@@ -446,6 +476,8 @@ pub struct AppConfig {
     pub reduced_motion: bool,
     /// Ajustes > Chat: how every chat (normal, orchestrator, session) is drawn.
     pub chat: ChatConfig,
+    /// Ajustes > General and the chat control: the Claude Code narrator (feature 084).
+    pub narrator: Narrator,
 }
 
 impl AppConfig {
@@ -876,6 +908,38 @@ mod tests {
         std::fs::write(dir.join(CONFIG_FILE), r#"{"chat": {"queue_max": 7}}"#).unwrap();
         assert_eq!(AppConfig::load(&dir).0.chat.queue_cap(), 10, "snapped");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn narrator_defaults_to_auto_and_round_trips() {
+        let dir = temp_dir("narrator");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), r#"{"reduced_motion": true}"#).unwrap();
+        let (old, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        assert_eq!(old.narrator, Narrator::Auto, "absent key = automatic");
+        let config = AppConfig {
+            narrator: Narrator::Off,
+            ..AppConfig::default()
+        };
+        config.save(&dir).unwrap();
+        let text = fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(text.contains("\"narrator\": \"off\""), "{text}");
+        assert_eq!(AppConfig::load(&dir).0.narrator, Narrator::Off);
+        fs::write(dir.join(CONFIG_FILE), r#"{"narrator": "bogus"}"#).unwrap();
+        assert_eq!(AppConfig::load(&dir).0.narrator, Narrator::Auto, "tolerant");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn narrator_cycles_auto_on_off_and_applies_to_claude_only() {
+        assert_eq!(Narrator::Auto.step(1), Narrator::On);
+        assert_eq!(Narrator::On.step(1), Narrator::Off);
+        assert_eq!(Narrator::Off.step(1), Narrator::Auto);
+        assert_eq!(Narrator::Auto.step(-1), Narrator::Off);
+        for id in ADAPTER_IDS {
+            assert_eq!(narrator_applies(id), id == "claude-code", "{id}");
+        }
     }
 
     #[test]

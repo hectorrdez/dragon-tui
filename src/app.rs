@@ -219,6 +219,10 @@ pub struct App {
     pub chat_view: Cell<(u16, u16)>,
     /// "ir abajo" button of the chat in the last render; None when it is not shown (082).
     pub jump_button: Cell<Option<Rect>>,
+    /// Narrator control of the chat title row in the last render (084); None when hidden.
+    pub narrator_button: Cell<Option<Rect>>,
+    /// Claude Code narrator, as in `config.json` (feature 084). Shown by the chat control.
+    pub narrator: crate::config::Narrator,
     /// Stitch thumbnails of the chat; loaded on worker threads (057).
     pub thumbs: RefCell<crate::stitch::ThumbCache>,
     /// Where thumbnail PNGs come from (`<store_root>/stitch/<id>.png`).
@@ -317,6 +321,8 @@ impl App {
             chat_hits: RefCell::new(Vec::new()),
             chat_view: Cell::new((60, 20)),
             jump_button: Cell::new(None),
+            narrator_button: Cell::new(None),
+            narrator: app_config.narrator,
             thumbs: RefCell::new(crate::stitch::ThumbCache::new()),
             thumb_source: std::sync::Arc::new(crate::stitch::DirSource(stitch_dir)),
             image_support: crate::stitch::ImageSupport::None,
@@ -999,6 +1005,12 @@ impl App {
             return;
         }
 
+        // Alt+M cycles the Claude Code narrator in a Claude Code conversation (feature 084).
+        if alt && key.code == KeyCode::Char('m') && self.active_agent() == Some("claude-code") {
+            self.cycle_narrator();
+            return;
+        }
+
         if self.on_menu_key(key) {
             return;
         }
@@ -1127,8 +1139,30 @@ impl App {
             self.reduced_motion = self.reduced_motion_env || settings.reduced_motion();
             // The chat options apply live to all three chats (feature 067).
             self.interact.chat_cfg = settings.config.chat;
+            self.narrator = settings.config.narrator;
         }
         self.interact.reduced_motion = self.reduced_motion;
+    }
+
+    /// Agent kind of the active conversation, if any.
+    pub fn active_agent(&self) -> Option<&str> {
+        let id = self.active.as_deref()?;
+        self.conversations
+            .iter()
+            .find(|meta| meta.id == id)
+            .map(|meta| meta.agent.as_str())
+    }
+
+    /// Cycles the narrator (automatic, on, off) and saves it to `config.json`.
+    /// Only the Claude Code control calls it; the setting is read on every turn.
+    fn cycle_narrator(&mut self) {
+        let mut config = AppConfig::load(&self.store_root).0;
+        config.narrator = config.narrator.step(1);
+        self.narrator = config.narrator;
+        self.notice = Some(match config.save(&self.store_root) {
+            Ok(()) => format!("narrador de Claude: {}", config.narrator.label()),
+            Err(err) => format!("no se pudo guardar config.json: {err}"),
+        });
     }
 
     /// Keys while the settings screen is open: Esc or F2 closes it, Up/Down select.
@@ -1219,6 +1253,15 @@ impl App {
             .is_some_and(|rect| rect.contains(Position::new(mouse.column, mouse.row)))
         {
             self.scroll = 0;
+            return;
+        }
+        // The narrator control of the chat title, as drawn last frame (feature 084).
+        if self
+            .narrator_button
+            .get()
+            .is_some_and(|rect| rect.contains(Position::new(mouse.column, mouse.row)))
+        {
+            self.cycle_narrator();
             return;
         }
         if self.on_chat_click(mouse.column, mouse.row) {
@@ -4714,6 +4757,22 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).ok();
         }
+    }
+
+    #[test]
+    fn alt_m_cycles_the_narrator_only_in_claude_conversations() {
+        use crate::config::Narrator;
+        let mut fx = fixture("narrator-key");
+        fx.app.focus = Focus::Chat;
+        fx.app
+            .on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+        assert_eq!(fx.app.narrator, Narrator::On);
+        let saved = AppConfig::load(&fx.root.join("store")).0;
+        assert_eq!(saved.narrator, Narrator::On, "persisted");
+        fx.app.conversations[0].agent = "codex".into();
+        fx.app
+            .on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+        assert_eq!(fx.app.narrator, Narrator::On, "no control for codex");
     }
 
     fn fixture(tag: &str) -> Fx {
