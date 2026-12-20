@@ -22,6 +22,8 @@ pub const STATUS_IDLE: Color = Color::Rgb(0xf5, 0x9e, 0x0b);
 pub const STATUS_ERROR: Color = Color::Rgb(0xef, 0x44, 0x44);
 /// Raised surface (Stitch `surface-container-high`): selected rows.
 pub const SURFACE_HIGH: Color = Color::Rgb(0x2e, 0x29, 0x27);
+/// Usage-cap marker drawn on the usage bar (feature 081).
+pub const CAP_MARKER: Color = Color::White;
 
 /// Orange (t = 0) to red (t = 1) blend between the two accent colors.
 pub fn accent_gradient(t: f32) -> Color {

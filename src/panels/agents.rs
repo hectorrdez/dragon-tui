@@ -643,6 +643,7 @@ mod tests {
                 label: "5h".into(),
                 percent: 40.0,
                 resets_in: None,
+                cap_percent: None,
             }],
         };
         // Like `App::usage_for`: only the Claude agent has a source here.

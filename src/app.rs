@@ -2245,6 +2245,7 @@ mod tests {
                 label: "5h".into(),
                 percent: pct,
                 resets_in: None,
+                cap_percent: None,
             }],
         };
         let mut app = App::new();

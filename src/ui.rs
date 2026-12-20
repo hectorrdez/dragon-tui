@@ -1001,11 +1001,13 @@ mod tests {
                     label: "5h".into(),
                     percent: 40.0,
                     resets_in: Some(std::time::Duration::from_secs(7800)),
+                    cap_percent: None,
                 },
                 UsageWindow {
                     label: "7d".into(),
                     percent: 85.0,
                     resets_in: Some(std::time::Duration::from_secs(13 * 3600)),
+                    cap_percent: None,
                 },
             ],
         };

@@ -16,9 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Timelike};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use serde_json::Value;
@@ -37,6 +38,8 @@ pub struct UsageWindow {
     pub label: String,
     pub percent: f32,
     pub resets_in: Option<Duration>,
+    /// User-set cap (usage-budget `usage-limit.json`), drawn as a marker. Claude only.
+    pub cap_percent: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -95,6 +98,7 @@ fn window(
         label: label.to_string(),
         percent: percent.clamp(0.0, 100.0) as f32,
         resets_in: resets_at.and_then(|r| resets_in(r, now)),
+        cap_percent: None,
     })
 }
 
@@ -136,27 +140,211 @@ pub fn parse_codex_line(line: &str, now: u64) -> Option<UsageSnapshot> {
     (!windows.is_empty()).then_some(UsageSnapshot { windows })
 }
 
+/// A cap from `usage-limit.json`: a fixed percent, or `daily[:MAX]` (weekly budget spread per day).
+#[derive(Debug, Clone, PartialEq)]
+enum Cap {
+    Fixed(f32),
+    Daily { max: f32 },
+}
+
+/// Parsed `~/.claude/usage-limit.json`. Reset fields are optional; `reset_day` is 0 = sunday.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UsageLimits {
+    five_hour: Option<Cap>,
+    seven_day: Option<Cap>,
+    reset_day: Option<u32>,
+    reset_time: Option<(u32, u32)>,
+}
+
+const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+fn parse_daily(s: &str) -> Option<Cap> {
+    let rest = s.strip_prefix("daily")?;
+    if rest.is_empty() {
+        return Some(Cap::Daily { max: 100.0 });
+    }
+    let digits = rest.strip_prefix(':')?;
+    let ok = (1..=3).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    if !ok {
+        return None;
+    }
+    digits.parse().ok().map(|max| Cap::Daily { max })
+}
+
+fn parse_cap(v: Option<&Value>) -> Option<Cap> {
+    match v? {
+        Value::Number(n) => n
+            .as_f64()
+            .map(|p| p as f32)
+            .filter(|p| p.is_finite())
+            .map(Cap::Fixed),
+        Value::String(s) => {
+            let s = s.trim();
+            parse_daily(s).or_else(|| {
+                s.parse::<f32>()
+                    .ok()
+                    .filter(|p| p.is_finite())
+                    .map(Cap::Fixed)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_reset_day(s: &str) -> Option<u32> {
+    let lower = s.trim().to_ascii_lowercase();
+    let head = lower.get(..3)?;
+    DAYS.iter().position(|d| *d == head).map(|i| i as u32)
+}
+
+fn parse_reset_time(s: &str) -> Option<(u32, u32)> {
+    let (h, m) = s.trim().split_once(':')?;
+    let valid = |t: &str, len: std::ops::RangeInclusive<usize>| {
+        len.contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !valid(h, 1..=2) || !valid(m, 2..=2) {
+        return None;
+    }
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h <= 23 && m <= 59).then_some((h, m))
+}
+
+/// Parses `usage-limit.json`. Malformed JSON gives `None`; bad single fields are ignored.
+pub fn parse_limits(json: &str) -> Option<UsageLimits> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    v.as_object()?;
+    Some(UsageLimits {
+        five_hour: parse_cap(v.get("five_hour")),
+        seven_day: parse_cap(v.get("seven_day")),
+        reset_day: v
+            .get("reset_day")
+            .and_then(Value::as_str)
+            .and_then(parse_reset_day),
+        reset_time: v
+            .get("reset_time")
+            .and_then(Value::as_str)
+            .and_then(parse_reset_time),
+    })
+}
+
+/// Next occurrence of `day` (at `time`, else the live reset's time of day; midnight if
+/// neither). Without `day`, the live reset. Mirrors `resetMs` in usage-budget.js.
+fn reset_moment(
+    day: Option<u32>,
+    time: Option<(u32, u32)>,
+    live: Option<DateTime<Local>>,
+    now: DateTime<Local>,
+) -> Option<DateTime<Local>> {
+    let Some(day) = day else { return live };
+    let (h, m) = match (time, live) {
+        (Some(t), _) => t,
+        (None, Some(r)) => (r.hour(), r.minute()),
+        (None, None) => (0, 0),
+    };
+    let at = |date: NaiveDate| {
+        date.and_hms_opt(h, m, 0)?
+            .and_local_timezone(Local)
+            .earliest()
+    };
+    let today = now.date_naive();
+    let ahead = (day + 7 - today.weekday().num_days_from_sunday()) % 7;
+    let mut c = at(today.checked_add_days(Days::new(ahead.into()))?)?;
+    if c <= now {
+        c = at(c.date_naive().checked_add_days(Days::new(7))?)?;
+    }
+    Some(c)
+}
+
+/// Percent cap for one window at `now`. `None` when a `daily` cap has no reset moment.
+/// Mirrors `effCap` in usage-budget.js: cap = MAX/7 * (8 - days_left), days_left in 1..=7.
+fn cap_value(
+    cap: &Cap,
+    limits: &UsageLimits,
+    live: Option<DateTime<Local>>,
+    now: DateTime<Local>,
+) -> Option<f32> {
+    match *cap {
+        Cap::Fixed(p) => Some(p),
+        Cap::Daily { max } => {
+            let reset = reset_moment(limits.reset_day, limits.reset_time, live, now)?;
+            let days = (reset - now).num_milliseconds() as f64 / 86_400_000.0;
+            let left = days.ceil().clamp(1.0, 7.0) as f32;
+            let value = (max / 7.0) * (8.0 - left);
+            Some((value.min(max) * 10.0).round() / 10.0)
+        }
+    }
+}
+
+/// Sets `cap_percent` on the 5h / 7d windows of a Claude snapshot. Pure: `now` is injected.
+pub fn apply_caps(snap: &mut UsageSnapshot, limits: &UsageLimits, now: DateTime<Local>) {
+    for w in &mut snap.windows {
+        let cap = match w.label.as_str() {
+            "5h" => limits.five_hour.as_ref(),
+            "7d" => limits.seven_day.as_ref(),
+            _ => None,
+        };
+        let Some(cap) = cap else { continue };
+        let live = w
+            .resets_in
+            .and_then(|d| now.checked_add_signed(chrono::Duration::from_std(d).ok()?));
+        w.cap_percent = cap_value(cap, limits, live, now);
+    }
+}
+
+/// Bar cell that holds the cap marker: `round(cap / 100 * width)`, clamped to the bar.
+pub fn marker_cell(cap: f32, width: usize) -> Option<usize> {
+    if width == 0 || !cap.is_finite() {
+        return None;
+    }
+    let cell = (cap.clamp(0.0, 100.0) / 100.0 * width as f32).round() as usize;
+    Some(cell.min(width - 1))
+}
+
 pub struct ClaudeCodeUsageSource {
     path: Option<PathBuf>,
+    limit_path: Option<PathBuf>,
 }
 
 impl ClaudeCodeUsageSource {
     pub fn new() -> Self {
+        let dir = home().map(|h| h.join(".claude"));
         Self {
-            path: home().map(|h| h.join(".claude").join("usage.json")),
+            path: dir.as_ref().map(|d| d.join("usage.json")),
+            limit_path: dir.map(|d| d.join("usage-limit.json")),
         }
     }
 
     #[allow(dead_code)]
     pub fn with_path(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self {
+            path: Some(path),
+            limit_path: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_paths(path: PathBuf, limit_path: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            limit_path: Some(limit_path),
+        }
     }
 }
 
 impl UsageSource for ClaudeCodeUsageSource {
+    /// Runs in the refresh thread (every `REFRESH_INTERVAL`), never per frame.
     fn read(&self) -> Option<UsageSnapshot> {
         let text = fs::read_to_string(self.path.as_ref()?).ok()?;
-        parse_claude_capture(&text, now_secs())
+        let mut snap = parse_claude_capture(&text, now_secs())?;
+        let limits = self
+            .limit_path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|t| parse_limits(&t));
+        if let Some(limits) = limits {
+            apply_caps(&mut snap, &limits, Local::now());
+        }
+        Some(snap)
     }
 }
 
@@ -321,6 +509,30 @@ fn reset_glyph(ascii: bool) -> &'static str {
     if ascii { "~" } else { "⟳" }
 }
 
+/// The bar cells of one window; with a cap, the cap cell is a white marker on top.
+fn bar_spans(w: &UsageWindow, bar: usize, ascii: bool, color: Color) -> Vec<Span<'static>> {
+    let style = Style::new().fg(color);
+    let text = bar_text(w.percent, bar, ascii);
+    let Some(cell) = w.cap_percent.and_then(|c| marker_cell(c, bar)) else {
+        return vec![Span::styled(text, style)];
+    };
+    // Every bar glyph is one cell wide, so char index == cell index.
+    let cells: Vec<char> = text.chars().collect();
+    let before: String = cells[..cell].iter().collect();
+    let after: String = cells[cell + 1..].iter().collect();
+    let marker = if ascii { '|' } else { '│' };
+    vec![
+        Span::styled(before, style),
+        Span::styled(
+            marker.to_string(),
+            Style::new()
+                .fg(theme::CAP_MARKER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(after, style),
+    ]
+}
+
 /// Spans of the whole bar, two spaces between windows. `bar_width` 0 drops the bar cells.
 pub fn spans(snapshot: &UsageSnapshot, bar_width: usize) -> Vec<Span<'static>> {
     let ascii = icons::ascii_mode();
@@ -332,10 +544,7 @@ pub fn spans(snapshot: &UsageSnapshot, bar_width: usize) -> Vec<Span<'static>> {
         let color = color_for(w.percent);
         out.push(Span::styled(format!("{} ", w.label), theme::dim()));
         if bar_width > 0 {
-            out.push(Span::styled(
-                bar_text(w.percent, bar_width, ascii),
-                Style::new().fg(color),
-            ));
+            out.extend(bar_spans(w, bar_width, ascii, color));
         }
         out.push(Span::styled(
             format!("{}{:.0}%", if bar_width > 0 { " " } else { "" }, w.percent),
@@ -432,11 +641,13 @@ mod tests {
                     label: "5h".into(),
                     percent: a,
                     resets_in: Some(Duration::from_secs(2 * 3600 + 10 * 60)),
+                    cap_percent: None,
                 },
                 UsageWindow {
                     label: "7d".into(),
                     percent: b,
                     resets_in: Some(Duration::from_secs(13 * 3600)),
+                    cap_percent: None,
                 },
             ],
         }
@@ -626,5 +837,177 @@ mod tests {
                 .is_none()
         );
         assert!(CodexUsageSource::with_root(dir).read().is_none());
+    }
+
+    fn local(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Local> {
+        use chrono::TimeZone;
+        Local.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    fn cap_of(
+        json: &str,
+        now: DateTime<Local>,
+        label: &str,
+        resets_in: Option<Duration>,
+    ) -> Option<f32> {
+        let limits = parse_limits(json).unwrap();
+        let mut snap = UsageSnapshot {
+            windows: vec![UsageWindow {
+                label: label.into(),
+                percent: 10.0,
+                resets_in,
+                cap_percent: None,
+            }],
+        };
+        apply_caps(&mut snap, &limits, now);
+        snap.windows[0].cap_percent
+    }
+
+    #[test]
+    fn parses_limit_number_and_daily() {
+        let l = parse_limits(
+            r#"{"five_hour":40,"seven_day":"daily:60","reset_day":"Thu","reset_time":"09:30"}"#,
+        )
+        .unwrap();
+        assert_eq!(l.five_hour, Some(Cap::Fixed(40.0)));
+        assert_eq!(l.seven_day, Some(Cap::Daily { max: 60.0 }));
+        assert_eq!(l.reset_day, Some(4));
+        assert_eq!(l.reset_time, Some((9, 30)));
+        let l = parse_limits(r#"{"seven_day":"daily"}"#).unwrap();
+        assert_eq!(l.seven_day, Some(Cap::Daily { max: 100.0 }));
+        assert_eq!(l.five_hour, None);
+    }
+
+    #[test]
+    fn malformed_limits_are_none_or_ignored() {
+        assert!(parse_limits("not json").is_none());
+        assert!(parse_limits("[1,2]").is_none());
+        let l = parse_limits(
+            r#"{"five_hour":"daily:x","seven_day":true,"reset_day":"xyz","reset_time":"25:00"}"#,
+        )
+        .unwrap();
+        assert_eq!(l, UsageLimits::default());
+    }
+
+    #[test]
+    fn fixed_cap_sets_marker_value() {
+        let now = local(2026, 12, 20, 12, 0);
+        assert_eq!(cap_of(r#"{"five_hour":40}"#, now, "5h", None), Some(40.0));
+        assert_eq!(cap_of(r#"{"five_hour":40}"#, now, "7d", None), None);
+    }
+
+    #[test]
+    fn daily_cap_follows_days_until_reset() {
+        // 2026-12-20 is a Sunday. Next thursday 00:00 is 3.5 days away: ceil 4, so 100/7*4.
+        let now = local(2026, 12, 20, 12, 0);
+        let c = cap_of(
+            r#"{"seven_day":"daily","reset_day":"thu"}"#,
+            now,
+            "7d",
+            None,
+        );
+        assert_eq!(c, Some(57.1));
+        // daily:50 with 4 days left: 50/7*4.
+        let c = cap_of(
+            r#"{"seven_day":"daily:50","reset_day":"thu"}"#,
+            now,
+            "7d",
+            None,
+        );
+        assert_eq!(c, Some(28.6));
+        // Reset is tomorrow (1 day left): full budget.
+        let wed = local(2026, 12, 23, 12, 0);
+        let c = cap_of(
+            r#"{"seven_day":"daily:50","reset_day":"thu"}"#,
+            wed,
+            "7d",
+            None,
+        );
+        assert_eq!(c, Some(50.0));
+        // Same weekday, time already passed: next week, 7 days left, one seventh.
+        let c = cap_of(
+            r#"{"seven_day":"daily","reset_day":"sun","reset_time":"00:00"}"#,
+            now,
+            "7d",
+            None,
+        );
+        assert_eq!(c, Some(14.3));
+    }
+
+    #[test]
+    fn daily_without_any_reset_has_no_cap() {
+        let now = local(2026, 12, 20, 12, 0);
+        assert_eq!(cap_of(r#"{"seven_day":"daily"}"#, now, "7d", None), None);
+        // No reset_day: the live reset of the window is used.
+        let live = Some(Duration::from_secs(3 * 86400 + 12 * 3600));
+        let c = cap_of(r#"{"seven_day":"daily"}"#, now, "7d", live);
+        assert_eq!(c, Some(57.1));
+    }
+
+    #[test]
+    fn marker_cell_position_and_clamp() {
+        assert_eq!(marker_cell(50.0, 10), Some(5));
+        assert_eq!(marker_cell(0.0, 10), Some(0));
+        assert_eq!(marker_cell(100.0, 10), Some(9));
+        assert_eq!(marker_cell(250.0, 10), Some(9));
+        assert_eq!(marker_cell(-5.0, 10), Some(0));
+        assert_eq!(marker_cell(45.0, 5), Some(2));
+        assert_eq!(marker_cell(50.0, 0), None);
+        assert_eq!(marker_cell(f32::NAN, 10), None);
+    }
+
+    #[test]
+    fn marker_is_drawn_in_the_cap_cell() {
+        let mut s = snap(40.0, 0.0);
+        s.windows[0].cap_percent = Some(50.0);
+        s.windows[1].cap_percent = None;
+        let t = icons::with_ascii(true, || text(&s));
+        assert!(t.contains("####-|----"), "{t}");
+        assert_eq!(t.matches('|').count(), 1, "{t}");
+        let mut s = snap(45.0, 0.0);
+        s.windows[0].cap_percent = Some(80.0);
+        let t = icons::with_ascii(false, || text(&s));
+        assert!(t.contains("████▌░░░│░"), "{t}");
+        // Marker keeps the bar width, so the layout width does not change.
+        let plain = snap(45.0, 0.0);
+        assert_eq!(width(&s, BAR_WIDTH), width(&plain, BAR_WIDTH));
+    }
+
+    #[test]
+    fn marker_is_white_and_bold() {
+        let mut s = snap(40.0, 0.0);
+        s.windows[0].cap_percent = Some(50.0);
+        let spans = icons::with_ascii(false, || spans(&s, BAR_WIDTH));
+        let m = spans.iter().find(|x| x.content == "│").unwrap();
+        assert_eq!(m.style.fg, Some(theme::CAP_MARKER));
+        assert!(m.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn no_cap_no_marker() {
+        let t = icons::with_ascii(true, || text(&snap(40.0, 85.0)));
+        assert!(!t.contains('|'), "{t}");
+    }
+
+    #[test]
+    fn claude_source_reads_caps_from_limit_file() {
+        let dir = std::env::temp_dir().join("dragon-usage-cap-test");
+        fs::create_dir_all(&dir).unwrap();
+        let usage = dir.join("usage.json");
+        let limit = dir.join("usage-limit.json");
+        let future = now_secs() + 3600;
+        fs::write(
+            &usage,
+            format!(r#"{{"five_hour":{{"pct":40,"resets_at":{future}}}}}"#),
+        )
+        .unwrap();
+        let src = ClaudeCodeUsageSource::with_paths(usage.clone(), limit.clone());
+        // No limit file: no marker, no panic.
+        assert_eq!(src.read().unwrap().windows[0].cap_percent, None);
+        fs::write(&limit, r#"{"five_hour":50}"#).unwrap();
+        assert_eq!(src.read().unwrap().windows[0].cap_percent, Some(50.0));
+        fs::write(&limit, "{broken").unwrap();
+        assert_eq!(src.read().unwrap().windows[0].cap_percent, None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

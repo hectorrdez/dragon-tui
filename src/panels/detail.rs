@@ -763,6 +763,7 @@ mod tests {
                 label: "7d".into(),
                 percent: 86.0,
                 resets_in: None,
+                cap_percent: None,
             }],
         };
         let detail = AgentDetail::new(&info());
