@@ -729,9 +729,8 @@ impl Interact {
     }
 
     /// Messages of `id` still waiting for its turn to end.
-    #[cfg(test)]
     pub fn queued_len(&self, id: &str) -> usize {
-        self.queues.len(id)
+        self.queues.get(id).map_or(0, |q| q.len())
     }
 
     /// Delivers the oldest queued message of each instance once its turn ended
@@ -969,6 +968,7 @@ impl Interact {
             return Err(format!("{id} ya esta activo"));
         }
         self.orch.forget_role(id);
+        self.orch.reset_context(id, std::time::Instant::now());
         let is_orchestrator = self
             .pool
             .get(id)

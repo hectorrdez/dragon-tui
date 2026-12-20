@@ -2,6 +2,7 @@ mod actions;
 mod agent;
 mod app;
 mod art;
+mod autoclear;
 mod blocks;
 mod chat_filter;
 mod chat_polish;

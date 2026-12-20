@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::event::AgentEvent;
+use crate::autoclear::{AUTOCLEAR_THRESHOLD, ContextTracker, HANDOFF_REQUEST, RESUME_PREFIX, Step};
 use crate::config::{AppConfig, LaunchOverride, PermissionMode};
 use crate::dialog::AgentKind;
 use crate::enrage::EnrageState;
@@ -570,6 +571,13 @@ impl OrchState {
         self.links.remove(id);
     }
 
+    /// `id` runs a new session: its context starts again from zero (087).
+    pub(crate) fn reset_context(&mut self, id: &str, now: Instant) {
+        if let Some(tracker) = self.contexts.get_mut(id) {
+            tracker.relaunched(now);
+        }
+    }
+
     /// Marks agent `id` as waiting for the user's answer (085).
     pub(crate) fn escalate(&mut self, id: &str, reason: &str) {
         self.escalations.insert(id.to_string(), reason.to_string());
@@ -602,6 +610,12 @@ pub struct OrchState {
     patrol: Patrol,
     /// Ajustes > "Ronda del orquestador": rounds are sent only when on (086).
     pub patrol_enabled: bool,
+    /// Context of every role instance, for the auto-clear (087).
+    contexts: HashMap<String, ContextTracker>,
+    /// Ajustes > "Limpiar contexto": clean agents that near the limit (087).
+    pub autoclear_enabled: bool,
+    /// Context tokens that trigger the clean-up (087).
+    pub autoclear_tokens: u32,
     bound: Option<String>,
     /// The orchestrator still has to receive its prompt and the state.
     pub intro_pending: bool,
@@ -628,6 +642,9 @@ impl Default for OrchState {
             escalations: HashMap::new(),
             patrol: Patrol::default(),
             patrol_enabled: true,
+            contexts: HashMap::new(),
+            autoclear_enabled: true,
+            autoclear_tokens: AUTOCLEAR_THRESHOLD,
             bound: None,
             intro_pending: false,
             pending: Vec::new(),
@@ -709,6 +726,7 @@ pub fn drive(
         it.orch.bind(&orch_id);
     }
     drive_roles(it, &orch_id, batch, now);
+    autoclear_round(it, &orch_id, batch, now);
     it.orch.patrol.observe(batch, now);
     let alive: Vec<&str> = it.pool.list().iter().map(|i| i.id.as_str()).collect();
     it.orch.patrol.track(&alive, now);
@@ -861,6 +879,73 @@ fn patrol_round(it: &mut Interact, orch_id: &str, now: Instant) {
         }
         None => it.orch.patrol.done(now),
     }
+}
+
+/// Auto-clear of agent contexts (087): follows the context of every live role
+/// but the orchestrator and, at a quiet point past the threshold, asks for a
+/// handoff note, relaunches the instance with a new session and sends it.
+/// Failures leave the agent as it was and are reported to the orchestrator chat.
+fn autoclear_round(it: &mut Interact, orch_id: &str, batch: &[(String, AgentEvent)], now: Instant) {
+    let pool = &it.pool;
+    it.orch.contexts.retain(|id, _| pool.get(id).is_some());
+    let live: Vec<String> = pool
+        .list()
+        .iter()
+        .filter(|i| i.role != Role::Orquestador && pool.is_launched(&i.id))
+        .map(|i| i.id.clone())
+        .collect();
+    for (id, event) in batch {
+        if live.contains(id) {
+            it.orch
+                .contexts
+                .entry(id.clone())
+                .or_default()
+                .observe(event, now);
+        }
+    }
+    let (enabled, threshold, settle) = (
+        it.orch.autoclear_enabled,
+        it.orch.autoclear_tokens,
+        it.orch.settle,
+    );
+    for id in live {
+        // A queued message or a pending question to the user holds it back.
+        let blocked = it.orch.escalation(&id).is_some() || it.queued_len(&id) > 0;
+        let Some(tracker) = it.orch.contexts.get_mut(&id) else {
+            continue; // never reported usage
+        };
+        let tokens = tracker.tokens();
+        let outcome = match tracker.step(now, settle, enabled, blocked, threshold) {
+            None => continue,
+            Some(Step::RequestHandoff) => it.send_raw(&id, HANDOFF_REQUEST),
+            Some(Step::Relaunch(note)) => relaunch_clean(it, &id, &note).inspect(|()| {
+                let line = format!("{id}: contexto limpiado a {}k", tokens / 1000);
+                it.system_line(orch_id, &line);
+            }),
+            Some(Step::Failed(reason)) => Err(reason),
+        };
+        if let Err(reason) = outcome {
+            if let Some(tracker) = it.orch.contexts.get_mut(&id) {
+                tracker.failed(now);
+            }
+            let line = format!("{id}: no se pudo limpiar el contexto: {reason}");
+            it.system_line(orch_id, &line);
+        }
+    }
+}
+
+/// Same instance, role, cwd and model, new session: the visible history stays
+/// and gets a separator, the handoff note is the first message (087).
+fn relaunch_clean(it: &mut Interact, id: &str, note: &str) -> Result<(), String> {
+    // A failing stop still leaves the instance stopped; only a live one is fatal.
+    let _ = it.interrupt(id);
+    if it.pool.is_launched(id) {
+        return Err("no se pudo detener".into());
+    }
+    it.resume(id)
+        .map_err(|e| format!("{e} (detenido: r para reanudar)"))?;
+    it.system_line(id, "contexto limpiado");
+    it.send_raw(id, &format!("{RESUME_PREFIX}\n{note}"))
 }
 
 /// Interprets the text of role sessions (077). Of everything they emit only
@@ -1921,6 +2006,130 @@ mod tests {
         it.details.get_mut(&orch).unwrap().status = Status::Idle;
         drive(&mut it, None, &[], t3 + Duration::from_secs(2));
         assert_eq!(patrol_sends(&log), 2, "changed: sent again");
+    }
+
+    fn usage_event(context: u64) -> AgentEvent {
+        AgentEvent::Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: context,
+            cache_creation_tokens: 0,
+            cost_usd: None,
+        }
+    }
+
+    fn log_has(log: &Log, prefix: &str) -> usize {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with(prefix))
+            .count()
+    }
+
+    fn autoclear_fixture(tag: &str) -> (FakeHarness, Interact, Log) {
+        let (fx, mut it, mut enrage, log) = fixture(tag);
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        it.spawn(Role::Programador, "claude-code", "quiet2")
+            .unwrap();
+        it.orch.autoclear_tokens = 1000;
+        (fx, it, log)
+    }
+
+    #[test]
+    fn autoclear_asks_for_the_note_then_relaunches_with_it() {
+        use crate::autoclear::{HANDOFF_REQUEST, RESUME_PREFIX};
+        let (_fx, mut it, log) = autoclear_fixture("autoclear-happy");
+        let who = "programador-1".to_string();
+        let t0 = Instant::now();
+        let step = Duration::from_secs(5);
+        drive(&mut it, None, &[(who.clone(), usage_event(1500))], t0);
+        assert_eq!(log_has(&log, "quiet2:send:"), 0, "nothing sent yet");
+        // Quiet and over the threshold: the note is requested, once.
+        drive(&mut it, None, &[], t0 + step);
+        drive(&mut it, None, &[], t0 + step * 2);
+        assert_eq!(log_has(&log, &format!("quiet2:send:{HANDOFF_REQUEST}")), 1);
+        // Its answer arrives, then silence: relaunched with the note.
+        let t1 = t0 + step * 3;
+        drive(
+            &mut it,
+            None,
+            &[(who.clone(), AgentEvent::Text("hice X; sigue Y".into()))],
+            t1,
+        );
+        drive(&mut it, None, &[], t1 + step);
+        assert!(it.pool.is_launched(&who), "same instance relaunched");
+        assert_eq!(it.pool.get(&who).unwrap().model, "quiet2");
+        assert_eq!(
+            log_has(
+                &log,
+                &format!("quiet2:send:{RESUME_PREFIX}\nhice X; sigue Y")
+            ),
+            1,
+            "note is the first message of the new session"
+        );
+        let own = &it.chats[&who];
+        assert!(
+            own.iter()
+                .any(|l| l.system && l.text == "contexto limpiado")
+        );
+        let orch = it.orchestrator_chat().unwrap();
+        assert!(
+            orch.iter()
+                .any(|l| l.system && l.text == "programador-1: contexto limpiado a 1k"),
+            "notice in the orchestrator chat"
+        );
+        // The new session starts from zero: no second trigger.
+        drive(&mut it, None, &[], t1 + step * 5);
+        assert_eq!(log_has(&log, &format!("quiet2:send:{HANDOFF_REQUEST}")), 1);
+    }
+
+    #[test]
+    fn autoclear_without_a_note_keeps_the_agent_and_reports_it() {
+        use crate::autoclear::{HANDOFF_REQUEST, HANDOFF_TIMEOUT};
+        let (_fx, mut it, log) = autoclear_fixture("autoclear-fail");
+        let who = "programador-1".to_string();
+        let t0 = Instant::now();
+        let step = Duration::from_secs(5);
+        drive(&mut it, None, &[(who.clone(), usage_event(1500))], t0);
+        drive(&mut it, None, &[], t0 + step);
+        assert_eq!(log_has(&log, &format!("quiet2:send:{HANDOFF_REQUEST}")), 1);
+        drive(&mut it, None, &[], t0 + step + HANDOFF_TIMEOUT);
+        assert!(it.pool.is_launched(&who), "agent untouched");
+        assert!(
+            it.orchestrator_chat()
+                .unwrap()
+                .iter()
+                .any(|l| l.system && l.text.contains("programador-1: no se pudo limpiar")),
+        );
+        assert!(!it.chats[&who].iter().any(|l| l.text == "contexto limpiado"));
+        // Cooling down: no new request right away.
+        drive(&mut it, None, &[], t0 + step * 2 + HANDOFF_TIMEOUT);
+        assert_eq!(log_has(&log, &format!("quiet2:send:{HANDOFF_REQUEST}")), 1);
+    }
+
+    #[test]
+    fn autoclear_ignores_agents_without_usage_and_respects_the_setting() {
+        use crate::autoclear::HANDOFF_REQUEST;
+        let (_fx, mut it, log) = autoclear_fixture("autoclear-off");
+        let who = "programador-1".to_string();
+        let t0 = Instant::now();
+        let step = Duration::from_secs(5);
+        let text = AgentEvent::Text("sin usage".into());
+        drive(&mut it, None, &[(who.clone(), text)], t0);
+        drive(&mut it, None, &[], t0 + step * 3);
+        assert_eq!(log_has(&log, &format!("quiet2:send:{HANDOFF_REQUEST}")), 0);
+        it.orch.autoclear_enabled = false;
+        drive(
+            &mut it,
+            None,
+            &[(who.clone(), usage_event(5000))],
+            t0 + step * 4,
+        );
+        drive(&mut it, None, &[], t0 + step * 8);
+        assert_eq!(log_has(&log, &format!("quiet2:send:{HANDOFF_REQUEST}")), 0);
+        it.orch.autoclear_enabled = true;
+        drive(&mut it, None, &[], t0 + step * 9);
+        assert_eq!(log_has(&log, &format!("quiet2:send:{HANDOFF_REQUEST}")), 1);
     }
 
     #[test]

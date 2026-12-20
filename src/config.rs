@@ -481,6 +481,11 @@ pub struct AppConfig {
     /// Ajustes > General: periodic review round of the orchestrator (feature 086).
     /// Default on; an old config without the key keeps it on.
     pub patrol: bool,
+    /// Ajustes > General: clean an agent's context by handoff when it nears the
+    /// limit (feature 087). Default on; an old config without the key keeps it on.
+    pub autoclear: bool,
+    /// Context tokens that trigger the clean-up (feature 087).
+    pub autoclear_tokens: u32,
 }
 
 impl Default for AppConfig {
@@ -492,6 +497,8 @@ impl Default for AppConfig {
             chat: ChatConfig::default(),
             narrator: Narrator::default(),
             patrol: true,
+            autoclear: true,
+            autoclear_tokens: crate::autoclear::AUTOCLEAR_THRESHOLD,
         }
     }
 }
@@ -944,6 +951,30 @@ mod tests {
         assert_eq!(AppConfig::load(&dir).0.narrator, Narrator::Off);
         fs::write(dir.join(CONFIG_FILE), r#"{"narrator": "bogus"}"#).unwrap();
         assert_eq!(AppConfig::load(&dir).0.narrator, Narrator::Auto, "tolerant");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn autoclear_defaults_and_round_trips() {
+        let dir = temp_dir("autoclear");
+        fs::create_dir_all(&dir).unwrap();
+        let d = AppConfig::default();
+        assert!(d.autoclear, "default on");
+        assert_eq!(d.autoclear_tokens, 150_000);
+        fs::write(dir.join(CONFIG_FILE), r#"{"patrol": false}"#).unwrap();
+        let (old, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        assert!(old.autoclear, "old config without the keys keeps it on");
+        assert_eq!(old.autoclear_tokens, 150_000);
+        let config = AppConfig {
+            autoclear: false,
+            autoclear_tokens: 100_000,
+            ..AppConfig::default()
+        };
+        config.save(&dir).unwrap();
+        let back = AppConfig::load(&dir).0;
+        assert!(!back.autoclear);
+        assert_eq!(back.autoclear_tokens, 100_000);
         fs::remove_dir_all(&dir).ok();
     }
 
