@@ -71,6 +71,16 @@ pub enum Command {
         to: String,
         text: String,
     },
+    /// Question of a role to the orchestrator (085). Roles only.
+    Ask {
+        text: String,
+    },
+    /// The orchestrator tells the app that agent `agent` needs the user's
+    /// answer (085). Orchestrator only.
+    Escalate {
+        agent: String,
+        reason: String,
+    },
 }
 
 /// A completed block: a command or the reason it could not be read.
@@ -89,7 +99,7 @@ pub fn parse_command(json: &str) -> Parsed {
     let Some(cmd) = value.get("cmd").and_then(Value::as_str) else {
         return Parsed::Invalid("falta el campo cmd".into());
     };
-    if !["spawn", "assign", "say", "close", "tell"].contains(&cmd) {
+    if !["spawn", "assign", "say", "close", "tell", "ask", "escalate"].contains(&cmd) {
         return Parsed::Invalid(format!("comando desconocido: {cmd}"));
     }
     match serde_json::from_value(value) {
@@ -487,6 +497,10 @@ pub fn ensure(
 
 /// Most `tell` a role may send in one turn (077).
 const MAX_TELLS: u32 = 5;
+/// Most `ask` a role may send to the orchestrator in one turn (085).
+const MAX_ASKS: u32 = 3;
+/// Longest reason kept in an `escalate` notice (085).
+const MAX_REASON: usize = 200;
 
 /// Blocks a role may emit per `ROLE_WINDOW`, valid or not (077). Not reset by
 /// quiet turns, so two roles answering each other cannot loop forever.
@@ -500,6 +514,8 @@ struct RoleLink {
     last_event: Option<Instant>,
     /// `tell` of the current turn; reset when the role goes quiet.
     tells: u32,
+    /// `ask` of the current turn; reset with `tells`.
+    asks: u32,
     /// Times of the blocks inside the rolling window.
     window: std::collections::VecDeque<Instant>,
     /// The overflow was already reported to the transcript.
@@ -552,6 +568,21 @@ impl OrchState {
     pub(crate) fn forget_role(&mut self, id: &str) {
         self.links.remove(id);
     }
+
+    /// Marks agent `id` as waiting for the user's answer (085).
+    pub(crate) fn escalate(&mut self, id: &str, reason: &str) {
+        self.escalations.insert(id.to_string(), reason.to_string());
+    }
+
+    /// Reason agent `id` waits for the user, when it does (085).
+    pub fn escalation(&self, id: &str) -> Option<&str> {
+        self.escalations.get(id).map(String::as_str)
+    }
+
+    /// The user answered `id` (or it closed): the marker goes away (085).
+    pub(crate) fn clear_escalation(&mut self, id: &str) {
+        self.escalations.remove(id);
+    }
 }
 
 /// Runtime state of the orchestrator link, owned by `Interact`.
@@ -564,6 +595,8 @@ pub struct OrchState {
     parser: BlockParser,
     /// Parser and turn counters of every role session (077); only `tell` runs.
     links: HashMap<String, RoleLink>,
+    /// Agents that need the user's answer, with the reason (085).
+    escalations: HashMap<String, String>,
     bound: Option<String>,
     /// The orchestrator still has to receive its prompt and the state.
     pub intro_pending: bool,
@@ -587,6 +620,7 @@ impl Default for OrchState {
             session_agent: None,
             parser: BlockParser::new(),
             links: HashMap::new(),
+            escalations: HashMap::new(),
             bound: None,
             intro_pending: false,
             pending: Vec::new(),
@@ -793,6 +827,7 @@ fn drive_roles(it: &mut Interact, orch_id: &str, batch: &[(String, AgentEvent)],
         if quiet && !streamed.contains(id.as_str()) {
             work.extend(link.parser.finish().into_iter().map(|p| (id.clone(), p)));
             link.tells = 0;
+            link.asks = 0;
             link.last_event = None;
         }
     }
@@ -814,13 +849,21 @@ fn drive_roles(it: &mut Interact, orch_id: &str, batch: &[(String, AgentEvent)],
         let outcome = match item {
             Parsed::Invalid(reason) => Err(reason),
             Parsed::Command(command) => {
-                let over = matches!(command, Command::Tell { .. })
-                    && it.orch.links.get_mut(&from).is_some_and(|link| {
+                let over = it.orch.links.get_mut(&from).and_then(|link| match command {
+                    Command::Tell { .. } => {
                         link.tells += 1;
-                        link.tells > MAX_TELLS
-                    });
-                if over {
-                    Err(format!("limite de {MAX_TELLS} tell por turno"))
+                        (link.tells > MAX_TELLS)
+                            .then(|| format!("limite de {MAX_TELLS} tell por turno"))
+                    }
+                    Command::Ask { .. } => {
+                        link.asks += 1;
+                        (link.asks > MAX_ASKS)
+                            .then(|| format!("limite de {MAX_ASKS} ask por turno"))
+                    }
+                    _ => None,
+                });
+                if let Some(limit) = over {
+                    Err(limit)
                 } else {
                     execute_from_role(it, &from, orch_id, command)
                 }
@@ -837,22 +880,28 @@ fn drive_roles(it: &mut Interact, orch_id: &str, batch: &[(String, AgentEvent)],
     }
 }
 
-/// Runs a command emitted by role session `from`: only `tell`.
+/// Runs a command emitted by role session `from`: only `tell` and `ask`.
 fn execute_from_role(
     it: &mut Interact,
     from: &str,
     orch_id: &str,
     command: Command,
 ) -> Result<String, String> {
-    let Command::Tell { to, text } = command else {
-        return Err("comando no permitido para este rol".into());
+    // `ask` is a `tell` to the orchestrator with a clearly marked prefix (085).
+    let (target, text, prefix, done) = match command {
+        Command::Tell { to, text } => {
+            let to = to.trim();
+            let target = if to.eq_ignore_ascii_case("orquestador") {
+                orch_id.to_string()
+            } else {
+                to.to_string()
+            };
+            (target, text, format!("[de {from}]"), "tell")
+        }
+        Command::Ask { text } => (orch_id.to_string(), text, format!("[ASK de {from}]"), "ask"),
+        _ => return Err("comando no permitido para este rol".into()),
     };
-    let to = to.trim();
-    let target = if to.eq_ignore_ascii_case("orquestador") {
-        orch_id
-    } else {
-        to
-    };
+    let target = target.as_str();
     if target == from {
         return Err("no puedes escribirte a ti mismo".into());
     }
@@ -867,8 +916,8 @@ fn execute_from_role(
         Some(_) if !it.pool.is_launched(target) => return Err(format!("{target} esta detenido")),
         Some(_) => {}
     }
-    it.send(target, &format!("[de {from}] {text}"))?;
-    Ok(format!("tell {target}"))
+    it.send(target, &format!("{prefix} {text}"))?;
+    Ok(format!("{done} {target}"))
 }
 
 /// Orchestrator prompt for a conversation bound as orchestrator: the command
@@ -1006,6 +1055,20 @@ fn execute(
             Ok(format!("close {target}"))
         }
         Command::Tell { .. } => Err("tell es solo para roles; usa say".into()),
+        Command::Ask { .. } => Err("ask es solo para roles".into()),
+        Command::Escalate { agent, reason } => {
+            let target = existing(it, orch_id, &agent)?;
+            let reason = sanitize_tell(&reason);
+            if reason.is_empty() || reason.chars().count() > MAX_REASON {
+                return Err(format!("motivo vacio o de mas de {MAX_REASON} caracteres"));
+            }
+            it.orch.escalate(&target, &reason);
+            it.system_line(
+                orch_id,
+                &format!("{target} necesita tu respuesta: {reason} — ve a su chat"),
+            );
+            Ok(format!("escalate {target}"))
+        }
     }
 }
 
@@ -1344,6 +1407,17 @@ mod tests {
                 "tellpeer" => vec![text(
                     "```dragon\n{\"cmd\":\"tell\",\"to\":\"tester-1\",\"text\":\"hola\"}\n```\n",
                 )],
+                "askorch" => vec![text(
+                    "```dragon\n{\"cmd\":\"ask\",\"text\":\"uso Rc o Arc?\"}\n```\n",
+                )],
+                "askbad" => vec![text("```dragon\n{\"cmd\":\"ask\"}\n```\n")],
+                "askflood" => (0..4)
+                    .map(|n| {
+                        text(&format!(
+                            "```dragon\n{{\"cmd\":\"ask\",\"text\":\"q{n}\"}}\n```\n"
+                        ))
+                    })
+                    .collect(),
                 "flood" => (0..6)
                     .map(|n| {
                         text(&format!(
@@ -1753,6 +1827,152 @@ mod tests {
             .filter(|e| e.starts_with("quiet:send:[de programador-1] n"))
             .count();
         assert_eq!(delivered, 5);
+    }
+
+    #[test]
+    fn ask_and_escalate_parse_and_require_their_fields() {
+        let ok = feed_all(&[
+            "```dragon\n{\"cmd\":\"ask\",\"text\":\"hola\"}\n```\n",
+            "```dragon\n{\"cmd\":\"escalate\",\"agent\":\"tester-1\",\"reason\":\"decide\"}\n```\n",
+        ]);
+        assert_eq!(
+            ok,
+            [
+                Parsed::Command(Command::Ask {
+                    text: "hola".into()
+                }),
+                Parsed::Command(Command::Escalate {
+                    agent: "tester-1".into(),
+                    reason: "decide".into()
+                })
+            ]
+        );
+        for bad in [
+            "{\"cmd\":\"ask\"}",
+            "{\"cmd\":\"escalate\",\"agent\":\"x\"}",
+            "{\"cmd\":\"escalate\",\"reason\":\"x\"}",
+        ] {
+            assert!(matches!(parse_command(bad), Parsed::Invalid(m) if m.contains("invalido")));
+        }
+    }
+
+    #[test]
+    fn ask_reaches_the_orchestrator_marked_with_the_agent_id() {
+        let (_fx, mut it, mut enrage, log) = fixture("ask-ok");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        it.spawn(Role::Programador, "claude-code", "askorch")
+            .unwrap();
+        enrage.sync_pool(&it.pool);
+        pump_until(&mut it, &mut enrage, |_| {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "quiet:send:[ASK de programador-1] uso Rc o Arc?")
+        });
+        assert!(
+            !log.lock().unwrap().iter().any(|e| e.contains(":send:ERR")),
+            "a valid ask returns nothing to the sender"
+        );
+    }
+
+    #[test]
+    fn malformed_ask_and_wrong_side_commands_are_errors() {
+        let (_fx, mut it, mut enrage, log) = fixture("ask-bad");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        it.spawn(Role::Programador, "claude-code", "askbad")
+            .unwrap();
+        enrage.sync_pool(&it.pool);
+        pump_until(&mut it, &mut enrage, |_| {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("askbad:send:ERR comando invalido"))
+        });
+        let empty = Command::Ask { text: " ".into() };
+        assert!(execute_from_role(&mut it, "programador-1", "orquestador-1", empty).is_err());
+        let escalate = Command::Escalate {
+            agent: "programador-1".into(),
+            reason: "x".into(),
+        };
+        assert_eq!(
+            execute_from_role(&mut it, "programador-1", "orquestador-1", escalate),
+            Err("comando no permitido para este rol".into())
+        );
+        let ask = Command::Ask { text: "x".into() };
+        assert!(execute(&mut it, "orquestador-1", &[], ask).is_err());
+    }
+
+    #[test]
+    fn the_fourth_ask_of_a_turn_is_rejected() {
+        let (_fx, mut it, mut enrage, log) = fixture("ask-flood");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        it.spawn(Role::Programador, "claude-code", "askflood")
+            .unwrap();
+        enrage.sync_pool(&it.pool);
+        pump_until(&mut it, &mut enrage, |_| {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "askflood:send:ERR limite de 3 ask por turno")
+        });
+        let delivered = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("quiet:send:[ASK de programador-1] q"))
+            .count();
+        assert_eq!(delivered, MAX_ASKS as usize);
+    }
+
+    #[test]
+    fn escalate_marks_the_agent_notices_the_orchestrator_and_clears() {
+        let (_fx, mut it, mut enrage, _log) = fixture("escalate");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        it.spawn(Role::Programador, "claude-code", "quiet2")
+            .unwrap();
+        let escalate = |agent: &str, reason: &str| Command::Escalate {
+            agent: agent.into(),
+            reason: reason.into(),
+        };
+        let run = |it: &mut Interact, c: Command| execute(it, "orquestador-1", &[], c);
+        assert!(run(&mut it, escalate("nadie-9", "x")).is_err());
+        assert!(run(&mut it, escalate("programador-1", " ")).is_err());
+        assert!(run(&mut it, escalate("orquestador-1", "x")).is_err());
+        assert!(it.orch.escalation("programador-1").is_none());
+        assert_eq!(
+            run(&mut it, escalate("programador-1", "Rc o Arc?")),
+            Ok("escalate programador-1".into())
+        );
+        assert_eq!(it.orch.escalation("programador-1"), Some("Rc o Arc?"));
+        let notice = it.orchestrator_chat().unwrap().last().unwrap();
+        assert!(notice.system);
+        assert_eq!(
+            notice.text,
+            "programador-1 necesita tu respuesta: Rc o Arc? — ve a su chat"
+        );
+        // The user writes to the agent: the marker goes away.
+        it.start_typing(Some("programador-1".into()));
+        for c in "hola".chars() {
+            it.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(c),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &mut enrage,
+            );
+        }
+        it.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &mut enrage,
+        );
+        assert!(it.orch.escalation("programador-1").is_none());
+        // Closing the agent clears it too.
+        run(&mut it, escalate("programador-1", "otra")).unwrap();
+        it.close("programador-1").unwrap();
+        assert!(it.orch.escalation("programador-1").is_none());
     }
 
     #[test]

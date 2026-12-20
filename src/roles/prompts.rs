@@ -6,12 +6,16 @@ macro_rules! tell_help {
     () => {
         "Equipo: el orquestador y otros roles trabajan contigo y la aplicación te indica \
          quiénes son al empezar y al asignarte trabajo. Para escribirles usa un bloque de \
-         código cercado con la etiqueta dragon y este JSON (el único comando que puedes \
-         usar; \"to\" es \"orquestador\" o el id de una instancia):\n\
+         código cercado con la etiqueta dragon y este JSON (\"to\" es \"orquestador\" o el id \
+         de una instancia):\n\
          ```dragon\n{\"cmd\":\"tell\",\"to\":\"orquestador\",\"text\":\"...\"}\n```\n\
          Úsalo solo para informar al orquestador de bloqueos o resultados, o para pedir algo \
          a un par concreto. Máximo 5 mensajes por turno. Los mensajes que recibas de otros \
-         llegan con el prefijo \"[de X]\"."
+         llegan con el prefijo \"[de X]\". Para consultar una duda al orquestador sin \
+         bloquearte (la respuesta llega después como un mensaje nuevo; si necesita al \
+         usuario, él se lo indicará) usa ask, máximo 3 por turno:\n\
+         ```dragon\n{\"cmd\":\"ask\",\"text\":\"...\"}\n```\n\
+         Solo puedes usar los comandos tell y ask."
     };
 }
 
@@ -34,6 +38,7 @@ pub fn for_role(role: Role) -> &'static str {
              ```dragon\n{\"cmd\":\"assign\",\"instance\":\"programador-1\",\"feature\":\"007\"}\n```\n\
              ```dragon\n{\"cmd\":\"say\",\"instance\":\"tester-1\",\"text\":\"...\"}\n```\n\
              ```dragon\n{\"cmd\":\"close\",\"instance\":\"programador-1\"}\n```\n\
+             ```dragon\n{\"cmd\":\"escalate\",\"agent\":\"programador-1\",\"reason\":\"...\"}\n```\n\
              En una carpeta con varios repositorios, spawn acepta además \"repo\" (carpeta del \
              repo): la instancia trabaja dentro de ese repo y sus features se llaman repo:NNN. \
              Roles: refinador, programador, tester, desplegador (agent y model son opcionales). \
@@ -43,7 +48,11 @@ pub fn for_role(role: Role) -> &'static str {
              (instancias vivas y features del pipeline por estado) al empezar y cuando cambia. \
              Si un destino aún está trabajando, el mensaje queda en cola y se entrega al \
              acabar su turno. Los roles te escriben con el comando tell: sus mensajes te \
-             llegan con el prefijo \"[de X]\" (X es la instancia que escribe).\n\n\
+             llegan con el prefijo \"[de X]\" (X es la instancia que escribe). Cuando un rol te \
+             consulta una duda con el comando ask, te llega con el prefijo \"[ASK de X]\". Si \
+             la duda es sencilla, respóndele tú con say a X. Si es compleja o necesita una \
+             decisión del usuario, emite escalate con el agente y un motivo corto: la \
+             aplicación avisa al usuario de que vaya al chat de ese agente a responderle.\n\n\
              Al empezar solo recibes el estado: espera las instrucciones del usuario. NO lances \
              instancias (spawn), ni asignes features (assign), ni escribas a nadie (say) hasta \
              que el usuario lo pida."
@@ -88,6 +97,12 @@ mod tests {
         assert!(text.contains("espera las instrucciones del usuario"));
         assert!(text.contains("NO lances"));
         assert!(text.contains("tell") && text.contains("[de X]"));
+        assert!(text.contains("[ASK de X]") && text.contains("\"cmd\":\"escalate\""));
+    }
+
+    #[test]
+    fn role_help_teaches_ask() {
+        assert!(TELL_HELP.contains("\"cmd\":\"ask\""));
     }
 
     #[test]

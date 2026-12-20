@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -355,7 +355,7 @@ impl EnrageViewer {
     pub fn select_tab_at(&mut self, x: u16) -> bool {
         let mut start = 0usize;
         for (index, tab) in self.tabs.iter().enumerate() {
-            let width = tab_label(tab).chars().count();
+            let width = tab_label(tab, false).chars().count();
             if (x as usize) >= start && (x as usize) < start + width {
                 self.active = index;
                 return true;
@@ -432,11 +432,14 @@ impl EnrageViewer {
     }
 }
 
-fn tab_label(tab: &Tab) -> String {
+/// Text of a tab. `marked` (the agent waits for the user, 085) swaps the
+/// leading space for `!`, so the width and the click hit test stay the same.
+fn tab_label(tab: &Tab, marked: bool) -> String {
+    let lead = if marked { '!' } else { ' ' };
     if tab.closed {
-        format!(" {} (cerrado) ", tab.title)
+        format!("{lead}{} (cerrado) ", tab.title)
     } else {
-        format!(" {} ", tab.title)
+        format!("{lead}{} ", tab.title)
     }
 }
 
@@ -538,12 +541,18 @@ pub fn render(
 
     let mut spans: Vec<Span> = Vec::new();
     for (index, tab) in viewer.tabs.iter().enumerate() {
-        let style = if index == viewer.active {
+        let marked = match &tab.content {
+            Content::Agent(id) => interact.orch.escalation(id).is_some(),
+            Content::File(_) => false,
+        };
+        let style = if marked {
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD)
+        } else if index == viewer.active {
             theme::selected_row_style()
         } else {
             theme::dim()
         };
-        spans.push(Span::styled(tab_label(tab), style));
+        spans.push(Span::styled(tab_label(tab, marked), style));
         spans.push(Span::raw(" "));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), tabs_area);
@@ -828,7 +837,10 @@ mod tests {
         assert_eq!(v.tabs.len(), 1);
         assert_eq!(v.active_agent(), Some("a-1"));
         assert!(v.tabs[0].closed);
-        assert_eq!(tab_label(&v.tabs[0]), " a-1 (cerrado) ");
+        assert_eq!(tab_label(&v.tabs[0], false), " a-1 (cerrado) ");
+        let marked = tab_label(&v.tabs[0], true);
+        assert_eq!(marked, "!a-1 (cerrado) ");
+        assert_eq!(marked.len(), tab_label(&v.tabs[0], false).len());
     }
 
     #[test]

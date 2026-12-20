@@ -1008,6 +1008,7 @@ impl Interact {
     pub fn close(&mut self, id: &str) -> Result<(), String> {
         self.queues.remove(id);
         self.orch.forget_role(id);
+        self.orch.clear_escalation(id);
         let handle = self.handle()?;
         let result = handle.block_on(self.pool.close(id));
         if let Some(task) = self.forwards.remove(id) {
@@ -1349,7 +1350,12 @@ impl Interact {
                     return KeyOutcome::done();
                 }
                 let text = self.input.take();
-                return KeyOutcome::from(self.send(&id, text.trim_end()));
+                let sent = self.send(&id, text.trim_end());
+                if sent.is_ok() {
+                    // The user answered: an escalation to this agent is done (085).
+                    self.orch.clear_escalation(&id);
+                }
+                return KeyOutcome::from(sent);
             }
             _ => {}
         }
