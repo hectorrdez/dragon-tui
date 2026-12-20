@@ -22,8 +22,8 @@ use crate::icons::{self, Icon};
 use crate::interact::Interact;
 use crate::panels::roles::{self, RolePanel};
 use crate::pipeline::{self, PipelineView};
-use crate::roles::Role;
 use crate::roles::pool::RolePool;
+use crate::roles::{Role, RoleInstance};
 use crate::theme;
 
 /// Visible name of the harness mode. The only place it is defined.
@@ -130,19 +130,27 @@ impl EnrageState {
         self.focus_viewer();
     }
 
-    /// Opens the feature file of the card under the pipeline cursor.
+    /// Opens the markdown of the feature under the pipeline cursor in the
+    /// viewer and focuses it. A feature file not written yet gives an empty tab.
     pub fn open_card_file(&mut self) -> Result<(), String> {
         let id = self
             .selected_card_id()
             .ok_or("sin tarjeta seleccionada en el pipeline")?;
-        let path = self
+        let rel = self
             .harness
             .features
             .iter()
             .find(|f| f.id == id)
             .map(|f| f.file_rel())
             .ok_or("tarjeta desconocida")?;
-        self.open_file(&path)
+        self.viewer.open_feature(&self.dir, &id, &rel);
+        self.focus_viewer();
+        Ok(())
+    }
+
+    /// Re-reads the viewer's feature tabs whose file changed. Called every frame.
+    pub fn refresh_viewer(&mut self) {
+        self.viewer.refresh_features();
     }
 
     pub fn focus_viewer(&mut self) {
@@ -274,9 +282,10 @@ impl EnrageState {
     }
 
     /// Left click at (`col`, `row`) inside the Enrage main area `area`:
-    /// on a pipeline column selects it, on a card selects the card too, and
-    /// focuses the pipeline; in the viewer it focuses the viewer and, on a
-    /// viewer tab, selects it. Returns true when something was hit.
+    /// on a pipeline column selects it; on a card selects the card and opens
+    /// its markdown in the viewer. Elsewhere in the pipeline it focuses the
+    /// pipeline. In the viewer it focuses the viewer and, on a viewer tab,
+    /// selects it. Returns true when something was hit.
     pub fn click(&mut self, area: Rect, col: u16, row: u16) -> bool {
         let [_, pipeline_area, _, viewer_area] = areas(area);
         let point = ratatui::layout::Position::new(col, row);
@@ -284,7 +293,10 @@ impl EnrageState {
             self.focus_pipeline();
             if let Some(hit) = pipeline::hit(pipeline_area, &self.view, col, row) {
                 match hit.card {
-                    Some(card) => self.view.select_card(hit.column, card),
+                    Some(card) => {
+                        self.view.select_card(hit.column, card);
+                        let _ = self.open_card_file();
+                    }
                     None => self.view.select_column(hit.column),
                 }
             }
@@ -390,7 +402,7 @@ impl EnrageState {
         if self.viewer_focus {
             self.viewer.handle_key(code);
         } else if self.focus == 0 {
-            if code == KeyCode::Char('v') {
+            if matches!(code, KeyCode::Char('v') | KeyCode::Enter) {
                 return self.open_card_file().err();
             }
             self.view.on_key(code);
@@ -460,6 +472,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState, interact: &Int
         },
         theme::dim(),
     ));
+    let refining = state
+        .viewer
+        .active_feature()
+        .and_then(|id| refining_label(interact.pool.list(), id));
+    if let Some(label) = refining {
+        spans.push(Span::styled(
+            format!("  {label}"),
+            Style::new().fg(theme::ACCENT),
+        ));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), header);
 
     pipeline::render(frame, pipeline_area, &state.view);
@@ -471,6 +493,24 @@ pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState, interact: &Int
         state.viewer_focus,
         state.dir(),
     );
+}
+
+/// Header label while feature `feature` is being refined: "Refinando:
+/// agente/modelo" of the refiner session assigned to it. None when no
+/// refiner instance holds the feature.
+pub fn refining_label(instances: &[RoleInstance], feature: &str) -> Option<String> {
+    let refiner = instances
+        .iter()
+        .find(|i| i.role == Role::Refinador && i.feature.as_deref() == Some(feature))?;
+    Some(format!("Refinando: {}", refiner_who(refiner)))
+}
+
+fn refiner_who(instance: &RoleInstance) -> String {
+    if instance.model.is_empty() {
+        instance.agent_kind.clone()
+    } else {
+        format!("{}/{}", instance.agent_kind, instance.model)
+    }
 }
 
 /// Rectangles of the Enrage view inside the main area: header, pipeline and
@@ -753,11 +793,86 @@ mod tests {
         assert!(state.handle_key(KeyCode::Char('v')).is_none());
         assert!(state.viewer_focus);
         assert_eq!(state.viewer.tabs[0].title, "001_scaffold.md");
-        // 002 has no feature file in the fake harness.
+        // 002 has no feature file in the fake harness: an empty tab with a note.
         state.focus_pipeline();
         state.view.select_column(1);
-        let notice = state.handle_key(KeyCode::Char('v'));
-        assert!(notice.unwrap().contains("no existe"));
+        assert!(state.handle_key(KeyCode::Char('v')).is_none());
+        assert_eq!(state.viewer.active_feature(), Some("002"));
+        let Content::File(doc) = &state.viewer.tabs[1].content else {
+            panic!("feature tab expected");
+        };
+        assert!(doc.note.as_deref().unwrap().contains("aun no existe"));
+    }
+
+    #[test]
+    fn enter_on_card_opens_its_feature_file_like_v() {
+        let fx = FakeHarness::new("enterkey", HISTORY);
+        let mut state = EnrageState::load(fx.path()).expect("harness");
+        state.view.select_column(3);
+        assert!(state.handle_key(KeyCode::Enter).is_none());
+        assert!(state.viewer_focus);
+        assert_eq!(state.viewer.active_feature(), Some("001"));
+    }
+
+    #[test]
+    fn clicking_a_card_selects_it_and_opens_its_feature_file() {
+        use crate::pipeline::column_areas;
+        let fx = FakeHarness::new("clickcard", HISTORY);
+        let mut state = EnrageState::load(fx.path()).expect("harness");
+        let area = Rect::new(0, 0, 120, 40);
+        let [_, pipeline_area, _, _] = areas(area);
+        // Column 3 (Desplegar) holds feature 001; its first card sits below the header.
+        let column = column_areas(pipeline_area)[3];
+        let (x, y) = (column.x + 2, column.y + 3);
+        assert!(state.click(area, x, y));
+        assert_eq!(state.viewer.active_feature(), Some("001"));
+        assert!(state.viewer_focus);
+    }
+
+    #[test]
+    fn refining_label_names_the_refiner_assigned_to_the_feature() {
+        let inst = |role, id: &str, agent: &str, model: &str, feature: Option<&str>| RoleInstance {
+            id: id.into(),
+            role,
+            agent_kind: agent.into(),
+            model: model.into(),
+            launch: None,
+            feature: feature.map(String::from),
+        };
+        let list = vec![
+            inst(
+                Role::Programador,
+                "programador-1",
+                "claude-code",
+                "haiku",
+                Some("002"),
+            ),
+            inst(
+                Role::Refinador,
+                "refinador-1",
+                "codex",
+                "terra",
+                Some("003"),
+            ),
+        ];
+        assert_eq!(
+            refining_label(&list, "003").as_deref(),
+            Some("Refinando: codex/terra")
+        );
+        // A programador on the feature is not a refiner; unassigned features have none.
+        assert_eq!(refining_label(&list, "002"), None);
+        assert_eq!(refining_label(&list, "004"), None);
+        let bare = vec![inst(
+            Role::Refinador,
+            "refinador-2",
+            "claude",
+            "",
+            Some("009"),
+        )];
+        assert_eq!(
+            refining_label(&bare, "009").as_deref(),
+            Some("Refinando: claude")
+        );
     }
 
     #[test]

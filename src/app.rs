@@ -631,13 +631,16 @@ impl App {
 
     /// Drains pending harness events without blocking. Called once per frame.
     pub fn poll_harness(&mut self) {
-        let Some(events) = self.harness_events.as_mut() else {
-            return;
-        };
-        while let Ok(event) = events.try_recv() {
-            if let Some(enrage) = self.enrage.as_mut() {
-                enrage.apply_harness_event(&event);
+        if let Some(events) = self.harness_events.as_mut() {
+            while let Ok(event) = events.try_recv() {
+                if let Some(enrage) = self.enrage.as_mut() {
+                    enrage.apply_harness_event(&event);
+                }
             }
+        }
+        // Feature files the viewer shows are re-read when their mtime moves.
+        if let Some(enrage) = self.enrage.as_mut() {
+            enrage.refresh_viewer();
         }
     }
 

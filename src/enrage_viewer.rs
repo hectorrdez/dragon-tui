@@ -4,10 +4,11 @@
 //!
 //! Files are only read when their canonical path lies inside the project root.
 
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -19,6 +20,7 @@ use ratatui::widgets::Paragraph;
 use crate::actions::resolve_in_cwd;
 use crate::icons::{self, Icon};
 use crate::interact::{self, Interact};
+use crate::markdown;
 use crate::text_input::is_text_key;
 use crate::theme;
 
@@ -29,19 +31,40 @@ const BINARY_SNIFF: usize = 8192;
 
 pub const KEY_HINTS: &str = " [ ] tabs   w cerrar tab   Ctrl+O abrir ruta   Arriba/Abajo PgUp/PgDn Home/End desplazar   Tab foco   Esc salir";
 
-/// Read-only text of a file tab.
+/// Where a feature tab reads its markdown from, and the file time it last read.
+#[derive(Debug)]
+pub struct FeatureSource {
+    /// Pipeline card id of the feature.
+    pub feature: String,
+    root: PathBuf,
+    rel: String,
+    mtime: Option<SystemTime>,
+}
+
+/// Read-only text of a file tab. Feature tabs (`feature` set) show their
+/// markdown rendered; other tabs show the raw lines with numbers.
 #[derive(Debug)]
 pub struct Doc {
     pub lines: Vec<String>,
     pub scroll: usize,
     /// Warning shown in the tab (e.g. the file was truncated).
     pub note: Option<String>,
+    pub feature: Option<FeatureSource>,
     /// Rows shown by the last render; sizes page jumps.
     height: Cell<usize>,
+    /// Width of the body drawn last; markdown wraps to it.
+    width: Cell<usize>,
+    /// Markdown rendering of `lines`, valid while `md_width` matches.
+    md: RefCell<Vec<Line<'static>>>,
+    md_width: Cell<Option<usize>>,
 }
 
 impl Doc {
     fn new(text: &str, note: Option<String>) -> Self {
+        Self::build(text, note, None)
+    }
+
+    fn build(text: &str, note: Option<String>, feature: Option<FeatureSource>) -> Self {
         Self {
             lines: text
                 .split('\n')
@@ -49,12 +72,54 @@ impl Doc {
                 .collect(),
             scroll: 0,
             note,
+            feature,
             height: Cell::new(20),
+            width: Cell::new(80),
+            md: RefCell::new(Vec::new()),
+            md_width: Cell::new(None),
+        }
+    }
+
+    /// Markdown lines of the text wrapped to `width`, rendered on first use
+    /// and again whenever the width or the text changes.
+    fn rendered(&self, width: usize) -> Ref<'_, Vec<Line<'static>>> {
+        let width = width.max(1);
+        if self.md_width.get() != Some(width) {
+            *self.md.borrow_mut() = markdown::render(&self.lines.join("\n"), width);
+            self.md_width.set(Some(width));
+        }
+        self.md.borrow()
+    }
+
+    /// Number of rows the content takes at the width of the last render.
+    fn rows(&self) -> usize {
+        if self.feature.is_some() {
+            self.rendered(self.width.get()).len()
+        } else {
+            self.lines.len()
         }
     }
 
     fn max_scroll(&self) -> usize {
-        self.lines.len().saturating_sub(self.height.get().max(1))
+        self.rows().saturating_sub(self.height.get().max(1))
+    }
+
+    /// Re-reads a feature tab when its file changed since it was read. The
+    /// scroll is kept, or follows the end when the view was at the end.
+    fn refresh(&mut self) {
+        let fresh = {
+            let Some(src) = &self.feature else { return };
+            if file_mtime(&src.root, &src.rel) == src.mtime {
+                return;
+            }
+            feature_doc(&src.root, &src.feature, &src.rel)
+        };
+        let max_before = self.max_scroll();
+        self.lines = fresh.lines;
+        self.note = fresh.note;
+        self.feature = fresh.feature;
+        self.md_width.set(None);
+        self.scroll = scroll_after_reload(self.scroll, max_before, self.max_scroll());
     }
 
     /// Moves the view `lines` towards the top, never above line 0.
@@ -153,18 +218,7 @@ impl EnrageViewer {
         if !meta.is_file() {
             return Err(format!("no es un archivo: {raw}"));
         }
-        let mut data = Vec::new();
-        File::open(&real)
-            .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut data))
-            .map_err(|e| format!("no se pudo leer {raw}: {e}"))?;
-        if data.iter().take(BINARY_SNIFF).any(|b| *b == 0) {
-            return Err(format!("archivo binario, no se muestra: {raw}"));
-        }
-        let truncated = data.len() as u64 > MAX_FILE_BYTES;
-        if truncated {
-            data.truncate(MAX_FILE_BYTES as usize);
-        }
-        let note = truncated.then(|| format!("truncado a {} KB", MAX_FILE_BYTES / 1024));
+        let (text, note) = read_text(&real, raw)?;
         let title = real
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -172,10 +226,48 @@ impl EnrageViewer {
         self.tabs.push(Tab {
             key,
             title,
-            content: Content::File(Doc::new(&String::from_utf8_lossy(&data), note)),
+            content: Content::File(Doc::new(&text, note)),
         });
         self.active = self.tabs.len() - 1;
         Ok(())
+    }
+
+    /// Opens (or focuses) the tab of feature `feature` showing its file `rel`
+    /// under `root`, as rendered markdown. A missing or unreadable file gives an
+    /// empty tab with a note, never an error. Changes are picked up by
+    /// `refresh_features`.
+    pub fn open_feature(&mut self, root: &Path, feature: &str, rel: &str) {
+        let key = format!("feature:{feature}");
+        if self.focus_key(&key) {
+            return;
+        }
+        let title = Path::new(rel)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel.to_string());
+        self.tabs.push(Tab {
+            key,
+            title,
+            content: Content::File(feature_doc(root, feature, rel)),
+        });
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Re-reads every feature tab whose file changed. Called once per frame.
+    pub fn refresh_features(&mut self) {
+        for tab in &mut self.tabs {
+            if let Content::File(doc) = &mut tab.content {
+                doc.refresh();
+            }
+        }
+    }
+
+    /// Pipeline id of the feature shown by the active tab, if it is a feature.
+    pub fn active_feature(&self) -> Option<&str> {
+        match &self.active_tab()?.content {
+            Content::File(doc) => doc.feature.as_ref().map(|s| s.feature.as_str()),
+            Content::Agent(_) => None,
+        }
     }
 
     /// Opens (or replaces) a tab holding `text` under `title` (output of a block).
@@ -330,6 +422,67 @@ fn tab_label(tab: &Tab) -> String {
     format!(" {} ", tab.title)
 }
 
+/// Text of a file for the viewer: at most `MAX_FILE_BYTES`, never a binary.
+/// Returns the text and a note when it was cut. `raw` names the file in errors.
+fn read_text(real: &Path, raw: &str) -> Result<(String, Option<String>), String> {
+    let mut data = Vec::new();
+    File::open(real)
+        .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut data))
+        .map_err(|e| format!("no se pudo leer {raw}: {e}"))?;
+    if data.iter().take(BINARY_SNIFF).any(|b| *b == 0) {
+        return Err(format!("archivo binario, no se muestra: {raw}"));
+    }
+    let truncated = data.len() as u64 > MAX_FILE_BYTES;
+    if truncated {
+        data.truncate(MAX_FILE_BYTES as usize);
+    }
+    let note = truncated.then(|| format!("truncado a {} KB", MAX_FILE_BYTES / 1024));
+    Ok((String::from_utf8_lossy(&data).into_owned(), note))
+}
+
+/// Canonical path of the regular file `rel` under `root`. None when it does
+/// not exist, is not a file, or lies outside `root`.
+fn feature_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    resolve_in_cwd(root, rel).ok().filter(|p| p.is_file())
+}
+
+fn mtime_of(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Modification time of feature file `rel`; None while it is missing.
+fn file_mtime(root: &Path, rel: &str) -> Option<SystemTime> {
+    feature_path(root, rel).and_then(|p| mtime_of(&p))
+}
+
+/// Feature tab for `rel` under `root`: its markdown, or an empty doc with a
+/// note when the file is missing or cannot be read.
+fn feature_doc(root: &Path, feature: &str, rel: &str) -> Doc {
+    let path = feature_path(root, rel);
+    let mtime = path.as_deref().and_then(mtime_of);
+    let (text, note) = match path.as_deref() {
+        None => (String::new(), Some(format!("aun no existe: {rel}"))),
+        Some(real) => read_text(real, rel).unwrap_or_else(|e| (String::new(), Some(e))),
+    };
+    let source = FeatureSource {
+        feature: feature.to_string(),
+        root: root.to_path_buf(),
+        rel: rel.to_string(),
+        mtime,
+    };
+    Doc::build(&text, note, Some(source))
+}
+
+/// Scroll after a feature file was re-read: a view at the end follows the new
+/// end; any other view keeps its line, clamped to the new length.
+pub fn scroll_after_reload(scroll: usize, old_max: usize, new_max: usize) -> usize {
+    if scroll >= old_max {
+        new_max
+    } else {
+        scroll.min(new_max)
+    }
+}
+
 /// Tabs row, content and open-path prompt rows of the viewer drawn in `area`
 /// (inside its border). Shared by `render` and the mouse hit test.
 pub(crate) fn parts(viewer: &EnrageViewer, area: Rect) -> [Rect; 3] {
@@ -412,6 +565,19 @@ fn render_doc(frame: &mut Frame, area: Rect, doc: &Doc) {
         );
     }
     doc.height.set(body.height as usize);
+    doc.width.set(body.width as usize);
+    if doc.feature.is_some() {
+        let start = doc.scroll.min(doc.max_scroll());
+        let lines: Vec<Line<'static>> = doc
+            .rendered(body.width as usize)
+            .iter()
+            .skip(start)
+            .take(body.height as usize)
+            .cloned()
+            .collect();
+        frame.render_widget(Paragraph::new(lines), body);
+        return;
+    }
     let digits = doc.lines.len().to_string().len();
     let text_width = (body.width as usize).saturating_sub(digits + 3);
     let start = doc.scroll.min(doc.max_scroll());
@@ -631,5 +797,137 @@ mod tests {
         assert_eq!(v.active_agent(), Some("cd"));
         assert!(!v.select_tab_at(4));
         assert!(!v.select_tab_at(40));
+    }
+
+    fn file_doc(v: &mut EnrageViewer, index: usize) -> &mut Doc {
+        match &mut v.tabs[index].content {
+            Content::File(doc) => doc,
+            Content::Agent(_) => panic!("tab {index} is not a file"),
+        }
+    }
+
+    fn plain(lines: &[Line<'static>]) -> String {
+        lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    /// Writes `text` to `path` and moves its mtime a minute forward, so a
+    /// reload sees a change even on a coarse clock.
+    fn write_later(path: &Path, text: &str) {
+        fs::write(path, text).unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+    }
+
+    fn paragraphs(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("parrafo {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    #[test]
+    fn scroll_after_reload_follows_end_or_keeps_the_line() {
+        // At the end: follow the new end. Elsewhere: keep, clamped to the new length.
+        assert_eq!(scroll_after_reload(10, 10, 15), 15);
+        assert_eq!(scroll_after_reload(3, 10, 15), 3);
+        assert_eq!(scroll_after_reload(12, 10, 4), 4);
+        assert_eq!(scroll_after_reload(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn missing_feature_file_opens_an_empty_tab_with_a_note() {
+        let dir = TempDir::new();
+        let mut v = EnrageViewer::new();
+        v.open_feature(&dir.0, "002", ".claude/features/002_x.md");
+        assert_eq!(v.tabs.len(), 1);
+        assert_eq!(v.tabs[0].title, "002_x.md");
+        assert_eq!(v.active_feature(), Some("002"));
+        let doc = file_doc(&mut v, 0);
+        assert!(doc.note.as_deref().unwrap().contains("aun no existe"));
+        assert!(doc.feature.as_ref().unwrap().mtime.is_none());
+        // Opening the same feature again focuses the tab, never duplicates it.
+        v.open_feature(&dir.0, "002", ".claude/features/002_x.md");
+        assert_eq!(v.tabs.len(), 1);
+    }
+
+    #[test]
+    fn feature_tab_renders_markdown_and_reloads_when_the_file_changes() {
+        let dir = TempDir::new();
+        let path = dir.0.join("001_a.md");
+        fs::write(&path, "# Titulo\n\ntexto **uno**").unwrap();
+        let mut v = EnrageViewer::new();
+        v.open_feature(&dir.0, "001", "001_a.md");
+        let doc = file_doc(&mut v, 0);
+        let shown = plain(&doc.rendered(80));
+        assert!(shown.contains("Titulo"), "{shown}");
+        assert!(!shown.contains('#'), "heading marker kept: {shown}");
+        assert!(!shown.contains("**"), "bold marker kept: {shown}");
+
+        write_later(&path, "# Nuevo\n\notro texto");
+        v.refresh_features();
+        let shown = plain(&file_doc(&mut v, 0).rendered(80));
+        assert!(shown.contains("Nuevo"), "{shown}");
+        assert!(!shown.contains("Titulo"), "{shown}");
+        assert!(file_doc(&mut v, 0).note.is_none());
+    }
+
+    #[test]
+    fn feature_tab_picks_up_a_file_written_after_opening() {
+        let dir = TempDir::new();
+        let path = dir.0.join("003_b.md");
+        let mut v = EnrageViewer::new();
+        v.open_feature(&dir.0, "003", "003_b.md");
+        assert!(file_doc(&mut v, 0).note.is_some());
+        write_later(&path, "ya existe");
+        v.refresh_features();
+        let doc = file_doc(&mut v, 0);
+        assert!(doc.note.is_none());
+        assert!(plain(&doc.rendered(80)).contains("ya existe"));
+    }
+
+    #[test]
+    fn refresh_keeps_scroll_unless_the_view_was_at_the_end() {
+        let dir = TempDir::new();
+        let path = dir.0.join("004_c.md");
+        fs::write(&path, paragraphs(40)).unwrap();
+        let mut v = EnrageViewer::new();
+        v.open_feature(&dir.0, "004", "004_c.md");
+
+        // Not at the end: the position stays.
+        file_doc(&mut v, 0).scroll = 5;
+        write_later(&path, &paragraphs(60));
+        v.refresh_features();
+        assert_eq!(file_doc(&mut v, 0).scroll, 5);
+
+        // At the end: the view follows the new end.
+        let end = file_doc(&mut v, 0).max_scroll();
+        file_doc(&mut v, 0).scroll = end;
+        write_later(&path, &paragraphs(90));
+        v.refresh_features();
+        let doc = file_doc(&mut v, 0);
+        assert!(doc.max_scroll() > end);
+        assert_eq!(doc.scroll, doc.max_scroll());
+    }
+
+    #[test]
+    fn refresh_without_a_change_leaves_the_tab_alone() {
+        let dir = TempDir::new();
+        let path = dir.0.join("005_d.md");
+        fs::write(&path, "uno").unwrap();
+        let mut v = EnrageViewer::new();
+        v.open_feature(&dir.0, "005", "005_d.md");
+        file_doc(&mut v, 0).scroll = 0;
+        file_doc(&mut v, 0).lines.push("marca".into());
+        v.refresh_features();
+        assert!(file_doc(&mut v, 0).lines.iter().any(|l| l == "marca"));
     }
 }
