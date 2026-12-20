@@ -375,6 +375,43 @@ pub fn render_bar_width(frame: &mut Frame, area: Rect, snapshot: &UsageSnapshot,
     frame.render_widget(Paragraph::new(line), target);
 }
 
+/// Usage of one agent kind, `None` when the agent shows no bar (feature 080).
+pub type UsageLookup<'a> = &'a dyn Fn(&str) -> Option<UsageSnapshot>;
+
+/// Lookup for views that show no usage (tests).
+#[cfg(test)]
+pub fn no_usage(_agent: &str) -> Option<UsageSnapshot> {
+    None
+}
+
+/// Draws the bar at the right end of `row`, after the `used` cells the row already
+/// shows, in the widest of `BAR_WIDTH`, 5 or 0 cells that fits. Nothing is drawn
+/// when not even the labels fit. `base` styles the cells around the bar (e.g. a
+/// selected row's background).
+pub fn render_after(
+    frame: &mut Frame,
+    row: Rect,
+    used: u16,
+    snapshot: &UsageSnapshot,
+    base: Style,
+) {
+    if row.height == 0 || snapshot.windows.is_empty() {
+        return;
+    }
+    let start = row.x.saturating_add(used).saturating_add(1);
+    let free = Rect::new(start, row.y, row.right().saturating_sub(start), 1);
+    let Some(bar) = [BAR_WIDTH, 5, 0]
+        .into_iter()
+        .find(|&b| width(snapshot, b) <= free.width)
+    else {
+        return;
+    };
+    let line = Line::from(spans(snapshot, bar));
+    let w = line.width() as u16;
+    let target = Rect::new(free.right() - w, row.y, w, 1);
+    frame.render_widget(Paragraph::new(line).style(base), target);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +540,45 @@ mod tests {
         assert!(!is_subscription_agent("strata"));
         assert!(!is_subscription_agent("opencode"));
         assert!(!is_subscription_agent("pi"));
+    }
+
+    fn row_text(term: &Terminal<TestBackend>, width: u16) -> String {
+        (0..width)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn render_after_fits_the_widest_bar_after_the_row_text() {
+        icons::with_ascii(true, || {
+            let s = snap(40.0, 85.0);
+            // Full bar (48 cells) fits after 10 used cells: right-aligned, 11 cells blank before it.
+            let mut term = Terminal::new(TestBackend::new(60, 1)).unwrap();
+            term.draw(|f| render_after(f, f.area(), 10, &s, Style::new()))
+                .unwrap();
+            let row = row_text(&term, 60);
+            assert!(row.starts_with(" ".repeat(10).as_str()), "{row:?}");
+            assert!(
+                row.contains("#---") && row.trim_end().ends_with("13h"),
+                "{row:?}"
+            );
+            // 29 free cells: no 10-cell bar, the 0-cell labels fit (26 cells).
+            let mut term = Terminal::new(TestBackend::new(40, 1)).unwrap();
+            term.draw(|f| render_after(f, f.area(), 10, &s, Style::new()))
+                .unwrap();
+            let row = row_text(&term, 40);
+            assert!(row.contains("85%") && !row.contains('#'), "{row:?}");
+            // One free cell: nothing.
+            let mut term = Terminal::new(TestBackend::new(12, 1)).unwrap();
+            term.draw(|f| render_after(f, f.area(), 10, &s, Style::new()))
+                .unwrap();
+            assert!(row_text(&term, 12).trim().is_empty());
+            // No data: nothing at all.
+            let mut term = Terminal::new(TestBackend::new(60, 1)).unwrap();
+            term.draw(|f| render_after(f, f.area(), 0, &UsageSnapshot::default(), Style::new()))
+                .unwrap();
+            assert!(row_text(&term, 60).trim().is_empty());
+        });
     }
 
     #[test]

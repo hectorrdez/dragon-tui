@@ -321,10 +321,10 @@ impl App {
         }
     }
 
-    /// Usage of the active conversation's agent; `None` unless it is subscription-based.
-    pub fn active_usage(&self) -> Option<crate::usage::UsageSnapshot> {
-        let id = self.active.as_ref()?;
-        let agent = &self.conversations.iter().find(|c| &c.id == id)?.agent;
+    /// Usage for agent kind `agent` (feature 080): Codex agents read the Codex
+    /// monitor, other subscription agents the Claude one. `None` for agents
+    /// without a subscription, and while the source has no fresh data.
+    pub fn usage_for(&self, agent: &str) -> Option<crate::usage::UsageSnapshot> {
         if !crate::usage::is_subscription_agent(agent) {
             return None;
         }
@@ -333,6 +333,13 @@ impl App {
         } else {
             self.usage_claude.snapshot()
         }
+    }
+
+    /// Usage of the active conversation's agent; `None` unless it is subscription-based.
+    pub fn active_usage(&self) -> Option<crate::usage::UsageSnapshot> {
+        let id = self.active.as_ref()?;
+        let agent = &self.conversations.iter().find(|c| &c.id == id)?.agent;
+        self.usage_for(agent)
     }
 
     fn store(&self) -> SessionStore {
@@ -550,6 +557,7 @@ impl App {
             meta.model.clone()
         };
         let mut info = AgentInfo::new(&meta.id, &meta.title, &model, Status::Idle);
+        info.agent = meta.agent.clone();
         info.yolo = AppConfig::load(&self.store_root).0.is_yolo(&meta.agent);
         self.details
             .insert(info.id.clone(), AgentDetail::new(&info));
@@ -2227,6 +2235,30 @@ mod tests {
         app.on_key(key(KeyCode::Tab)); // Chat -> Agents
         app.on_key(key(KeyCode::Char('q')));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn usage_for_picks_the_source_by_agent_kind() {
+        use crate::usage::{UsageMonitor, UsageSnapshot, UsageWindow};
+        let snap = |pct: f32| UsageSnapshot {
+            windows: vec![UsageWindow {
+                label: "5h".into(),
+                percent: pct,
+                resets_in: None,
+            }],
+        };
+        let mut app = App::new();
+        app.usage_claude = UsageMonitor::fixed(Some(snap(40.0)));
+        app.usage_codex = UsageMonitor::fixed(Some(snap(70.0)));
+        assert_eq!(app.usage_for("claude-code"), Some(snap(40.0)));
+        assert_eq!(app.usage_for("codex"), Some(snap(70.0)));
+        for agent in ["strata", "opencode", "pi", ""] {
+            assert_eq!(app.usage_for(agent), None, "{agent}");
+        }
+        // No data from one source means no bar there; the other source is unaffected.
+        app.usage_codex = UsageMonitor::fixed(None);
+        assert_eq!(app.usage_for("codex"), None);
+        assert_eq!(app.usage_for("claude-code"), Some(snap(40.0)));
     }
 
     #[test]

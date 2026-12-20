@@ -1030,7 +1030,16 @@ fn orchestrator_runs_yolo(it: &Interact, inst: &RoleInstance) -> bool {
         && crate::config::permission_args(&inst.agent_kind, PermissionMode::Yolo).is_some()
 }
 
-pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool, cwd: &Path) {
+/// `usage` gives the usage bar of the orchestrator's agent kind, drawn on the
+/// panel's top border after the title (feature 080).
+pub fn render_panel(
+    frame: &mut Frame,
+    area: Rect,
+    it: &Interact,
+    focused: bool,
+    cwd: &Path,
+    usage: crate::usage::UsageLookup,
+) {
     let id = it.orchestrator_id();
     let mut name = "Orquestador".to_string();
     let instance = it.pool.by_role(Role::Orquestador).first().copied();
@@ -1055,7 +1064,14 @@ pub fn render_panel(frame: &mut Frame, area: Rect, it: &Interact, focused: bool,
         title.spans.push(Span::raw(" "));
         title.spans.push(theme::yolo_badge());
     }
+    let title_width = title.width() as u16;
+    let snap = instance.and_then(|inst| usage(&inst.agent_kind));
     frame.render_widget(theme::panel_block(title, focused), area);
+    if let Some(snap) = &snap {
+        // The top border row, between the title and the right corner.
+        let row = Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1);
+        crate::usage::render_after(frame, row, title_width, snap, ratatui::style::Style::new());
+    }
     let [chat_area, input_area] = panel_parts(area, it);
     crate::interact::render_queue(
         frame,
@@ -1917,7 +1933,16 @@ mod tests {
         it.system_line("orquestador-1", "OK spawn programador-1");
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
+            .draw(|f| {
+                render_panel(
+                    f,
+                    f.area(),
+                    &it,
+                    true,
+                    Path::new("."),
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         let text: String = terminal
             .backend()
@@ -1944,7 +1969,16 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         let mut draw = |it: &Interact| {
             terminal
-                .draw(|f| render_panel(f, f.area(), it, true, Path::new(".")))
+                .draw(|f| {
+                    render_panel(
+                        f,
+                        f.area(),
+                        it,
+                        true,
+                        Path::new("."),
+                        &crate::usage::no_usage,
+                    )
+                })
                 .unwrap();
             buffer_rows(terminal.backend())
         };
@@ -2035,7 +2069,16 @@ mod tests {
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
+            .draw(|f| {
+                render_panel(
+                    f,
+                    f.area(),
+                    &it,
+                    true,
+                    Path::new("."),
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         buffer_rows(terminal.backend())
     }
@@ -2096,12 +2139,30 @@ mod tests {
         });
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
+            .draw(|f| {
+                render_panel(
+                    f,
+                    f.area(),
+                    &it,
+                    true,
+                    Path::new("."),
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
         terminal.backend_mut().resize(24, 10);
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
+            .draw(|f| {
+                render_panel(
+                    f,
+                    f.area(),
+                    &it,
+                    true,
+                    Path::new("."),
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
     }
@@ -2160,7 +2221,16 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
         let text = |terminal: &mut Terminal<TestBackend>, it: &Interact| {
             terminal
-                .draw(|f| render_panel(f, f.area(), it, true, Path::new(".")))
+                .draw(|f| {
+                    render_panel(
+                        f,
+                        f.area(),
+                        it,
+                        true,
+                        Path::new("."),
+                        &crate::usage::no_usage,
+                    )
+                })
                 .unwrap();
             terminal
                 .backend()
@@ -2303,7 +2373,16 @@ mod tests {
             .set(&format!("{} FINAL-DEL-INPUT", "palabra ".repeat(30)));
         let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
+            .draw(|f| {
+                render_panel(
+                    f,
+                    f.area(),
+                    &it,
+                    true,
+                    Path::new("."),
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains("FINAL-DEL-INPUT"));
     }
@@ -2355,7 +2434,16 @@ mod tests {
         let draw = |it: &Interact| {
             let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
             terminal
-                .draw(|f| render_panel(f, f.area(), it, true, Path::new(".")))
+                .draw(|f| {
+                    render_panel(
+                        f,
+                        f.area(),
+                        it,
+                        true,
+                        Path::new("."),
+                        &crate::usage::no_usage,
+                    )
+                })
                 .unwrap();
             buffer_rows(terminal.backend())
         };
@@ -2389,7 +2477,16 @@ mod tests {
         chat.push(tool_line("ok"));
         let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
         terminal
-            .draw(|f| render_panel(f, f.area(), &it, true, Path::new(".")))
+            .draw(|f| {
+                render_panel(
+                    f,
+                    f.area(),
+                    &it,
+                    true,
+                    Path::new("."),
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         let text = buffer_rows(terminal.backend());
         assert!(!text.contains("SECRETO"), "{text}");

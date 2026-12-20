@@ -450,7 +450,13 @@ pub fn key_hints() -> String {
 /// Draws the Enrage view into the main area `area`: header and pipeline on the
 /// left, viewer on the right. The orchestrator panel is drawn by the caller
 /// (`ui.rs`) in the rect `areas` gives it.
-pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState, interact: &Interact) {
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    state: &EnrageState,
+    interact: &Interact,
+    usage: crate::usage::UsageLookup,
+) {
     let [header, pipeline_area, _, viewer_area] = areas(area);
 
     let mut spans = vec![
@@ -492,6 +498,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &EnrageState, interact: &Int
         interact,
         state.viewer_focus,
         state.dir(),
+        usage,
     );
 }
 
@@ -605,7 +612,7 @@ mod tests {
     fn rendered_with(state: &EnrageState, it: &Interact, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), state, it))
+            .draw(|frame| render(frame, frame.area(), state, it, &crate::usage::no_usage))
             .unwrap();
         terminal
             .backend()

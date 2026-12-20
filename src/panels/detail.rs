@@ -13,6 +13,7 @@ use crate::app::PAGE_LINES;
 use crate::icons::{self, Icon};
 use crate::panels::agents::AgentInfo;
 use crate::theme::{self, Status};
+use crate::usage::{self, UsageSnapshot};
 use crate::wrap;
 
 pub const TITLE_HEADER: &str = "Agente";
@@ -74,6 +75,8 @@ pub struct AgentDetail {
     pub subagents: Vec<SubagentNode>,
     /// Runs without permission checks (shows the YOLO warning badge).
     pub yolo: bool,
+    /// Agent kind, picks the usage bar of the header (feature 080).
+    pub agent: String,
 }
 
 impl AgentDetail {
@@ -81,6 +84,7 @@ impl AgentDetail {
     pub fn new(info: &AgentInfo) -> Self {
         Self {
             name: info.name.clone(),
+            agent: info.agent.clone(),
             model: info.model.clone(),
             status: info.status,
             input_tokens: info.input_tokens,
@@ -370,7 +374,8 @@ const MIN_PANEL_ROWS: u16 = 3;
 /// Draws the detail view into `area`. Below `COMPACT_BELOW` rows the header
 /// shrinks to one row, subagents show only when they fit, and the tool list
 /// keeps the selected call in view (the newest ones when it is the last).
-pub fn render(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+/// `usage` is the agent's usage bar for the header (feature 080), if it has one.
+pub fn render(frame: &mut Frame, area: Rect, detail: &AgentDetail, usage: Option<&UsageSnapshot>) {
     let compact = area.height < COMPACT_BELOW;
     let subagent_rows = subagent_tree(&detail.subagents);
     let subagent_height = subagent_height(&subagent_rows, area.height, compact);
@@ -398,9 +403,9 @@ pub fn render(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
     .areas(area);
 
     if compact {
-        render_header_compact(frame, header, detail);
+        render_header_compact(frame, header, detail, usage);
     } else {
-        render_header(frame, header, detail);
+        render_header(frame, header, detail, usage);
     }
     if show_reasoning {
         render_reasoning(frame, reasoning, detail);
@@ -429,7 +434,12 @@ fn subagent_height(rows: &[(String, usize)], area_height: u16, compact: bool) ->
 }
 
 /// One-row header of the compact layout: name, status, YOLO and tokens.
-fn render_header_compact(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+fn render_header_compact(
+    frame: &mut Frame,
+    area: Rect,
+    detail: &AgentDetail,
+    usage: Option<&UsageSnapshot>,
+) {
     let mut spans = vec![
         Span::styled(
             detail.name.as_str(),
@@ -454,16 +464,31 @@ fn render_header_compact(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
         ),
         Style::new().fg(theme::TEXT_SECONDARY),
     ));
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let line = Line::from(spans);
+    let used = line.width() as u16;
+    frame.render_widget(Paragraph::new(line), area);
+    if let Some(snap) = usage {
+        usage::render_after(frame, area, used, snap, Style::new());
+    }
 }
 
-fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+fn render_header(
+    frame: &mut Frame,
+    area: Rect,
+    detail: &AgentDetail,
+    usage: Option<&UsageSnapshot>,
+) {
     let block = theme::panel_block(
         theme::panel_title(icons::agent_icon(&detail.model), TITLE_HEADER, None, false),
         false,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let model = Line::styled(
+        detail.model.as_str(),
+        Style::new().fg(theme::TEXT_SECONDARY),
+    );
+    let model_width = model.width() as u16;
     let lines = vec![
         Line::from(
             vec![
@@ -479,10 +504,7 @@ fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
             .chain(detail.yolo.then(theme::yolo_badge))
             .collect::<Vec<_>>(),
         ),
-        Line::styled(
-            detail.model.as_str(),
-            Style::new().fg(theme::TEXT_SECONDARY),
-        ),
+        model,
         Line::styled(
             match detail.cost_usd {
                 Some(cost) => format!(
@@ -505,6 +527,10 @@ fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
         ),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
+    if let (Some(snap), true) = (usage, inner.height >= 2) {
+        let model_row = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+        usage::render_after(frame, model_row, model_width, snap, Style::new());
+    }
 }
 
 fn render_reasoning(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
@@ -720,13 +746,44 @@ mod tests {
     fn render_detail(detail: &AgentDetail) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), detail))
+            .draw(|frame| render(frame, frame.area(), detail, None))
             .unwrap();
         terminal.backend().buffer().clone()
     }
 
     fn buffer_text(buffer: &Buffer) -> String {
         buffer.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn header_shows_the_usage_bar_on_the_model_row_when_given() {
+        use crate::usage::{UsageSnapshot, UsageWindow};
+        let snap = UsageSnapshot {
+            windows: vec![UsageWindow {
+                label: "7d".into(),
+                percent: 86.0,
+                resets_in: None,
+            }],
+        };
+        let detail = AgentDetail::new(&info());
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), &detail, Some(&snap)))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        // Border row 0, name row 1, model row 2 ("claude-sonnet").
+        let model_row: String = (0..WIDTH)
+            .map(|x| buffer[(x, 2)].symbol().to_string())
+            .collect();
+        assert!(
+            model_row.contains("claude-sonnet") && model_row.contains("86%"),
+            "{model_row:?}"
+        );
+        let name_row: String = (0..WIDTH)
+            .map(|x| buffer[(x, 1)].symbol().to_string())
+            .collect();
+        assert!(!name_row.contains('%'), "{name_row:?}");
+        assert!(!buffer_text(&render_detail(&detail)).contains('%'));
     }
 
     #[test]
@@ -917,7 +974,7 @@ mod tests {
     fn render_detail_sized(detail: &AgentDetail, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
         terminal
-            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, height), detail))
+            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, height), detail, None))
             .unwrap();
         buffer_text(terminal.backend().buffer())
     }
@@ -1017,7 +1074,7 @@ mod tests {
         }
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, 10)).unwrap();
         terminal
-            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, 0), &detail))
+            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, 0), &detail, None))
             .unwrap();
     }
 
@@ -1028,7 +1085,7 @@ mod tests {
         detail.apply(&AgentEvent::Thinking("pensando".into()));
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, 10)).unwrap();
         terminal
-            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, 0), &detail))
+            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, 0), &detail, None))
             .unwrap();
     }
 

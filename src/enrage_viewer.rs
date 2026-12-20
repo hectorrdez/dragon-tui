@@ -496,7 +496,8 @@ pub(crate) fn parts(viewer: &EnrageViewer, area: Rect) -> [Rect; 3] {
     .areas(inner)
 }
 
-/// Draws the viewer panel (tabs row + content) into `area`.
+/// Draws the viewer panel (tabs row + content) into `area`. `usage` gives the
+/// usage bar of each session's agent (feature 080).
 pub fn render(
     frame: &mut Frame,
     area: Rect,
@@ -504,6 +505,7 @@ pub fn render(
     interact: &Interact,
     focused: bool,
     cwd: &Path,
+    usage: crate::usage::UsageLookup,
 ) {
     let block = theme::panel_block(
         theme::panel_title(Icon::View, "Visor", Some(viewer.tabs.len()), focused),
@@ -536,7 +538,9 @@ pub fn render(
             )),
             content,
         ),
-        Some(Content::Agent(id)) => interact::render_session(frame, content, interact, id, cwd),
+        Some(Content::Agent(id)) => {
+            interact::render_session(frame, content, interact, id, cwd, usage)
+        }
         Some(Content::File(doc)) => render_doc(frame, content, doc),
     }
 

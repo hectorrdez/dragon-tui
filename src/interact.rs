@@ -338,15 +338,24 @@ impl Interact {
         chat_messages(chat, hide_noise)
     }
 
-    /// Name shown in the header of the agent messages of instance `id`.
-    fn agent_name(&self, id: &str) -> String {
+    /// Agent kind of instance `id` (`None` when unknown): the pool's kind, or the
+    /// session agent of the orchestrator.
+    pub fn agent_kind_of(&self, id: &str) -> Option<String> {
         if let Some(instance) = self.pool.get(id) {
-            return instance.agent_kind.clone();
+            return Some(instance.agent_kind.clone());
         }
         match &self.orch.session_agent {
-            Some((agent, _)) if self.orchestrator_id().as_deref() == Some(id) => agent.clone(),
-            _ => "agente".to_string(),
+            Some((agent, _)) if self.orchestrator_id().as_deref() == Some(id) => {
+                Some(agent.clone())
+            }
+            _ => None,
         }
+    }
+
+    /// Name shown in the header of the agent messages of instance `id`.
+    fn agent_name(&self, id: &str) -> String {
+        self.agent_kind_of(id)
+            .unwrap_or_else(|| "agente".to_string())
     }
 
     /// Rows and hit-map of instance `id` at `width` columns: the same builder
@@ -1472,18 +1481,21 @@ pub(crate) fn render_queue(frame: &mut Frame, area: Rect, it: &Interact, id: &st
 }
 
 /// Session view of instance `id`: agent detail on top, transcript and input below.
-/// `cwd` is where the block buttons act (feature 051).
+/// `cwd` is where the block buttons act (feature 051). `usage` gives the usage bar
+/// of the session's agent kind (feature 080).
 pub fn render_session(
     frame: &mut Frame,
     area: Rect,
     interact: &Interact,
     id: &str,
     cwd: &std::path::Path,
+    usage: crate::usage::UsageLookup,
 ) {
     let [top, chat_area, queue_area, input_area] = session_parts(area, interact, id);
     render_queue(frame, queue_area, interact, id);
     if let Some(view) = interact.details.get(id) {
-        detail::render(frame, top, view);
+        let snap = interact.agent_kind_of(id).and_then(|kind| usage(&kind));
+        detail::render(frame, top, view, snap.as_ref());
     }
 
     let title = if interact.is_stopped(id) {
@@ -2281,7 +2293,14 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
         terminal
             .draw(|f| {
-                render_session(f, f.area(), &it, "programador-1", std::path::Path::new("."));
+                render_session(
+                    f,
+                    f.area(),
+                    &it,
+                    "programador-1",
+                    std::path::Path::new("."),
+                    &crate::usage::no_usage,
+                );
                 render_prompt(f, f.area(), it.prompt.as_ref().unwrap());
             })
             .unwrap();
@@ -2380,7 +2399,16 @@ mod tests {
             });
         let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
         terminal
-            .draw(|f| render_session(f, f.area(), &it, "programador-1", std::path::Path::new(".")))
+            .draw(|f| {
+                render_session(
+                    f,
+                    f.area(),
+                    &it,
+                    "programador-1",
+                    std::path::Path::new("."),
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         buffer_rows(terminal.backend())
     }
@@ -2436,12 +2464,30 @@ mod tests {
             });
         let mut terminal = Terminal::new(TestBackend::new(60, 40)).unwrap();
         terminal
-            .draw(|f| render_session(f, f.area(), &it, "programador-1", std::path::Path::new(".")))
+            .draw(|f| {
+                render_session(
+                    f,
+                    f.area(),
+                    &it,
+                    "programador-1",
+                    std::path::Path::new("."),
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
         terminal.backend_mut().resize(24, 40);
         terminal
-            .draw(|f| render_session(f, f.area(), &it, "programador-1", std::path::Path::new(".")))
+            .draw(|f| {
+                render_session(
+                    f,
+                    f.area(),
+                    &it,
+                    "programador-1",
+                    std::path::Path::new("."),
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         assert!(buffer_rows(terminal.backend()).contains(WRAP_MARK));
     }
@@ -2573,7 +2619,16 @@ mod tests {
         let draw = |it: &Interact| {
             let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
             terminal
-                .draw(|f| render_session(f, f.area(), it, "probe-1", std::path::Path::new(".")))
+                .draw(|f| {
+                    render_session(
+                        f,
+                        f.area(),
+                        it,
+                        "probe-1",
+                        std::path::Path::new("."),
+                        &crate::usage::no_usage,
+                    )
+                })
                 .unwrap();
             buffer_rows(terminal.backend())
         };

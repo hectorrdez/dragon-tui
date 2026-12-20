@@ -187,7 +187,8 @@ impl App {
             meta.model.clone()
         };
         let info =
-            crate::panels::agents::AgentInfo::new(&meta.id, &meta.title, &model, Status::Idle);
+            crate::panels::agents::AgentInfo::new(&meta.id, &meta.title, &model, Status::Idle)
+                .with_agent(&meta.agent);
         self.details.insert(
             info.id.clone(),
             crate::panels::detail::AgentDetail::new(&info),
@@ -658,12 +659,28 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 20)).unwrap();
         terminal
-            .draw(|f| crate::panels::agents::render(f, f.area(), &app.agents, true))
+            .draw(|f| {
+                crate::panels::agents::render(
+                    f,
+                    f.area(),
+                    &app.agents,
+                    true,
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         let mut text = |ascii| {
             crate::icons::with_ascii(ascii, || {
                 terminal
-                    .draw(|f| crate::panels::agents::render(f, f.area(), &app.agents, true))
+                    .draw(|f| {
+                        crate::panels::agents::render(
+                            f,
+                            f.area(),
+                            &app.agents,
+                            true,
+                            &crate::usage::no_usage,
+                        )
+                    })
                     .unwrap();
                 terminal
                     .backend()

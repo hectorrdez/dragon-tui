@@ -11,6 +11,7 @@ use crate::agent::event::AgentEvent;
 use crate::icons::{self, Icon};
 use crate::panels::detail::{SubagentNode, cache_text, subagent_tree};
 use crate::theme::{self, Status};
+use crate::usage::{self, UsageLookup, UsageSnapshot};
 
 /// Ticks (50 ms each) a finished subagent stays in the panel before it vanishes.
 pub const SUBAGENT_LINGER_TICKS: u32 = 60;
@@ -36,6 +37,8 @@ pub struct AgentInfo {
     pub cost_usd: Option<f64>,
     /// Runs without permission checks (shows the YOLO warning badge).
     pub yolo: bool,
+    /// Agent kind (`claude-code`, `codex`, ...) that picks the usage bar (feature 080).
+    pub agent: String,
 }
 
 impl AgentInfo {
@@ -51,7 +54,14 @@ impl AgentInfo {
             cache_creation_tokens: 0,
             cost_usd: None,
             yolo: false,
+            agent: String::new(),
         }
+    }
+
+    /// Sets the agent kind (see `agent`).
+    pub fn with_agent(mut self, agent: &str) -> Self {
+        self.agent = agent.into();
+        self
     }
 }
 
@@ -304,8 +314,20 @@ fn tree_prefix(prefix: &str) -> String {
     }
 }
 
-pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool) {
+/// Usage bars of the rows: (row in the panel, cells used by the row, row style, usage).
+type RowBar = (usize, u16, Style, UsageSnapshot);
+
+/// Draws the agents panel. Each agent's status row ends with its usage bar when
+/// `usage` gives one for its agent kind (feature 080).
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    panel: &AgentsPanel,
+    focused: bool,
+    usage: UsageLookup,
+) {
     let mut lines: Vec<Line> = Vec::new();
+    let mut bars: Vec<RowBar> = Vec::new();
     for (index, agent) in panel.agents.iter().enumerate() {
         let selected = index == panel.selected;
         let (bar, name_style, row_style) = if selected {
@@ -352,7 +374,11 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
             theme::dim(),
         ));
         status_line.push(Span::styled(agent.model.as_str(), theme::dim()));
-        lines.push(Line::from(status_line).style(row_style));
+        let status = Line::from(status_line).style(row_style);
+        if let Some(snap) = usage(&agent.agent) {
+            bars.push((lines.len(), status.width() as u16, row_style, snap));
+        }
+        lines.push(status);
         lines.push(
             Line::from(Span::styled(
                 format!(" in {} out {}", agent.input_tokens, agent.output_tokens),
@@ -413,10 +439,17 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
         focused,
         area.width,
     );
-    frame.render_widget(
-        Paragraph::new(lines).block(theme::panel_block(title, focused)),
-        area,
-    );
+    let block = theme::panel_block(title, focused);
+    let inner = block.inner(area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    for (row, used, style, snap) in &bars {
+        if let Ok(row) = u16::try_from(*row)
+            && row < inner.height
+        {
+            let line = Rect::new(inner.x, inner.y + row, inner.width, 1);
+            usage::render_after(frame, line, *used, snap, *style);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -566,9 +599,13 @@ mod tests {
     }
 
     fn render_text(panel: &AgentsPanel, focused: bool) -> String {
+        render_with_usage(panel, focused, &usage::no_usage)
+    }
+
+    fn render_with_usage(panel: &AgentsPanel, focused: bool, lookup: UsageLookup) -> String {
         let mut terminal = Terminal::new(TestBackend::new(25, 20)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), panel, focused))
+            .draw(|frame| render(frame, frame.area(), panel, focused, lookup))
             .unwrap();
         terminal
             .backend()
@@ -597,6 +634,25 @@ mod tests {
     }
 
     #[test]
+    fn render_draws_usage_bar_only_for_agents_with_a_source() {
+        let claude = AgentInfo::new("a", "uno", "m", Status::Idle).with_agent("claude-code");
+        let strata = AgentInfo::new("b", "dos", "m", Status::Idle).with_agent("strata");
+        let panel = AgentsPanel::new(vec![claude, strata]);
+        let snap = usage::UsageSnapshot {
+            windows: vec![usage::UsageWindow {
+                label: "5h".into(),
+                percent: 40.0,
+                resets_in: None,
+            }],
+        };
+        // Like `App::usage_for`: only the Claude agent has a source here.
+        let lookup = |kind: &str| (kind == "claude-code").then(|| snap.clone());
+        let text = render_with_usage(&panel, false, &lookup);
+        assert_eq!(text.matches("40%").count(), 1, "{text}");
+        assert_eq!(render_text(&panel, false).matches("40%").count(), 0);
+    }
+
+    #[test]
     fn render_shows_no_fake_cost_when_unknown() {
         let panel = AgentsPanel::new(vec![AgentInfo::new("a", "uno", "m", Status::Idle)]);
         let text = render_text(&panel, false);
@@ -620,7 +676,7 @@ mod tests {
         panel.select_next();
         let mut terminal = Terminal::new(TestBackend::new(25, 20)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), &panel, true))
+            .draw(|frame| render(frame, frame.area(), &panel, true, &usage::no_usage))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         // Row 6 is the second agent's first line (border row 0, agent 0 at 1..=5).
@@ -633,7 +689,7 @@ mod tests {
         let panel = AgentsPanel::seeded();
         let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), &panel, true))
+            .draw(|frame| render(frame, frame.area(), &panel, true, &usage::no_usage))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text: String = buffer.content().iter().map(|c| c.symbol()).collect();

@@ -40,6 +40,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     let ([left, center, right], status_bar) = layout(area);
     let columns = [left, center, right];
+    // Usage bar per agent kind (feature 080); each view draws its own agents' bars.
+    let usage = |kind: &str| app.usage_for(kind);
     // Settings and the agent detail view take the whole main area (all three columns).
     let main = Rect::new(left.x, left.y, right.right() - left.x, left.height);
 
@@ -47,17 +49,24 @@ pub fn draw(frame: &mut Frame, app: &App) {
         settings::render(frame, main, settings);
         settings::KEY_HINTS.to_string()
     } else if let Some(agent) = app.open_detail_view() {
-        detail::render(frame, main, agent);
+        detail::render(frame, main, agent, app.usage_for(&agent.agent).as_ref());
         DETAIL_KEY_HINTS.to_string()
     } else if let Some(enrage) = app.enrage.as_ref().filter(|_| app.enrage_active) {
         let selected = enrage.selected_instance_id();
         let orch_id = app.interact.orchestrator_id();
-        enrage::render(frame, main, enrage, &app.interact);
+        enrage::render(frame, main, enrage, &app.interact, &usage);
         let [_, _, orch_area, _] = enrage::areas(main);
         let orch_focused = !enrage.viewer_focus && selected.is_some() && selected == orch_id
             || app.interact.bound_orchestrator()
                 && app.interact.typing_target() == orch_id.as_deref();
-        orchestrator::render_panel(frame, orch_area, &app.interact, orch_focused, enrage.dir());
+        orchestrator::render_panel(
+            frame,
+            orch_area,
+            &app.interact,
+            orch_focused,
+            enrage.dir(),
+            &usage,
+        );
         let thumbs = app.interact.thumb_draws.take();
         render_thumbs(frame, app, &thumbs);
         if let Some(prompt) = &app.interact.prompt {
@@ -80,7 +89,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
     } else {
         render_conversations(frame, left, app, app.focus == Focus::Conversations);
         render_chat(frame, center, app, app.focus == Focus::Chat);
-        agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
+        agents::render(
+            frame,
+            right,
+            &app.agents,
+            app.focus == Focus::Agents,
+            &usage,
+        );
         let base = match app.focus {
             Focus::Conversations => CONVERSATION_KEY_HINTS,
             Focus::Agents => AGENT_KEY_HINTS,
