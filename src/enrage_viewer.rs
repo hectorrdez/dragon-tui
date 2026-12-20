@@ -159,6 +159,8 @@ pub struct Tab {
     pub key: String,
     pub title: String,
     pub content: Content,
+    /// Agent tab whose instance is gone but is kept because it is active.
+    pub closed: bool,
 }
 
 /// What the path prompt did with a key.
@@ -201,6 +203,7 @@ impl EnrageViewer {
                 key,
                 title: id.to_string(),
                 content: Content::Agent(id.to_string()),
+                closed: false,
             });
             self.active = self.tabs.len() - 1;
         }
@@ -227,6 +230,7 @@ impl EnrageViewer {
             key,
             title,
             content: Content::File(Doc::new(&text, note)),
+            closed: false,
         });
         self.active = self.tabs.len() - 1;
         Ok(())
@@ -249,6 +253,7 @@ impl EnrageViewer {
             key,
             title,
             content: Content::File(feature_doc(root, feature, rel)),
+            closed: false,
         });
         self.active = self.tabs.len() - 1;
     }
@@ -288,6 +293,7 @@ impl EnrageViewer {
                     key,
                     title: name,
                     content: Content::File(doc),
+                    closed: false,
                 });
                 self.active = self.tabs.len() - 1;
             }
@@ -325,12 +331,20 @@ impl EnrageViewer {
         };
     }
 
-    /// Drops agent tabs whose instance no longer satisfies `alive`.
+    /// Drops agent tabs whose instance no longer satisfies `alive`, except the
+    /// active one: that stays, marked closed, until the user leaves it.
     pub fn retain_agents(&mut self, alive: impl Fn(&str) -> bool) {
         let active_key = self.active_tab().map(|t| t.key.clone());
-        self.tabs.retain(|t| match &t.content {
-            Content::Agent(id) => alive(id),
-            Content::File(_) => true,
+        self.tabs.retain_mut(|t| {
+            let Content::Agent(id) = &t.content else {
+                return true;
+            };
+            if alive(id) {
+                t.closed = false;
+                return true;
+            }
+            t.closed = true;
+            Some(&t.key) == active_key.as_ref()
         });
         self.active = active_key
             .and_then(|k| self.tabs.iter().position(|t| t.key == k))
@@ -419,7 +433,11 @@ impl EnrageViewer {
 }
 
 fn tab_label(tab: &Tab) -> String {
-    format!(" {} ", tab.title)
+    if tab.closed {
+        format!(" {} (cerrado) ", tab.title)
+    } else {
+        format!(" {} ", tab.title)
+    }
 }
 
 /// Text of a file for the viewer: at most `MAX_FILE_BYTES`, never a binary.
@@ -788,6 +806,66 @@ mod tests {
         v.retain_agents(|id| id == "a-2");
         assert_eq!(v.tabs.len(), 2);
         assert_eq!(v.active_agent(), Some("a-2"));
+        assert!(v.tabs.iter().all(|t| t.key != "agent:a-1"));
+    }
+
+    #[test]
+    fn retain_agents_removes_dead_inactive_tab() {
+        let mut v = EnrageViewer::new();
+        v.open_agent("a-1");
+        v.open_agent("a-2");
+        v.retain_agents(|id| id == "a-2");
+        assert_eq!(v.tabs.len(), 1);
+        assert_eq!(v.active_agent(), Some("a-2"));
+        assert!(!v.tabs[0].closed);
+    }
+
+    #[test]
+    fn retain_agents_keeps_dead_active_tab_marked_closed() {
+        let mut v = EnrageViewer::new();
+        v.open_agent("a-1");
+        v.retain_agents(|_| false);
+        assert_eq!(v.tabs.len(), 1);
+        assert_eq!(v.active_agent(), Some("a-1"));
+        assert!(v.tabs[0].closed);
+        assert_eq!(tab_label(&v.tabs[0]), " a-1 (cerrado) ");
+    }
+
+    #[test]
+    fn retain_agents_removes_dead_tab_once_user_switches_away() {
+        let mut v = EnrageViewer::new();
+        v.open_agent("a-1");
+        v.open_text("f.txt", "x");
+        v.active = 0;
+        v.retain_agents(|_| false);
+        assert_eq!(v.tabs.len(), 2, "active dead tab kept while open");
+        v.cycle(true);
+        v.retain_agents(|_| false);
+        assert_eq!(v.tabs.len(), 1);
+        assert_eq!(v.tabs[0].key, "text:f.txt");
+        assert!(matches!(v.tabs[0].content, Content::File(_)));
+    }
+
+    #[test]
+    fn retain_agents_keeps_live_tabs_unmarked() {
+        let mut v = EnrageViewer::new();
+        v.open_agent("a-1");
+        v.open_agent("a-2");
+        v.retain_agents(|_| true);
+        assert_eq!(v.tabs.len(), 2);
+        assert!(v.tabs.iter().all(|t| !t.closed));
+    }
+
+    #[test]
+    fn retain_agents_leaves_file_tabs_intact() {
+        let mut v = EnrageViewer::new();
+        v.open_text("a.txt", "x");
+        v.open_agent("a-1");
+        v.open_text("b.txt", "y");
+        v.retain_agents(|_| false);
+        let keys: Vec<&str> = v.tabs.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, vec!["text:a.txt", "text:b.txt"]);
+        assert!(v.tabs.iter().all(|t| !t.closed));
     }
 
     #[test]
