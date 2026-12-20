@@ -217,6 +217,8 @@ pub struct App {
     pub chat_hits: RefCell<Vec<ScreenHit>>,
     /// Width and height of the chat message area of the last render.
     pub chat_view: Cell<(u16, u16)>,
+    /// "ir abajo" button of the chat in the last render; None when it is not shown (082).
+    pub jump_button: Cell<Option<Rect>>,
     /// Stitch thumbnails of the chat; loaded on worker threads (057).
     pub thumbs: RefCell<crate::stitch::ThumbCache>,
     /// Where thumbnail PNGs come from (`<store_root>/stitch/<id>.png`).
@@ -314,6 +316,7 @@ impl App {
             temp_dir: actions::app_temp_dir(),
             chat_hits: RefCell::new(Vec::new()),
             chat_view: Cell::new((60, 20)),
+            jump_button: Cell::new(None),
             thumbs: RefCell::new(crate::stitch::ThumbCache::new()),
             thumb_source: std::sync::Arc::new(crate::stitch::DirSource(stitch_dir)),
             image_support: crate::stitch::ImageSupport::None,
@@ -1209,6 +1212,15 @@ impl App {
         if self.settings.is_some() || self.open_detail.is_some() {
             return;
         }
+        // The "ir abajo" button of the chat, as drawn last frame (feature 082).
+        if self
+            .jump_button
+            .get()
+            .is_some_and(|rect| rect.contains(Position::new(mouse.column, mouse.row)))
+        {
+            self.scroll = 0;
+            return;
+        }
         if self.on_chat_click(mouse.column, mouse.row) {
             return;
         }
@@ -1341,6 +1353,12 @@ impl App {
             return;
         }
         let point = Position::new(mouse.column, mouse.row);
+        if let Some((id, chat, from_bottom)) = self.enrage_chat_at(columns, point)
+            && interact::jump_button_hit(chat, from_bottom, mouse.column, mouse.row)
+        {
+            self.interact.set_transcript_offset(&id, 0);
+            return;
+        }
         if self.on_enrage_queue_click(columns, mouse) {
             return;
         }
@@ -1676,6 +1694,11 @@ impl App {
             return;
         }
         if self.on_queue_esc(key) {
+            return;
+        }
+        if key.code == KeyCode::End && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Ctrl+End: back to the tail and follow the new messages (feature 082).
+            self.scroll = 0;
             return;
         }
         let newline = key
@@ -2645,6 +2668,30 @@ mod tests {
             turn(&mut app, false, 60, 10);
         }
         assert_eq!(app.scroll, 0, "scroll never goes below the bottom");
+    }
+
+    #[test]
+    fn ctrl_end_returns_the_chat_to_the_bottom() {
+        let mut app = App::new();
+        turn(&mut app, true, 60, 10);
+        assert!(app.scroll > 0);
+        app.on_key(with_mods(KeyCode::End, KeyModifiers::CONTROL));
+        assert_eq!(app.scroll, 0, "Ctrl+End follows the newest rows again");
+    }
+
+    #[test]
+    fn clicking_the_jump_button_returns_the_chat_to_the_bottom() {
+        let mut app = App::new();
+        for i in 0..60 {
+            app.messages
+                .push(ChatMessage::new(Role::User, format!("mensaje {i}")));
+        }
+        app.scroll = 5;
+        // Draw once so the button rect of this frame is stored.
+        let _ = draw_text(&app);
+        let button = app.jump_button.get().expect("scrolled up: button drawn");
+        left_click(&mut app, button.x, button.y);
+        assert_eq!(app.scroll, 0);
     }
 
     #[test]

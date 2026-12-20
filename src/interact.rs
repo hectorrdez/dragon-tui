@@ -1165,6 +1165,11 @@ impl Interact {
             self.scroll_transcript(id, key.code == KeyCode::PageUp, usize::from(PAGE_LINES));
             return KeyOutcome::done();
         }
+        if let (KeyCode::End, true, Some(id)) = (key.code, ctrl, selected.as_deref()) {
+            // Ctrl+End: back to the tail and follow the new rows (feature 082).
+            self.set_transcript_offset(id, 0);
+            return KeyOutcome::done();
+        }
         if ctrl {
             return match key.code {
                 KeyCode::Left => {
@@ -1288,6 +1293,13 @@ impl Interact {
         let word = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if key.code == KeyCode::End && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Ctrl+End: back to the tail and follow the new rows (feature 082).
+            if let Some(id) = selected.as_deref() {
+                self.set_transcript_offset(id, 0);
+            }
+            return KeyOutcome::done();
+        }
         match key.code {
             KeyCode::Esc => {
                 self.typing = false;
@@ -1509,6 +1521,7 @@ pub fn render_session(
     let layout = interact.transcript_layout(id, inner.width as usize, cwd);
     let used = interact.paint_layout(frame, inner, layout, interact.transcript_offset(id));
     interact.set_transcript_offset(id, used);
+    render_jump_button(frame, inner, used);
 
     input_box::render(
         frame,
@@ -1569,6 +1582,35 @@ pub fn chat_messages(chat: &[ChatLine], hide_noise: bool) -> Vec<ChatMessage> {
 pub(crate) fn chat_top(total: usize, height: usize, from_bottom: usize) -> usize {
     let max = total.saturating_sub(height);
     max - from_bottom.min(max)
+}
+
+/// Label of the "ir abajo" button (feature 082).
+const JUMP_LABEL: &str = " ↓ ir abajo ";
+
+/// Button that returns a chat to its tail (feature 082): a row at the bottom-right
+/// of `area`. None while following (`from_bottom` 0, the clamped offset) or when
+/// `area` cannot fit the label.
+pub(crate) fn jump_button_rect(area: Rect, from_bottom: usize) -> Option<Rect> {
+    let width = JUMP_LABEL.chars().count() as u16;
+    if from_bottom == 0 || area.height == 0 || area.width < width {
+        return None;
+    }
+    Some(Rect::new(area.right() - width, area.bottom() - 1, width, 1))
+}
+
+/// True when a click at (`col`, `row`) lands on the button of `area`.
+pub(crate) fn jump_button_hit(area: Rect, from_bottom: usize, col: u16, row: u16) -> bool {
+    jump_button_rect(area, from_bottom).is_some_and(|rect| rect.contains(Position::new(col, row)))
+}
+
+/// Draws the "ir abajo" button over the last row of `area` when it is shown.
+/// `from_bottom` must be the clamped offset the chat was painted with.
+pub(crate) fn render_jump_button(frame: &mut Frame, area: Rect, from_bottom: usize) {
+    let Some(rect) = jump_button_rect(area, from_bottom) else {
+        return;
+    };
+    let line = Line::styled(JUMP_LABEL, theme::jump_button_style());
+    frame.render_widget(Paragraph::new(line), rect);
 }
 
 /// Block under a click at (`col`, `row`) of a transcript painted in `area`.
@@ -2780,6 +2822,44 @@ mod tests {
         );
         assert_eq!(chat_top(total, 8, used), 0);
         assert_eq!(chat_top(total, 8, 0), total - 8);
+    }
+
+    #[test]
+    fn jump_button_is_hidden_while_following_and_bottom_right_otherwise() {
+        let area = Rect::new(2, 3, 40, 10);
+        assert_eq!(jump_button_rect(area, 0), None, "following: no button");
+        let rect = jump_button_rect(area, 4).expect("scrolled up: button");
+        assert_eq!(rect.x + rect.width, area.right(), "right-aligned");
+        assert_eq!(rect.y, area.bottom() - 1, "last row");
+        assert_eq!(rect.height, 1);
+        assert_eq!(jump_button_rect(Rect::new(0, 0, 40, 0), 4), None);
+        assert_eq!(
+            jump_button_rect(Rect::new(0, 0, 3, 10), 4),
+            None,
+            "too narrow"
+        );
+    }
+
+    #[test]
+    fn jump_button_hit_only_inside_the_button() {
+        let area = Rect::new(0, 0, 40, 10);
+        let rect = jump_button_rect(area, 1).unwrap();
+        assert!(jump_button_hit(area, 1, rect.x, rect.y));
+        assert!(jump_button_hit(area, 1, rect.right() - 1, rect.y));
+        assert!(!jump_button_hit(area, 1, rect.x - 1, rect.y));
+        assert!(!jump_button_hit(area, 1, rect.x, rect.y - 1));
+        assert!(
+            !jump_button_hit(area, 0, rect.x, rect.y),
+            "hidden while following"
+        );
+    }
+
+    #[test]
+    fn following_keeps_the_newest_row_visible_as_content_grows() {
+        // Offset 0 = follow: the tail is the last row shown for any length.
+        for total in [10, 11, 25] {
+            assert_eq!(chat_top(total, 8, 0), total - 8);
+        }
     }
 
     #[test]

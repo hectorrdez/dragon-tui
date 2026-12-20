@@ -540,6 +540,9 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
     let thumbs = interact::thumb_rects(&layout.thumbs, area, top);
     interact::render_chat(frame, area, layout.lines, from_bottom);
     render_thumbs(frame, app, &thumbs);
+    interact::render_jump_button(frame, area, from_bottom);
+    app.jump_button
+        .set(interact::jump_button_rect(area, from_bottom));
 }
 
 /// Draws the Stitch thumbnails that fit entirely in the viewport. Loading is

@@ -1083,8 +1083,9 @@ pub fn render_panel(
     let layout = it.panel_layout(chat_area.width as usize, cwd);
     it.orch_view.set((chat_area.width, chat_area.height));
     // Keeps the clamped offset, so the next wheel step starts from what is shown.
-    it.orch_scroll
-        .set(it.paint_layout(frame, chat_area, layout, it.orch_scroll.get()));
+    let used = it.paint_layout(frame, chat_area, layout, it.orch_scroll.get());
+    it.orch_scroll.set(used);
+    crate::interact::render_jump_button(frame, chat_area, used);
     let typing = id.as_deref().and_then(|i| it.input_for(i));
     input_box::render(
         frame,

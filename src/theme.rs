@@ -224,6 +224,14 @@ pub fn status_bar_style() -> Style {
     Style::new().fg(TEXT_SECONDARY).bg(PANEL_BG)
 }
 
+/// Style of the "ir abajo" button shown over a chat scrolled up (feature 082).
+pub fn jump_button_style() -> Style {
+    Style::new()
+        .fg(CANVAS_BG)
+        .bg(ACCENT)
+        .add_modifier(Modifier::BOLD)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
