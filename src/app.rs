@@ -266,6 +266,7 @@ impl App {
         let reduced_motion_config = app_config.reduced_motion;
         let mut interact = interact;
         interact.chat_cfg = app_config.chat;
+        interact.orch.patrol_enabled = app_config.patrol;
         interact.reduced_motion = reduced_motion_env || app_config.reduced_motion;
         Self {
             should_quit: false,
@@ -1139,6 +1140,7 @@ impl App {
             self.reduced_motion = self.reduced_motion_env || settings.reduced_motion();
             // The chat options apply live to all three chats (feature 067).
             self.interact.chat_cfg = settings.config.chat;
+            self.interact.orch.patrol_enabled = settings.config.patrol;
             self.narrator = settings.config.narrator;
         }
         self.interact.reduced_motion = self.reduced_motion;

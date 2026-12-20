@@ -83,6 +83,8 @@ pub enum Field {
     ReducedMotion,
     /// General row only: Claude Code narrator plugin, automatic/on/off (feature 084).
     Narrator,
+    /// General row only: orchestrator review round on/off (feature 086).
+    Patrol,
     /// Chat row only: header of each message (feature 067).
     ChatHeaders,
     /// Chat row only: spacing between messages.
@@ -117,7 +119,7 @@ const OTHER_MODEL: &str = "Otro...";
 const ADAPTER_FIELDS: [Field; 2] = [Field::Permission, Field::Args];
 const NO_FIELDS: [Field; 0] = [];
 const ORCH_FIELDS: [Field; 4] = [Field::Agent, Field::Model, Field::Permission, Field::Args];
-const GENERAL_FIELDS: [Field; 2] = [Field::ReducedMotion, Field::Narrator];
+const GENERAL_FIELDS: [Field; 3] = [Field::ReducedMotion, Field::Narrator, Field::Patrol];
 /// Chat options, in Tab order, split under titled subsections (feature 073).
 /// To add a Chat row: add the `Field` variant, list it here in its group and
 /// in `CHAT_FIELDS` (same order; a test checks both), then add its label and
@@ -308,6 +310,7 @@ impl SettingsScreen {
                     | Field::Model
                     | Field::ReducedMotion
                     | Field::Narrator
+                    | Field::Patrol
                     | Field::ChatHeaders
                     | Field::ChatDensity
                     | Field::ChatSystem
@@ -338,6 +341,10 @@ impl SettingsScreen {
             Field::ReducedMotion => self.toggle_reduced_motion(),
             Field::Narrator => {
                 self.config.narrator = self.config.narrator.step(step);
+                self.save();
+            }
+            Field::Patrol => {
+                self.config.patrol = !self.config.patrol;
                 self.save();
             }
             Field::ChatHeaders => {
@@ -550,6 +557,7 @@ impl SettingsScreen {
             | Field::Model
             | Field::ReducedMotion
             | Field::Narrator
+            | Field::Patrol
             | Field::ChatHeaders
             | Field::ChatDensity
             | Field::ChatSystem
@@ -980,6 +988,18 @@ fn general_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
         ),
         Line::styled(
             "Plugin narrator@better-claude en Claude Code. Automatico = el de tus ajustes de Claude. Alt+M o clic en el chat.",
+            Style::new().fg(theme::TEXT_SECONDARY),
+        ),
+        Line::raw(""),
+        value_line(
+            screen,
+            Field::Patrol,
+            "Ronda del orquestador:",
+            format!("< {} >", if screen.config.patrol { "si" } else { "no" }),
+            false,
+        ),
+        Line::styled(
+            "Cada 5 min el orquestador revisa a los agentes (cerrar terminados, levantar los que falten). Sin cambios no se envia nada.",
             Style::new().fg(theme::TEXT_SECONDARY),
         ),
     ]
@@ -1646,7 +1666,13 @@ mod tests {
         screen.toggle_field();
         assert_eq!(screen.field, Field::Narrator, "Tab moves to the narrator");
         screen.toggle_field();
-        assert_eq!(screen.field, Field::ReducedMotion, "two fields, Tab wraps");
+        assert_eq!(screen.field, Field::Patrol, "Tab moves to the patrol");
+        screen.toggle_field();
+        assert_eq!(
+            screen.field,
+            Field::ReducedMotion,
+            "three fields, Tab wraps"
+        );
         screen.activate();
         assert!(screen.reduced_motion());
         assert!(AppConfig::load(&dir).0.reduced_motion, "persisted");
@@ -1695,6 +1721,20 @@ mod tests {
             crate::config::Narrator::Auto,
             "wraps back to automatic"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn patrol_row_toggles_and_saves() {
+        let dir = temp_dir("patrol-row");
+        let mut screen = SettingsScreen::pending(dir.clone());
+        screen.selected = GENERAL_ROW;
+        screen.field = Field::Patrol;
+        assert!(screen.config.patrol, "default on");
+        screen.activate();
+        assert!(!AppConfig::load(&dir).0.patrol, "off and persisted");
+        screen.step(-1);
+        assert!(AppConfig::load(&dir).0.patrol, "arrows toggle back");
         std::fs::remove_dir_all(&dir).ok();
     }
 

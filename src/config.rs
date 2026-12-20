@@ -466,7 +466,7 @@ impl SystemLines {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub adapters: BTreeMap<String, AdapterConfig>,
@@ -478,6 +478,22 @@ pub struct AppConfig {
     pub chat: ChatConfig,
     /// Ajustes > General and the chat control: the Claude Code narrator (feature 084).
     pub narrator: Narrator,
+    /// Ajustes > General: periodic review round of the orchestrator (feature 086).
+    /// Default on; an old config without the key keeps it on.
+    pub patrol: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            adapters: BTreeMap::new(),
+            enrage: EnrageConfig::default(),
+            reduced_motion: false,
+            chat: ChatConfig::default(),
+            narrator: Narrator::default(),
+            patrol: true,
+        }
+    }
 }
 
 impl AppConfig {
@@ -928,6 +944,26 @@ mod tests {
         assert_eq!(AppConfig::load(&dir).0.narrator, Narrator::Off);
         fs::write(dir.join(CONFIG_FILE), r#"{"narrator": "bogus"}"#).unwrap();
         assert_eq!(AppConfig::load(&dir).0.narrator, Narrator::Auto, "tolerant");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn patrol_defaults_on_and_round_trips() {
+        let dir = temp_dir("patrol");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(AppConfig::default().patrol, "default on");
+        fs::write(dir.join(CONFIG_FILE), r#"{"reduced_motion": true}"#).unwrap();
+        let (old, notice) = AppConfig::load(&dir);
+        assert_eq!(notice, None);
+        assert!(old.patrol, "old config without the key keeps it on");
+        let config = AppConfig {
+            patrol: false,
+            ..AppConfig::default()
+        };
+        config.save(&dir).unwrap();
+        let text = fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(text.contains("\"patrol\": false"), "{text}");
+        assert!(!AppConfig::load(&dir).0.patrol);
         fs::remove_dir_all(&dir).ok();
     }
 

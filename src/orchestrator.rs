@@ -24,10 +24,11 @@ use crate::harness::FeatureInfo;
 use crate::icons::Icon;
 use crate::input_box;
 use crate::interact::Interact;
+use crate::patrol::{AgentRow, Patrol};
 use crate::pipeline::{Stage, stage_of};
 use crate::roles::pool::RolePool;
 use crate::roles::{Role, RoleInstance};
-use crate::theme;
+use crate::theme::{self, Status};
 
 /// Hard cap of live instances (orchestrator included).
 pub const MAX_INSTANCES: usize = 8;
@@ -554,7 +555,7 @@ impl RoleLink {
 
 /// Text of a `tell` made safe to wrap in `[de X] ...`: one line, and no code
 /// fence a receiving agent could echo as a `dragon` block.
-fn sanitize_tell(text: &str) -> String {
+pub(crate) fn sanitize_tell(text: &str) -> String {
     let flat: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -597,6 +598,10 @@ pub struct OrchState {
     links: HashMap<String, RoleLink>,
     /// Agents that need the user's answer, with the reason (085).
     escalations: HashMap<String, String>,
+    /// Periodic review round of the agents (086).
+    patrol: Patrol,
+    /// Ajustes > "Ronda del orquestador": rounds are sent only when on (086).
+    pub patrol_enabled: bool,
     bound: Option<String>,
     /// The orchestrator still has to receive its prompt and the state.
     pub intro_pending: bool,
@@ -621,6 +626,8 @@ impl Default for OrchState {
             parser: BlockParser::new(),
             links: HashMap::new(),
             escalations: HashMap::new(),
+            patrol: Patrol::default(),
+            patrol_enabled: true,
             bound: None,
             intro_pending: false,
             pending: Vec::new(),
@@ -702,6 +709,9 @@ pub fn drive(
         it.orch.bind(&orch_id);
     }
     drive_roles(it, &orch_id, batch, now);
+    it.orch.patrol.observe(batch, now);
+    let alive: Vec<&str> = it.pool.list().iter().map(|i| i.id.as_str()).collect();
+    it.orch.patrol.track(&alive, now);
 
     let mut parsed = Vec::new();
     let mut streamed = false;
@@ -771,6 +781,9 @@ pub fn drive(
             .state_changed_at
             .is_some_and(|t| now.saturating_duration_since(t) >= it.orch.debounce);
     if !quiet || (it.orch.pending.is_empty() && !state_due) {
+        if quiet {
+            patrol_round(it, &orch_id, now);
+        }
         return;
     }
     let mut message = String::new();
@@ -790,6 +803,63 @@ pub fn drive(
         it.orch.pending.clear();
         it.orch.sent_state = Some(summary);
         it.orch.last_event = Some(now);
+    }
+}
+
+/// Rows of the patrol: every live agent but the orchestrator (086).
+fn patrol_rows(it: &mut Interact, orch_id: &str, now: Instant) -> Vec<AgentRow> {
+    let ids: Vec<(String, Role, Option<String>)> = it
+        .pool
+        .list()
+        .iter()
+        .filter(|i| i.id != orch_id && i.role != Role::Orquestador)
+        .map(|i| (i.id.clone(), i.role, i.feature.clone()))
+        .collect();
+    let mut rows = Vec::new();
+    for (id, role, feature) in ids {
+        let state = if !it.pool.is_launched(&id) {
+            Status::Stopped
+        } else {
+            it.details.get(&id).map_or(Status::Idle, |d| d.status)
+        };
+        let (idle, last_event, errors) = it.orch.patrol.activity_of(&id, now);
+        let escalation = it.orch.escalation(&id).map(sanitize_tell);
+        rows.push(AgentRow {
+            id,
+            role: role.slug(),
+            feature,
+            state: state.label(),
+            idle,
+            last_event: sanitize_tell(&last_event),
+            errors,
+            escalation,
+        });
+    }
+    rows
+}
+
+/// Sends the patrol round to the orchestrator when it is due, enabled, the
+/// orchestrator is free and something changed (086).
+fn patrol_round(it: &mut Interact, orch_id: &str, now: Instant) {
+    let busy = it.orch.intro_pending
+        || !it.orch.pending.is_empty()
+        || it
+            .details
+            .get(orch_id)
+            .is_some_and(|d| d.status == Status::Running);
+    if !it.orch.patrol_enabled || !it.orch.patrol.due(now, busy) {
+        return;
+    }
+    let rows = patrol_rows(it, orch_id, now);
+    match it.orch.patrol.snapshot(&rows) {
+        Some(message) => {
+            if it.send_raw(orch_id, &message).is_ok() {
+                it.system_line(orch_id, "ronda de revision enviada");
+                it.orch.last_event = Some(now);
+                it.orch.patrol.done(now);
+            }
+        }
+        None => it.orch.patrol.done(now),
     }
 }
 
@@ -1806,6 +1876,74 @@ mod tests {
         assert_eq!(it.orch.links["programador-1"].window.len(), 1);
         it.close("programador-1").unwrap();
         assert!(!it.orch.links.contains_key("programador-1"));
+    }
+
+    fn patrol_sends(log: &Log) -> usize {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("quiet:send:[RONDA]"))
+            .count()
+    }
+
+    #[test]
+    fn patrol_round_is_sent_when_due_and_silent_when_nothing_changed() {
+        use crate::patrol::PATROL_INTERVAL;
+        let (_fx, mut it, mut enrage, log) = fixture("patrol-round");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        it.spawn(Role::Programador, "claude-code", "quiet2")
+            .unwrap();
+        let t0 = Instant::now();
+        drive(&mut it, None, &[], t0);
+        assert_eq!(patrol_sends(&log), 0, "not due yet");
+        // The fake adapter never ends its turn on its own: mark it free.
+        let orch = it.orchestrator_id().unwrap();
+        it.details.get_mut(&orch).unwrap().status = Status::Idle;
+        let t1 = t0 + PATROL_INTERVAL;
+        drive(&mut it, None, &[], t1);
+        assert_eq!(patrol_sends(&log), 1, "due: round sent");
+        assert!(
+            it.orchestrator_chat()
+                .unwrap()
+                .iter()
+                .any(|l| l.system && l.text == "ronda de revision enviada"),
+            "discreet note in the orchestrator chat"
+        );
+        let t2 = t1 + PATROL_INTERVAL;
+        drive(&mut it, None, &[], t2);
+        assert_eq!(patrol_sends(&log), 1, "unchanged: nothing sent");
+        // The agent is closed: the state changed, the next round reports it.
+        it.close("programador-1").unwrap();
+        it.spawn(Role::Tester, "claude-code", "quiet2").unwrap();
+        let t3 = t2 + PATROL_INTERVAL;
+        // The first drive carries the plain state update; the round follows.
+        drive(&mut it, None, &[], t3);
+        it.details.get_mut(&orch).unwrap().status = Status::Idle;
+        drive(&mut it, None, &[], t3 + Duration::from_secs(2));
+        assert_eq!(patrol_sends(&log), 2, "changed: sent again");
+    }
+
+    #[test]
+    fn patrol_waits_while_the_orchestrator_is_busy_and_respects_the_setting() {
+        use crate::patrol::PATROL_INTERVAL;
+        let (_fx, mut it, mut enrage, log) = fixture("patrol-busy");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        it.spawn(Role::Programador, "claude-code", "quiet2")
+            .unwrap();
+        let orch = it.orchestrator_id().unwrap();
+        let t0 = Instant::now();
+        drive(&mut it, None, &[], t0);
+        let due = t0 + PATROL_INTERVAL;
+        it.details.get_mut(&orch).unwrap().status = Status::Running;
+        drive(&mut it, None, &[], due);
+        assert_eq!(patrol_sends(&log), 0, "busy: skipped");
+        it.details.get_mut(&orch).unwrap().status = Status::Idle;
+        it.orch.patrol_enabled = false;
+        drive(&mut it, None, &[], due + Duration::from_secs(1));
+        assert_eq!(patrol_sends(&log), 0, "disabled: nothing sent");
+        it.orch.patrol_enabled = true;
+        drive(&mut it, None, &[], due + Duration::from_secs(2));
+        assert_eq!(patrol_sends(&log), 1, "free and enabled: sent");
     }
 
     #[test]

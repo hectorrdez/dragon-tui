@@ -22,6 +22,7 @@ mod md_table;
 mod models;
 mod orchestrator;
 mod panels;
+mod patrol;
 mod picker;
 mod pipeline;
 mod queue;
