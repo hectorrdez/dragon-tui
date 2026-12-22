@@ -540,6 +540,8 @@ pub(crate) fn role_style(role: Role, agent: &str) -> (String, Color) {
             theme::STATUS_RUNNING,
         ),
         Role::System => (icons::g(Icon::Dot).to_string(), theme::TEXT_SECONDARY),
+        // Peer rows draw their own compact header (blocks::Builder::peer_rows).
+        Role::Peer => (String::new(), theme::TEXT_SECONDARY),
     }
 }
 

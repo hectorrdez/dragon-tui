@@ -20,6 +20,11 @@ pub const TEXT_SECONDARY: Color = Color::Rgb(0x6e, 0x67, 0x65);
 pub const STATUS_RUNNING: Color = Color::Rgb(0x10, 0xb9, 0x81);
 pub const STATUS_IDLE: Color = Color::Rgb(0xf5, 0x9e, 0x0b);
 pub const STATUS_ERROR: Color = Color::Rgb(0xef, 0x44, 0x44);
+/// Inter-agent messages (088): dim rule on the left, muted header and body.
+pub const PEER_RULE: Color = Color::Rgb(0x2a, 0x24, 0x23);
+pub const PEER_MUTED: Color = Color::Rgb(0x6e, 0x67, 0x65);
+/// Badge of a patrol round (086): muted gray, no status meaning.
+pub const PEER_ROUND: Color = Color::Rgb(0x6e, 0x67, 0x65);
 /// Raised surface (Stitch `surface-container-high`): selected rows.
 pub const SURFACE_HIGH: Color = Color::Rgb(0x2e, 0x29, 0x27);
 /// Usage-cap marker drawn on the usage bar (feature 081).

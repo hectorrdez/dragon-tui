@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::event::AgentEvent;
+use crate::app::{PeerKind, PeerMsg};
 use crate::autoclear::{AUTOCLEAR_THRESHOLD, ContextTracker, HANDOFF_REQUEST, RESUME_PREFIX, Step};
 use crate::config::{AppConfig, LaunchOverride, PermissionMode};
 use crate::dialog::AgentKind;
@@ -872,7 +873,12 @@ fn patrol_round(it: &mut Interact, orch_id: &str, now: Instant) {
     match it.orch.patrol.snapshot(&rows) {
         Some(message) => {
             if it.send_raw(orch_id, &message).is_ok() {
-                it.system_line(orch_id, "ronda de revision enviada");
+                let peer = PeerMsg {
+                    kind: PeerKind::Round,
+                    from: "ronda".to_string(),
+                    to: orch_id.to_string(),
+                };
+                it.peer_line(orch_id, &message, peer);
                 it.orch.last_event = Some(now);
                 it.orch.patrol.done(now);
             }
@@ -1043,7 +1049,7 @@ fn execute_from_role(
     command: Command,
 ) -> Result<String, String> {
     // `ask` is a `tell` to the orchestrator with a clearly marked prefix (085).
-    let (target, text, prefix, done) = match command {
+    let (target, text, prefix, kind, done) = match command {
         Command::Tell { to, text } => {
             let to = to.trim();
             let target = if to.eq_ignore_ascii_case("orquestador") {
@@ -1051,9 +1057,15 @@ fn execute_from_role(
             } else {
                 to.to_string()
             };
-            (target, text, format!("[de {from}]"), "tell")
+            (target, text, format!("[de {from}]"), PeerKind::Tell, "tell")
         }
-        Command::Ask { text } => (orch_id.to_string(), text, format!("[ASK de {from}]"), "ask"),
+        Command::Ask { text } => (
+            orch_id.to_string(),
+            text,
+            format!("[ASK de {from}]"),
+            PeerKind::Ask,
+            "ask",
+        ),
         _ => return Err("comando no permitido para este rol".into()),
     };
     let target = target.as_str();
@@ -1071,7 +1083,12 @@ fn execute_from_role(
         Some(_) if !it.pool.is_launched(target) => return Err(format!("{target} esta detenido")),
         Some(_) => {}
     }
-    it.send(target, &format!("{prefix} {text}"))?;
+    let peer = PeerMsg {
+        kind,
+        from: from.to_string(),
+        to: target.to_string(),
+    };
+    it.send_peer(target, &format!("{prefix} {text}"), peer)?;
     Ok(format!("{done} {target}"))
 }
 
@@ -1201,7 +1218,12 @@ fn execute(
             if text.is_empty() || text.chars().count() > MAX_SAY {
                 return Err(format!("texto vacio o de mas de {MAX_SAY} caracteres"));
             }
-            it.send(&target, text)?;
+            let peer = PeerMsg {
+                kind: PeerKind::Tell,
+                from: orch_id.to_string(),
+                to: target.clone(),
+            };
+            it.send_peer(&target, text, peer)?;
             Ok(format!("say {target}"))
         }
         Command::Close { instance } => {
@@ -1218,9 +1240,15 @@ fn execute(
                 return Err(format!("motivo vacio o de mas de {MAX_REASON} caracteres"));
             }
             it.orch.escalate(&target, &reason);
-            it.system_line(
+            let peer = PeerMsg {
+                kind: PeerKind::Escalation,
+                from: orch_id.to_string(),
+                to: "usuario".to_string(),
+            };
+            it.peer_line(
                 orch_id,
                 &format!("{target} necesita tu respuesta: {reason} — ve a su chat"),
+                peer,
             );
             Ok(format!("escalate {target}"))
         }
@@ -1988,10 +2016,11 @@ mod tests {
         drive(&mut it, None, &[], t1);
         assert_eq!(patrol_sends(&log), 1, "due: round sent");
         assert!(
-            it.orchestrator_chat()
-                .unwrap()
-                .iter()
-                .any(|l| l.system && l.text == "ronda de revision enviada"),
+            it.orchestrator_chat().unwrap().iter().any(|l| l
+                .peer
+                .as_ref()
+                .is_some_and(|p| p.kind == crate::app::PeerKind::Round)
+                && l.text.starts_with("[RONDA]")),
             "discreet note in the orchestrator chat"
         );
         let t2 = t1 + PATROL_INTERVAL;
@@ -2292,7 +2321,11 @@ mod tests {
         );
         assert_eq!(it.orch.escalation("programador-1"), Some("Rc o Arc?"));
         let notice = it.orchestrator_chat().unwrap().last().unwrap();
-        assert!(notice.system);
+        assert!(!notice.system);
+        assert_eq!(
+            notice.peer.as_ref().map(|p| p.kind),
+            Some(crate::app::PeerKind::Escalation)
+        );
         assert_eq!(
             notice.text,
             "programador-1 necesita tu respuesta: Rc o Arc? — ve a su chat"
@@ -2633,6 +2666,7 @@ mod tests {
             user: false,
             system: false,
             text: text.into(),
+            peer: None,
             block: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -2703,6 +2737,7 @@ mod tests {
             user: false,
             system: false,
             text,
+            peer: None,
             block: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
@@ -2907,18 +2942,21 @@ mod tests {
                 user: true,
                 system: false,
                 text: "hola".into(),
+                peer: None,
                 block: None,
             },
             ChatLine {
                 user: false,
                 system: false,
                 text: "que tal".into(),
+                peer: None,
                 block: None,
             },
             ChatLine {
                 user: false,
                 system: true,
                 text: "OK spawn x".into(),
+                peer: None,
                 block: None,
             },
         ];
@@ -2979,6 +3017,7 @@ mod tests {
             user: false,
             system: false,
             text: String::new(),
+            peer: None,
             block: Some(crate::blocks::Block::Tool {
                 id: "t1".into(),
                 name: "Bash".into(),
@@ -3040,6 +3079,7 @@ mod tests {
             user: false,
             system: false,
             text: "<system-reminder>SECRETO</system-reminder>\nHola de nuevo".into(),
+            peer: None,
             block: None,
         });
         chat.push(tool_line("ok"));

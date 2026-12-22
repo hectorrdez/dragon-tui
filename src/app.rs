@@ -79,12 +79,55 @@ pub enum Role {
     Agent,
     /// App-generated note (command results): drawn as a dim icon row (067).
     System,
+    /// Inter-agent message (tell, ask, round, escalation): not the human's, so
+    /// no user header and no user bar (088). Its origin is in `ChatMessage::peer`.
+    Peer,
+}
+
+/// Kind of an inter-agent chat line (088).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerKind {
+    /// `tell` between roles, or a message the orchestrator sends to an agent.
+    Tell,
+    /// `ask` of a role to the orchestrator.
+    Ask,
+    /// Patrol round the app sends to the orchestrator (086).
+    Round,
+    /// Question of an agent the orchestrator passes to the user (085).
+    Escalation,
+}
+
+/// Origin of an inter-agent message: who sends it and who receives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerMsg {
+    pub kind: PeerKind,
+    pub from: String,
+    pub to: String,
+}
+
+impl PeerMsg {
+    /// Text shown in the chat: the wire text without its routing prefix
+    /// (`[de X]`, `[ASK de X]`, `[RONDA]`). The model still gets the prefix.
+    pub fn body<'a>(&self, wire: &'a str) -> &'a str {
+        let prefix = match self.kind {
+            PeerKind::Tell => format!("[de {}]", self.from),
+            PeerKind::Ask => format!("[ASK de {}]", self.from),
+            PeerKind::Round => "[RONDA]".to_string(),
+            PeerKind::Escalation => return wire,
+        };
+        match wire.strip_prefix(prefix.as_str()) {
+            Some(rest) => rest.trim_start(),
+            None => wire,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: Role,
     pub blocks: Vec<Block>,
+    /// Origin of a `Role::Peer` message (088).
+    pub peer: Option<PeerMsg>,
 }
 
 impl ChatMessage {
@@ -93,6 +136,7 @@ impl ChatMessage {
         Self {
             role,
             blocks: vec![Block::Text(text.into())],
+            peer: None,
         }
     }
 
@@ -550,6 +594,7 @@ impl App {
                 let mut message = ChatMessage {
                     role: Role::Agent,
                     blocks: Vec::new(),
+                    peer: None,
                 };
                 edit(&mut message.blocks);
                 chat.push(message);
@@ -5239,6 +5284,7 @@ mod tests {
                 user: false,
                 system: false,
                 text: String::new(),
+                peer: None,
                 block: Some(Block::Tool {
                     id: "t1".into(),
                     name: "Bash".into(),

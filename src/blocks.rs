@@ -4,13 +4,13 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
 
 use crate::actions::{self, Action};
-use crate::app::{ChatMessage, Role};
+use crate::app::{ChatMessage, PeerKind, PeerMsg, Role};
 use crate::chat_polish;
 use crate::config::{ChatConfig, CodeFrames, Density, HeaderStyle, SystemLines, TurnSeparator};
 use crate::icons::{self, Icon};
@@ -1243,6 +1243,36 @@ impl Builder {
         }
     }
 
+    /// Inter-agent message (088): no user header and no user bar. A dim rule
+    /// on the left, a compact muted header (direction, names, badge) and the
+    /// body dimmed and indented.
+    fn peer_rows(&mut self, message: &ChatMessage) {
+        let rule_glyph = if icons::ascii_mode() { "| " } else { "│ " };
+        let rule = || Span::styled(rule_glyph, Style::new().fg(theme::PEER_RULE));
+        if let Some(peer) = &message.peer {
+            let (head, badge) = peer_header(peer);
+            let mut spans = vec![
+                rule(),
+                Span::styled(head, Style::new().fg(theme::PEER_MUTED)),
+            ];
+            if let Some((label, color)) = badge {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(
+                    format!("[{label}]"),
+                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                ));
+            }
+            self.lines.push(Line::from(spans));
+        }
+        let inner = self.width.saturating_sub(4).max(1);
+        for row in wrap_words(&message_text(message), inner) {
+            self.lines.push(Line::from(vec![
+                rule(),
+                Span::styled(format!("  {row}"), theme::dim()),
+            ]));
+        }
+    }
+
     fn header(&mut self, role: Role, agent: &str, style: HeaderStyle) {
         let (label, color) = crate::ui::role_style(role, agent);
         let label = match style {
@@ -1261,6 +1291,27 @@ impl Builder {
                 Style::new().fg(color).add_modifier(Modifier::BOLD),
             ),
         ]));
+    }
+}
+
+/// Header of an inter-agent message (088): its direction text and the badge
+/// (label and color) that marks the kind. A plain tell has no badge.
+fn peer_header(peer: &PeerMsg) -> (String, Option<(&'static str, Color)>) {
+    let route = |from: &str, to: &str| format!("{} {from} → {to}", icons::peer_glyph(false));
+    match peer.kind {
+        PeerKind::Tell => (route(&peer.from, &peer.to), None),
+        PeerKind::Ask => (
+            format!("{} de {}", icons::peer_glyph(true), peer.from),
+            Some(("ASK", theme::STATUS_IDLE)),
+        ),
+        PeerKind::Round => (
+            route(&peer.from, &peer.to),
+            Some(("RONDA", theme::PEER_ROUND)),
+        ),
+        PeerKind::Escalation => (
+            route(&peer.from, &peer.to),
+            Some(("ESCALATION", theme::STATUS_ERROR)),
+        ),
     }
 }
 
@@ -1284,7 +1335,8 @@ fn awaiting(messages: &[ChatMessage]) -> bool {
         return false;
     };
     match last.role {
-        Role::User => true,
+        // A peer message is the one the agent answers, like the user's (088).
+        Role::User | Role::Peer => true,
         _ => matches!(
             visible_blocks(last).last(),
             None | Some((
@@ -1321,7 +1373,7 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
         if system && cfg.system_lines == SystemLines::Hide {
             continue;
         }
-        let turn_start = any && message.role == Role::User;
+        let turn_start = any && matches!(message.role, Role::User | Role::Peer);
         let own_blank = turn_start && cfg.turn_separator == TurnSeparator::Line;
         if any && comfortable && !(system && prev_system) && !own_blank {
             b.blank();
@@ -1337,6 +1389,10 @@ pub fn layout(input: &LayoutInput) -> ChatLayout {
         prev_system = system;
         if system {
             b.system_rows(&message_text(message));
+            continue;
+        }
+        if message.role == Role::Peer {
+            b.peer_rows(message);
             continue;
         }
         b.header(message.role, input.agent, cfg.headers);
@@ -1586,6 +1642,7 @@ mod tests {
         ChatMessage {
             role: Role::Agent,
             blocks,
+            peer: None,
         }
     }
 
@@ -1608,6 +1665,106 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect()
+    }
+
+    fn peer_msg(kind: PeerKind, from: &str, to: &str, body: &str) -> ChatMessage {
+        ChatMessage {
+            role: Role::Peer,
+            blocks: vec![Block::Text(body.into())],
+            peer: Some(PeerMsg {
+                kind,
+                from: from.into(),
+                to: to.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn peer_rows_have_no_user_header_and_a_badge_per_kind() {
+        let msgs = [
+            peer_msg(PeerKind::Tell, "orquestador-1", "programador-2", "hola"),
+            peer_msg(PeerKind::Ask, "programador-1", "orquestador-1", "Rc o Arc?"),
+            peer_msg(PeerKind::Round, "ronda", "orquestador-1", "[RONDA] estado"),
+            peer_msg(
+                PeerKind::Escalation,
+                "orquestador-1",
+                "usuario",
+                "necesita tu respuesta",
+            ),
+        ];
+        let l = lay(&msgs, &BlockState::default(), 60);
+        let all: Vec<String> = (0..l.lines.len()).map(|r| row_text(&l, r)).collect();
+        assert!(
+            all.iter()
+                .all(|r| !r.contains("usuario") || r.contains("→ usuario")),
+            "{all:?}"
+        );
+        assert!(
+            all.iter().any(|r| r == "│ ⇄ orquestador-1 → programador-2"),
+            "{all:?}"
+        );
+        assert!(
+            all.iter().any(|r| r == "│ ⇠ de programador-1 [ASK]"),
+            "{all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|r| r.contains("[RONDA]") && r.contains("⇄ ronda")),
+            "{all:?}"
+        );
+        assert!(all.iter().any(|r| r.contains("[ESCALATION]")), "{all:?}");
+        let tell_row = all.iter().find(|r| r.contains("programador-2")).unwrap();
+        assert!(
+            !tell_row.contains('['),
+            "a plain tell has no badge: {tell_row}"
+        );
+        assert!(
+            all.iter().any(|r| r == "│   hola"),
+            "body indented: {all:?}"
+        );
+    }
+
+    #[test]
+    fn peer_rows_use_ascii_fallback_glyphs() {
+        let msgs = [peer_msg(
+            PeerKind::Ask,
+            "programador-1",
+            "orquestador-1",
+            "x",
+        )];
+        icons::with_ascii(true, || {
+            let l = lay(&msgs, &BlockState::default(), 60);
+            let all: Vec<String> = (0..l.lines.len()).map(|r| row_text(&l, r)).collect();
+            assert!(
+                all.iter().any(|r| r == "| <- de programador-1 [ASK]"),
+                "{all:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn peer_rows_stay_away_from_the_user_bar() {
+        let msgs = [
+            ChatMessage::new(Role::User, "humano"),
+            peer_msg(PeerKind::Tell, "orquestador-1", "programador-2", "hola"),
+        ];
+        let l = lay(&msgs, &BlockState::default(), 60);
+        let peer_header = l
+            .lines
+            .iter()
+            .find(|line| {
+                line.spans
+                    .iter()
+                    .any(|s| s.content.contains("programador-2"))
+            })
+            .unwrap();
+        assert!(
+            peer_header
+                .spans
+                .iter()
+                .all(|s| s.style.fg != Some(theme::ACCENT))
+        );
+        assert_eq!(peer_header.spans[0].style.fg, Some(theme::PEER_RULE));
     }
 
     const STITCH_ID: &str = "7b29f9118529466283748adc659fbfd4";
@@ -1653,6 +1810,7 @@ mod tests {
             ChatMessage {
                 role: Role::User,
                 blocks: vec![Block::Text("hola **negrita**".into())],
+                peer: None,
             },
         ];
         let l = lay(&msgs, &BlockState::default(), 20);

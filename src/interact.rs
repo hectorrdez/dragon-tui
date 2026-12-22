@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::adapter::{AgentAdapter, EventStream, TURN_BUSY};
 use crate::agent::event::AgentEvent;
-use crate::app::{ChatMessage, PAGE_LINES, Role as ChatRole};
+use crate::app::{ChatMessage, PAGE_LINES, PeerMsg, Role as ChatRole};
 use crate::blocks::{self, Block, BlockState, ChatLayout, HitTarget, LayoutInput, ThumbSlot};
 use crate::chat_filter;
 use crate::config::{AppConfig, ChatConfig, LaunchOverride};
@@ -164,6 +164,9 @@ pub struct ChatLine {
     pub system: bool,
     pub text: String,
     pub block: Option<Block>,
+    /// Set on inter-agent messages (088): `text` keeps the wire prefix, the
+    /// chat shows `PeerMsg::body`.
+    pub peer: Option<PeerMsg>,
 }
 
 impl UserLine for ChatLine {
@@ -510,6 +513,7 @@ impl Interact {
                 user: false,
                 system: true,
                 text: text.to_string(),
+                peer: None,
                 block: None,
             });
     }
@@ -617,21 +621,48 @@ impl Interact {
     /// Sends `text` to the adapter of `id` only. Typed by the user, so it shows in
     /// the chat; while the agent works it waits in the queue, marked "en cola".
     pub fn send(&mut self, id: &str, text: &str) -> Result<(), String> {
-        self.submit(id, text, false)
+        self.submit(id, text, false, None)
+    }
+
+    /// `send` of an inter-agent message (088): the chat shows it as a peer line
+    /// from `peer.from`, the adapter gets `text` with its routing prefix.
+    pub fn send_peer(&mut self, id: &str, text: &str, peer: PeerMsg) -> Result<(), String> {
+        self.submit(id, text, false, Some(peer))
+    }
+
+    /// Adds an inter-agent line to the transcript of `id` without sending it
+    /// (patrol rounds and escalation notices, 086/085).
+    pub(crate) fn peer_line(&mut self, id: &str, text: &str, peer: PeerMsg) {
+        self.chats
+            .entry(id.to_string())
+            .or_default()
+            .push(ChatLine {
+                user: false,
+                system: false,
+                text: text.to_string(),
+                block: None,
+                peer: Some(peer),
+            });
     }
 
     /// Sends `text` to `id` without adding it to the transcript. Always goes
     /// through the queue, whatever the queue mode: app feedback must not be lost.
     pub(crate) fn send_raw(&mut self, id: &str, text: &str) -> Result<(), String> {
-        self.submit(id, text, true)
+        self.submit(id, text, true, None)
     }
 
-    fn submit(&mut self, id: &str, text: &str, silent: bool) -> Result<(), String> {
+    fn submit(
+        &mut self,
+        id: &str,
+        text: &str,
+        silent: bool,
+        peer: Option<PeerMsg>,
+    ) -> Result<(), String> {
         if self.pool.get(id).is_none() {
             if self.orch.bound() == Some(id) {
                 self.orch.queue(text);
                 if !silent {
-                    self.push_user_line(id, text.to_string());
+                    self.push_user_line(id, text.to_string(), peer);
                 }
                 return Ok(());
             }
@@ -643,7 +674,7 @@ impl Interact {
         if !silent && self.chat_cfg.queue_mode == QueueMode::Direct {
             let handle = self.handle()?;
             handle.block_on(self.pool.send(id, text.to_string()))?;
-            self.push_user_line(id, text.to_string());
+            self.push_user_line(id, text.to_string(), peer);
             return Ok(());
         }
         let item = self
@@ -652,7 +683,7 @@ impl Interact {
             .push(text, silent)
             .map_err(|e| format!("{id}: {e}"))?;
         if !silent {
-            self.push_user_line(id, queue::marked(text));
+            self.push_user_line(id, queue::marked(text), peer);
         }
         match self.deliver_next(id) {
             Some((failed, err)) if failed == item => Err(err),
@@ -664,7 +695,7 @@ impl Interact {
         }
     }
 
-    fn push_user_line(&mut self, id: &str, text: String) {
+    fn push_user_line(&mut self, id: &str, text: String, peer: Option<PeerMsg>) {
         self.chats
             .entry(id.to_string())
             .or_default()
@@ -672,6 +703,7 @@ impl Interact {
                 user: true,
                 system: false,
                 text,
+                peer,
                 block: None,
             });
     }
@@ -685,6 +717,7 @@ impl Interact {
                 user: false,
                 system: true,
                 text: format!("no se pudo entregar un mensaje de la cola: {err}"),
+                peer: None,
                 block: None,
             });
     }
@@ -1045,6 +1078,7 @@ impl Interact {
                         user: false,
                         system: false,
                         text: text.clone(),
+                        peer: None,
                         block: None,
                     }),
                 },
@@ -1052,6 +1086,7 @@ impl Interact {
                     user: false,
                     system: false,
                     text: String::new(),
+                    peer: None,
                     block: Some(Block::Tool {
                         id: id.clone(),
                         name: name.clone(),
@@ -1093,6 +1128,7 @@ impl Interact {
                                 user: false,
                                 system: false,
                                 text: String::new(),
+                                peer: None,
                                 block: Some(blocks::usage_block(
                                     &model,
                                     *input_tokens,
@@ -1553,10 +1589,16 @@ pub(crate) fn session_chat_area(area: Rect, it: &Interact, id: &str) -> Rect {
 pub fn chat_messages(chat: &[ChatLine], hide_noise: bool) -> Vec<ChatMessage> {
     let mut out: Vec<ChatMessage> = Vec::new();
     for l in chat {
+        let mut peer = None;
         let (role, block) = if let Some(block) = &l.block {
             (ChatRole::Agent, block.clone())
         } else if l.system {
             (ChatRole::System, Block::Text(l.text.clone()))
+        } else if let Some(origin) = &l.peer {
+            // Inter-agent message (088): the routing prefix is not shown.
+            peer = Some(origin.clone());
+            let body = origin.body(&l.text);
+            (ChatRole::Peer, Block::Text(body.to_string()))
         } else if l.user {
             (ChatRole::User, Block::Text(l.text.clone()))
         } else {
@@ -1577,6 +1619,7 @@ pub fn chat_messages(chat: &[ChatLine], hide_noise: bool) -> Vec<ChatMessage> {
             _ => out.push(ChatMessage {
                 role,
                 blocks: vec![block],
+                peer,
             }),
         }
     }
@@ -2443,6 +2486,7 @@ mod tests {
                 user: false,
                 system: false,
                 text: text.into(),
+                peer: None,
                 block: None,
             });
         let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
@@ -2508,6 +2552,7 @@ mod tests {
                 user: false,
                 system: false,
                 text,
+                peer: None,
                 block: None,
             });
         let mut terminal = Terminal::new(TestBackend::new(60, 40)).unwrap();
@@ -2657,6 +2702,7 @@ mod tests {
                 user: false,
                 system: false,
                 text: String::new(),
+                peer: None,
                 block: Some(crate::blocks::Block::Tool {
                     id: "c1".into(),
                     name: "Bash".into(),
@@ -2692,6 +2738,7 @@ mod tests {
             user,
             system,
             text: text.into(),
+            peer: None,
             block: None,
         }
     }
@@ -2710,6 +2757,7 @@ mod tests {
             user: false,
             system: false,
             text: String::new(),
+            peer: None,
             block: Some(Block::Tool {
                 id: "t".into(),
                 name: "Bash".into(),
@@ -2733,6 +2781,54 @@ mod tests {
             msgs[2].blocks,
             vec![Block::Text("ERR mal".into())],
             "no '# '"
+        );
+    }
+
+    fn peer_line(kind: crate::app::PeerKind, from: &str, to: &str, wire: &str) -> ChatLine {
+        ChatLine {
+            user: true,
+            system: false,
+            text: wire.into(),
+            peer: Some(crate::app::PeerMsg {
+                kind,
+                from: from.into(),
+                to: to.into(),
+            }),
+            block: None,
+        }
+    }
+
+    #[test]
+    fn tell_and_ask_are_peer_messages_without_their_prefix() {
+        use crate::app::PeerKind;
+        let chat = vec![
+            peer_line(
+                PeerKind::Tell,
+                "orquestador-1",
+                "programador-2",
+                "[de orquestador-1] hola",
+            ),
+            peer_line(
+                PeerKind::Ask,
+                "programador-1",
+                "orquestador-1",
+                "[ASK de programador-1] Rc o Arc?",
+            ),
+            line(true, false, "[de programador-1] humano"),
+        ];
+        let msgs = chat_messages(&chat, false);
+        let roles: Vec<ChatRole> = msgs.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [ChatRole::Peer, ChatRole::Peer, ChatRole::User]);
+        assert_eq!(msgs[0].blocks, vec![Block::Text("hola".into())]);
+        assert_eq!(msgs[1].blocks, vec![Block::Text("Rc o Arc?".into())]);
+        assert_eq!(msgs[1].peer.as_ref().map(|p| p.kind), Some(PeerKind::Ask));
+        assert_eq!(
+            msgs[2].peer, None,
+            "a human line that starts with [de x] stays a user line"
+        );
+        assert_eq!(
+            msgs[2].blocks,
+            vec![Block::Text("[de programador-1] humano".into())]
         );
     }
 
@@ -2908,6 +3004,7 @@ mod tests {
             user: true,
             system: false,
             text: "otra".into(),
+            peer: None,
             block: None,
         });
         it.pump_with(vec![(id.clone(), usage(1, 1, None))]);
@@ -2922,6 +3019,7 @@ mod tests {
             user: true,
             system: false,
             text: "hola".into(),
+            peer: None,
             block: None,
         });
         let has = |it: &Interact| {

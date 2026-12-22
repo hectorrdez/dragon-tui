@@ -935,6 +935,7 @@ mod tests {
                 user: false,
                 system: false,
                 text: "hola desde tester".into(),
+                peer: None,
                 block: None,
             }],
         );

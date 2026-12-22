@@ -11,6 +11,7 @@ Screens (Stitch screen ids):
 - Enrage - chat con miniaturas de Stitch (+ fallback sin imagenes): `0d1a82fb657f4cef9bc22baaa959ee00`
 - Enrage - varias instancias por rol e interaccion: `ad2ca5d6bd234d6993fbc9534fb1fc39`
 - Enrage - fotograma de la animacion de transicion: `08dae96cdd5642c98a22d6ad424a756f`
+- Enrage - mensajes inter-agente (tell/ASK/RONDA/escalate, filas `Role::Peer`, feature 088): `55ee5e9afac34e39bdc6db889cbf1010`
 
 ## Palette (single source for theme.rs)
 | Role | Hex |
