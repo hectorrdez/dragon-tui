@@ -70,6 +70,7 @@ impl App {
     fn stop_session(&mut self, id: &str) {
         self.hub.close(id);
         self.closed.insert(id.to_string());
+        self.reset_queue_inflight(id);
         self.pickers.remove(id);
         self.streaming.remove(id);
         self.agents.clear_children(id);
@@ -110,6 +111,7 @@ impl App {
         let title = self.conversation_title(id);
         self.conversations.retain(|c| c.id != id);
         self.chats.remove(id);
+        self.queues.remove(id);
         self.agents.remove_agent(id);
         self.details.remove(id);
         if self.open_detail.as_deref() == Some(id) {
@@ -185,7 +187,8 @@ impl App {
             meta.model.clone()
         };
         let info =
-            crate::panels::agents::AgentInfo::new(&meta.id, &meta.title, &model, Status::Idle);
+            crate::panels::agents::AgentInfo::new(&meta.id, &meta.title, &model, Status::Idle)
+                .with_agent(&meta.agent);
         self.details.insert(
             info.id.clone(),
             crate::panels::detail::AgentDetail::new(&info),
@@ -207,6 +210,7 @@ impl App {
                 match action {
                     ConfirmAction::DeleteConversation(id) => self.delete_conversation(&id),
                     ConfirmAction::DeleteAgent(id) => self.delete_agent(&id),
+                    ConfirmAction::ClearQueue(id) => self.clear_queue_confirmed(&id),
                 }
             }
         }
@@ -655,12 +659,28 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 20)).unwrap();
         terminal
-            .draw(|f| crate::panels::agents::render(f, f.area(), &app.agents, true))
+            .draw(|f| {
+                crate::panels::agents::render(
+                    f,
+                    f.area(),
+                    &app.agents,
+                    true,
+                    &crate::usage::no_usage,
+                )
+            })
             .unwrap();
         let mut text = |ascii| {
             crate::icons::with_ascii(ascii, || {
                 terminal
-                    .draw(|f| crate::panels::agents::render(f, f.area(), &app.agents, true))
+                    .draw(|f| {
+                        crate::panels::agents::render(
+                            f,
+                            f.area(),
+                            &app.agents,
+                            true,
+                            &crate::usage::no_usage,
+                        )
+                    })
                     .unwrap();
                 terminal
                     .backend()

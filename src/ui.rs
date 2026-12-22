@@ -2,13 +2,15 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph};
 
-use crate::app::{App, Focus, Role};
+use crate::app::{App, Focus, MenuField, Role};
 use crate::art::ArtSize;
 use crate::enrage::{self, MODE_NAME};
 use crate::icons::{self, Icon};
+use crate::input_box;
 use crate::interact;
+use crate::orchestrator;
 use crate::panels::{agents, detail};
 use crate::settings;
 use crate::theme;
@@ -27,9 +29,6 @@ const AGENT_KEY_HINTS: &str =
     "Tab foco   Enter detalle   x cerrar   D eliminar   Ctrl+N nueva   q salir";
 const DETAIL_KEY_HINTS: &str = "Esc volver   Enter expandir";
 
-/// The input box grows with its content up to this many text lines.
-const INPUT_MAX_LINES: usize = 5;
-
 /// Shown in the chat panel while there are no conversations.
 pub const WELCOME_HINT: &str = "Pulsa Ctrl+N para crear una nueva conversación";
 const EMPTY_CONVERSATIONS: &str = "Sin conversaciones";
@@ -40,6 +39,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     frame.render_widget(Block::new().style(Style::new().bg(theme::CANVAS_BG)), area);
 
     let ([left, center, right], status_bar) = layout(area);
+    let columns = [left, center, right];
+    // Usage bar per agent kind (feature 080); each view draws its own agents' bars.
+    let usage = |kind: &str| app.usage_for(kind);
     // Settings and the agent detail view take the whole main area (all three columns).
     let main = Rect::new(left.x, left.y, right.right() - left.x, left.height);
 
@@ -47,27 +49,53 @@ pub fn draw(frame: &mut Frame, app: &App) {
         settings::render(frame, main, settings);
         settings::KEY_HINTS.to_string()
     } else if let Some(agent) = app.open_detail_view() {
-        detail::render(frame, main, agent);
+        detail::render(frame, main, agent, app.usage_for(&agent.agent).as_ref());
         DETAIL_KEY_HINTS.to_string()
     } else if let Some(enrage) = app.enrage.as_ref().filter(|_| app.enrage_active) {
         let selected = enrage.selected_instance_id();
-        let (view, session) = interact::split_main(main, selected.is_some());
-        enrage::render(frame, view, enrage);
-        if let (Some(id), Some(area)) = (&selected, session) {
-            interact::render_session(frame, area, &app.interact, id);
-        }
+        let orch_id = app.interact.orchestrator_id();
+        enrage::render(frame, main, enrage, &app.interact, &usage);
+        let [_, _, orch_area, _] = enrage::areas(main);
+        let orch_focused = !enrage.viewer_focus && selected.is_some() && selected == orch_id
+            || app.interact.bound_orchestrator()
+                && app.interact.typing_target() == orch_id.as_deref();
+        orchestrator::render_panel(
+            frame,
+            orch_area,
+            &app.interact,
+            orch_focused,
+            enrage.dir(),
+            &usage,
+        );
+        let thumbs = app.interact.thumb_draws.take();
+        render_thumbs(frame, app, &thumbs);
         if let Some(prompt) = &app.interact.prompt {
             interact::render_prompt(frame, area, prompt);
         }
+        if let Some(view) = app.menu_view(MenuField::Interact)
+            && let Some(anchor) = app.enrage_menu_anchor(columns)
+        {
+            crate::skills::render(frame, anchor, &view);
+        }
         if selected.is_some() || app.interact.captures_input() {
             interact::key_hints(&app.interact, selected.is_some())
+        } else if enrage.viewer.prompting() {
+            " Enter abrir   Esc cancelar".to_string()
+        } else if enrage.viewer_focus {
+            crate::enrage_viewer::KEY_HINTS.to_string()
         } else {
             enrage::key_hints()
         }
     } else {
         render_conversations(frame, left, app, app.focus == Focus::Conversations);
         render_chat(frame, center, app, app.focus == Focus::Chat);
-        agents::render(frame, right, &app.agents, app.focus == Focus::Agents);
+        agents::render(
+            frame,
+            right,
+            &app.agents,
+            app.focus == Focus::Agents,
+            &usage,
+        );
         let base = match app.focus {
             Focus::Conversations => CONVERSATION_KEY_HINTS,
             Focus::Agents => AGENT_KEY_HINTS,
@@ -82,7 +110,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let hints = if app.confirm.is_some() {
         crate::confirm::KEY_HINTS.to_string()
     } else {
-        hints
+        queue_hints(app, hints)
     };
     render_status_bar(
         frame,
@@ -126,6 +154,30 @@ pub fn layout(screen: Rect) -> ([Rect; 3], Rect) {
     ])
     .areas(main);
     (columns, status_bar)
+}
+
+/// Adds the queue to the hints while a chat input is in use (feature 072):
+/// "N en cola" and the keys, or the panel's own keys while it has the focus.
+fn queue_hints(app: &App, hints: String) -> String {
+    let in_chat = if app.enrage_active {
+        app.interact.typing && app.interact.prompt.is_none()
+    } else {
+        app.focus == Focus::Chat
+    };
+    let count = app.queued_count();
+    if !in_chat || count == 0 {
+        return hints;
+    }
+    if app.queue_panel_focused() {
+        return format!("{count} en cola  {}", crate::queue_panel::KEY_HINTS);
+    }
+    let manual = app.interact.chat_cfg.queue_send == crate::queue::QueueSend::Manual;
+    let next = if manual {
+        "   Alt+N enviar siguiente"
+    } else {
+        ""
+    };
+    format!("{hints}   {count} en cola   Alt+Q gestionar{next}   Esc recuperar ultimo")
 }
 
 /// Key-hint chips on the left (a notice, if any, comes first), app info on the right.
@@ -294,23 +346,95 @@ fn chat_title(app: &App, focused: bool) -> Line<'static> {
     }
 }
 
+/// Messages area and input box (border included) of the chat column `area`.
+/// Shared by `render_chat` and the mouse hit test (feature 050).
+pub fn chat_split(app: &App, area: Rect) -> [Rect; 2] {
+    let [messages, _, input] = chat_parts(app, area);
+    [messages, input]
+}
+
+/// Queue panel of the chat column `area` (empty when hidden, feature 072).
+pub fn chat_queue(app: &App, area: Rect) -> Rect {
+    chat_parts(app, area)[1]
+}
+
+/// Messages, queue panel and input of the chat column `area`.
+fn chat_parts(app: &App, area: Rect) -> [Rect; 3] {
+    let inner = theme::panel_block(Line::default(), false).inner(area);
+    // The input frame takes 2 columns, so its text is narrower.
+    let cfg = &app.interact.chat_cfg;
+    let input_rows = app.input.rows(input_box::text_width(inner.width)).len();
+    let avail = input_box::queue_room(inner, cfg, input_rows);
+    input_box::split(inner, cfg, input_rows, app.queue_rows(avail))
+}
+
+/// Text box of the chat input inside the chat column `area`.
+pub fn chat_input_text(app: &App, area: Rect) -> Rect {
+    let [_, input] = chat_split(app, area);
+    input_box::text_area(&app.interact.chat_cfg, input)
+}
+
+/// Text of the narrator control on the chat title row (feature 084).
+fn narrator_label(state: crate::config::Narrator) -> String {
+    format!(" narrador {} ", state.label())
+}
+
+/// Spot of the narrator control on the top border of the chat `area`, left of
+/// the corner. `None` when the label does not fit.
+fn narrator_rect(area: Rect, label: &str) -> Option<Rect> {
+    let width = u16::try_from(label.chars().count()).ok()?;
+    if area.width < width + 4 {
+        return None;
+    }
+    Some(Rect::new(area.right() - 2 - width, area.y, width, 1))
+}
+
+/// Narrator control of a Claude Code conversation, drawn on the chat title row
+/// and kept as a click target (feature 084). Hidden for other agents.
+fn render_narrator_control(frame: &mut Frame, area: Rect, app: &App) {
+    let shown = app
+        .active_agent()
+        .is_some_and(crate::config::narrator_applies);
+    let label = narrator_label(app.narrator);
+    let rect = shown.then(|| narrator_rect(area, &label)).flatten();
+    app.narrator_button.set(rect);
+    if let Some(rect) = rect {
+        let style = match app.narrator {
+            crate::config::Narrator::On => Style::new().fg(theme::ACCENT),
+            _ => theme::dim(),
+        };
+        frame.render_widget(Paragraph::new(Line::styled(label, style)), rect);
+    }
+}
+
 fn render_chat(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     let block = theme::panel_block(chat_title(app, focused), focused);
-    let inner = block.inner(area);
     frame.render_widget(block, area);
+    render_narrator_control(frame, area, app);
 
-    // The input box has borders, so its text is 2 columns narrower.
-    let input_rows = wrapped_rows(&app.input, inner.width.saturating_sub(2) as usize);
-    let input_lines = input_rows.clamp(1, INPUT_MAX_LINES) as u16;
-    let [messages_area, input_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(input_lines + 2)]).areas(inner);
+    let [messages_area, queue_area, input_area] = chat_parts(app, area);
+    if queue_area.height > 0
+        && let Some(id) = app.active.as_deref()
+    {
+        let ui = crate::queue_panel::QueueUi::default();
+        crate::queue_panel::render(
+            frame,
+            queue_area,
+            &app.queue_view(id),
+            app.queue_uis.get(id).unwrap_or(&ui),
+            app.interact.chat_cfg.queue_send,
+        );
+    }
 
     if show_welcome(app) {
         render_welcome(frame, messages_area, app);
     } else {
         render_messages(frame, messages_area, app);
     }
-    render_input(frame, input_area, app, focused, input_rows);
+    render_input(frame, input_area, app, focused);
+    if let Some(view) = app.menu_view(MenuField::Chat) {
+        crate::skills::render(frame, input_area, &view);
+    }
 }
 
 /// Lines of the welcome card's text. `tour` includes the F2 and Tab hints;
@@ -415,6 +539,9 @@ pub(crate) fn role_style(role: Role, agent: &str) -> (String, Color) {
             format!("{} {agent}", icons::g(icons::agent_icon(agent))),
             theme::STATUS_RUNNING,
         ),
+        Role::System => (icons::g(Icon::Dot).to_string(), theme::TEXT_SECONDARY),
+        // Peer rows draw their own compact header (blocks::Builder::peer_rows).
+        Role::Peer => (String::new(), theme::TEXT_SECONDARY),
     }
 }
 
@@ -422,13 +549,11 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
     app.chat_view.set((area.width, area.height));
     let layout = app.chat_layout(area.width as usize);
 
-    // Offset from the bottom, clamped so the oldest message can still be reached
-    // but scrolling past it does nothing.
-    let rows = layout.lines.len();
+    // Same scroll math as the Enrage chats (feature 067): offset from the
+    // bottom, clamped so the oldest message can still be reached.
     let visible = area.height as usize;
-    let max_scroll = rows.saturating_sub(visible);
-    let from_bottom = (app.scroll as usize).min(max_scroll);
-    let top = max_scroll - from_bottom;
+    let from_bottom = (app.scroll as usize).min(layout.lines.len().saturating_sub(visible));
+    let top = interact::chat_top(layout.lines.len(), visible, from_bottom);
 
     let mut hits = app.chat_hits.borrow_mut();
     for hit in &layout.hits {
@@ -448,81 +573,35 @@ fn render_messages(frame: &mut Frame, area: Rect, app: &App) {
     }
     drop(hits);
 
-    frame.render_widget(
-        Paragraph::new(layout.lines).scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
-        area,
-    );
+    let thumbs = interact::thumb_rects(&layout.thumbs, area, top);
+    interact::render_chat(frame, area, layout.lines, from_bottom);
+    render_thumbs(frame, app, &thumbs);
+    interact::render_jump_button(frame, area, from_bottom);
+    app.jump_button
+        .set(interact::jump_button_rect(area, from_bottom));
 }
 
-fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool, rows: usize) {
-    let block = Block::bordered()
-        .title(Line::from(vec![
-            Span::styled(
-                format!(" {} ", icons::g(Icon::Prompt)),
-                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("Mensaje ", theme::dim()),
-        ]))
-        .border_style(Style::new().fg(theme::border_color(focused)))
-        .style(Style::new().bg(theme::PANEL_BG).fg(theme::TEXT));
-
-    let lines: Vec<Line> = if app.input.is_empty() {
-        vec![Line::styled(
-            "Escribe una instrucción para el agente...",
-            theme::dim(),
-        )]
-    } else {
-        app.input
-            .split('\n')
-            .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
-            .collect()
-    };
-
-    // When the text is taller than the box, keep the last rows (where typing happens) visible.
-    let visible = area.height.saturating_sub(2) as usize;
-    let top = u16::try_from(rows.saturating_sub(visible)).unwrap_or(u16::MAX);
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((top, 0))
-            .block(block),
-        area,
-    );
-}
-
-/// Estimated number of rows `text` occupies when word-wrapped to `width` columns.
-/// Mirrors ratatui's greedy word wrap, counting chars rather than display width.
-pub fn wrapped_rows(text: &str, width: usize) -> usize {
-    if width == 0 {
-        return 1;
-    }
-    let mut rows = 0;
-    for segment in text.split('\n') {
-        let mut segment_rows = 1;
-        let mut col = 0usize;
-        for word in segment.split_whitespace() {
-            let len = word.chars().count();
-            let needed = if col == 0 { len } else { col + 1 + len };
-            if needed <= width {
-                col = needed;
-                continue;
-            }
-            if col != 0 {
-                segment_rows += 1;
-            }
-            if len <= width {
-                col = len;
-            } else {
-                // Word longer than a row: it is hard-broken across several rows.
-                let extra = (len - 1) / width;
-                segment_rows += extra;
-                col = len - extra * width;
-            }
+/// Draws the Stitch thumbnails that fit entirely in the viewport. Loading is
+/// requested here (once per reference) and runs off the UI thread.
+fn render_thumbs(frame: &mut Frame, app: &App, thumbs: &[(Rect, crate::stitch::StitchRef)]) {
+    let mut cache = app.thumbs.borrow_mut();
+    for (rect, reference) in thumbs {
+        cache.request(reference, app.thumb_source.clone());
+        if let Some(thumb) = cache.get_mut(reference) {
+            crate::stitch::render_thumbnail(frame, *rect, thumb, &app.image_support);
         }
-        rows += segment_rows;
     }
-    rows
+}
+
+fn render_input(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
+    input_box::render(
+        frame,
+        area,
+        &app.interact.chat_cfg,
+        Some(&app.input),
+        "Escribe una instrucción para el agente...",
+        focused,
+    );
 }
 
 #[cfg(test)]
@@ -596,6 +675,43 @@ mod tests {
         assert!(text.contains("Listo: 2 tests nuevos en verde."));
     }
 
+    struct NoImages;
+    impl crate::stitch::ImageSource for NoImages {
+        fn fetch(&self, _: &crate::stitch::StitchRef) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[test]
+    fn stitch_ref_shows_link_and_placeholder_then_failure_fallback() {
+        let id = "7b29f9118529466283748adc659fbfd4";
+        let mut app = App::seeded();
+        app.thumb_source = std::sync::Arc::new(NoImages);
+        app.messages = vec![crate::app::ChatMessage::new(
+            Role::Agent,
+            format!("diseno https://stitch.withgoogle.com/screens/{id}"),
+        )];
+        let text = buffer_text(&render(&app));
+        assert!(text.contains("Pantalla de Stitch"));
+        assert!(text.contains("Cargando"));
+        for _ in 0..200 {
+            if app.thumbs.borrow_mut().poll() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let text = buffer_text(&render(&app));
+        assert!(text.contains("Miniatura no disponible"));
+    }
+
+    #[test]
+    fn message_without_stitch_ref_draws_no_thumbnail() {
+        let app = App::seeded();
+        let text = buffer_text(&render(&app));
+        assert!(!text.contains("Cargando"));
+        assert!(!text.contains("Stitch"));
+    }
+
     #[test]
     fn focused_panel_has_accent_border_by_default() {
         let buffer = render(&App::new());
@@ -637,7 +753,7 @@ mod tests {
     #[test]
     fn typed_input_renders_in_input_box() {
         let mut app = App::new();
-        app.input = "uno\ndos".into();
+        app.input.set("uno\ndos");
         let text = buffer_text(&render(&app));
         assert!(text.contains("uno"));
         assert!(text.contains("dos"));
@@ -654,15 +770,6 @@ mod tests {
             last > first,
             "expected wrapping across rows, got {first} and {last}"
         );
-    }
-
-    #[test]
-    fn wrapped_rows_counts_word_wrap() {
-        assert_eq!(wrapped_rows("alfa bravo", 10), 1);
-        assert_eq!(wrapped_rows("alfa bravo", 5), 2);
-        assert_eq!(wrapped_rows("abcdefghij", 4), 3);
-        assert_eq!(wrapped_rows("", 10), 1);
-        assert_eq!(wrapped_rows("a\nb", 10), 2);
     }
 
     #[test]
@@ -933,13 +1040,16 @@ mod tests {
                     label: "5h".into(),
                     percent: 40.0,
                     resets_in: Some(std::time::Duration::from_secs(7800)),
+                    cap_percent: None,
                 },
                 UsageWindow {
                     label: "7d".into(),
                     percent: 85.0,
                     resets_in: Some(std::time::Duration::from_secs(13 * 3600)),
+                    cap_percent: None,
                 },
             ],
+            ..Default::default()
         };
         let mut app = App::new();
         app.usage_claude = UsageMonitor::fixed(Some(snap.clone()));
@@ -954,6 +1064,18 @@ mod tests {
         (0..WIDTH)
             .map(|x| buffer[(x, HEIGHT - 1)].symbol())
             .collect()
+    }
+
+    #[test]
+    fn narrator_control_sits_on_the_top_border_and_hides_when_narrow() {
+        use crate::config::Narrator;
+        let label = narrator_label(Narrator::Off);
+        assert_eq!(label, " narrador apagado ");
+        let area = Rect::new(0, 3, 60, 20);
+        let rect = narrator_rect(area, &label).expect("fits");
+        assert_eq!(rect.y, area.y, "title row");
+        assert_eq!(rect.right(), area.right() - 2, "left of the corner");
+        assert_eq!(narrator_rect(Rect::new(0, 0, 10, 5), &label), None);
     }
 
     #[test]
@@ -972,6 +1094,22 @@ mod tests {
     }
 
     #[test]
+    fn usage_bar_shows_old_data_marked_and_gemini_without_data_has_no_bar() {
+        let mut app = usage_app("claude-code");
+        let mut old = app.usage_claude.snapshot().unwrap();
+        old.stale = true;
+        app.usage_claude = crate::usage::UsageMonitor::fixed(Some(old.clone()));
+        let row = last_row(&app);
+        assert!(row.contains("85%") && row.contains("(viejo)"), "{row:?}");
+        // Gemini is a subscription agent; it has a bar only if its monitor has data.
+        let mut app = usage_app("gemini");
+        assert!(!last_row(&app).contains('%'));
+        app.usage_gemini = crate::usage::UsageMonitor::fixed(Some(old));
+        let row = last_row(&app);
+        assert!(row.contains("85%") && row.contains("(viejo)"), "{row:?}");
+    }
+
+    #[test]
     fn usage_bar_hidden_without_data_or_active_conversation() {
         let mut app = usage_app("claude-code");
         app.usage_claude = crate::usage::UsageMonitor::fixed(None);
@@ -979,5 +1117,21 @@ mod tests {
         let mut app = usage_app("claude-code");
         app.active = None;
         assert!(!last_row(&app).contains("85%"));
+    }
+
+    #[test]
+    fn chat_input_follows_style_and_maximum_from_the_config() {
+        let mut app = App::seeded();
+        let (columns, _) = layout(Rect::new(0, 0, WIDTH, HEIGHT));
+        let height = |app: &App| chat_split(app, columns[1])[1].height;
+        assert_eq!(height(&app), 3);
+        app.input.set("a\nb\nc\nd\ne\nf\ng\nh");
+        assert_eq!(height(&app), 7, "default 5 rows plus border");
+        app.interact.chat_cfg.input_max_lines = 8;
+        assert_eq!(height(&app), 10);
+        app.interact.chat_cfg.input_style = crate::config::InputStyle::Line;
+        assert_eq!(height(&app), 1);
+        let text = buffer_text(&render(&app));
+        assert!(!text.contains("Mensaje"), "line style has no titled box");
     }
 }

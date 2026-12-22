@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -14,6 +14,7 @@ use ratatui::widgets::{Clear, Paragraph};
 use crate::icons::{self, Icon};
 use crate::models::{self, ModelCache, ModelList};
 use crate::session::store::SessionMeta;
+use crate::text_input::is_text_key;
 use crate::theme;
 
 /// Title used when the user leaves the title field empty.
@@ -28,7 +29,7 @@ const MODEL_WINDOW: usize = 5;
 const OTRO_LABEL: &str = "Otro…";
 
 /// Agents that can host a conversation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentKind {
     Strata,
     ClaudeCode,
@@ -234,11 +235,17 @@ impl NewConversationDialog {
         }
     }
 
+    /// Pasted text goes to the focused text field, on one line (feature 070).
+    /// True when the paste was truncated.
+    pub fn paste(&mut self, text: &str) -> bool {
+        match self.text_mut() {
+            Some(buf) => crate::text_input::paste_line(buf, text),
+            None => false,
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
         self.sync_models();
-        let ctrl_or_alt = key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => return DialogResult::Cancel,
             KeyCode::Tab => self.field = self.field.next(),
@@ -263,7 +270,7 @@ impl NewConversationDialog {
                     text.pop();
                 }
             }
-            KeyCode::Char(c) if !ctrl_or_alt => {
+            KeyCode::Char(c) if is_text_key(&key).is_some() => {
                 if let Some(text) = self.text_mut() {
                     text.push(c);
                 }
@@ -449,6 +456,7 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &NewConversationDialog) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -831,5 +839,23 @@ mod tests {
             let expected = format!("{} {}", kind.icon().unicode(), kind.label());
             assert!(text.contains(&expected), "missing {expected}");
         }
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn paste_into_title_stays_on_one_line() {
+        let mut dialog = NewConversationDialog::new();
+        dialog.field = Field::Title;
+        assert!(!dialog.paste("proyecto\r\nnuevo"));
+        assert_eq!(dialog.title, "proyecto nuevo");
+        // Paste never confirms: the dialog is still pending.
+        assert!(matches!(
+            dialog.handle_key(KeyEvent::from(KeyCode::Char('x'))),
+            DialogResult::Pending
+        ));
     }
 }

@@ -5,6 +5,10 @@ use futures::stream::Stream;
 
 use super::event::AgentEvent;
 
+/// Error text of `send` while the previous turn is still alive. The interaction
+/// layer queues the message and retries instead of surfacing it.
+pub const TURN_BUSY: &str = "previous turn still running; call stop() first";
+
 pub type EventStream = Pin<Box<dyn Stream<Item = AgentEvent> + Send>>;
 
 #[async_trait]
@@ -14,16 +18,19 @@ pub trait AgentAdapter: Send {
     async fn stop(&mut self) -> Result<(), String>;
 }
 
+#[cfg(test)]
 pub struct FakeAdapter {
     events: Vec<AgentEvent>,
 }
 
+#[cfg(test)]
 impl FakeAdapter {
     pub fn new(events: Vec<AgentEvent>) -> Self {
         Self { events }
     }
 }
 
+#[cfg(test)]
 #[async_trait]
 impl AgentAdapter for FakeAdapter {
     async fn start(&mut self) -> Result<EventStream, String> {
@@ -62,6 +69,9 @@ mod tests {
             AgentEvent::Usage {
                 input_tokens: 3,
                 output_tokens: 4,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             },
             AgentEvent::SubagentSpawn {
                 id: "s1".into(),

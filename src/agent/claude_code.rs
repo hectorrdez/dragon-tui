@@ -1,20 +1,55 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
-use super::adapter::{AgentAdapter, EventStream};
+use super::adapter::{AgentAdapter, EventStream, TURN_BUSY};
 use super::event::{AgentEvent, questions_from_args};
-use crate::config::PermissionMode;
+use crate::config::{AppConfig, Narrator, PermissionMode};
 
 const CLAUDE_BIN: &str = "claude";
+/// Claude Code plugin that narrates by voice (feature 084). Its name is the
+/// key of `enabledPlugins` in Claude's settings.
+pub const NARRATOR_PLUGIN: &str = "narrator@better-claude";
+
+/// `--settings` JSON that forces the narrator plugin on or off. `None` = Auto,
+/// which adds nothing so Claude's own settings decide.
+pub fn narrator_settings(state: Narrator) -> Option<Value> {
+    let on = match state {
+        Narrator::Auto => return None,
+        Narrator::On => true,
+        Narrator::Off => false,
+    };
+    Some(json!({ "enabledPlugins": { (NARRATOR_PLUGIN): on } }))
+}
+
+/// Flags that set the narrator for one launch: `--settings <file>` written
+/// into `dir` (a file, not inline JSON: quotes do not survive `.cmd` shims on
+/// Windows). Empty for Auto. The file is replaced atomically each time.
+pub fn narrator_args(dir: &Path, state: Narrator) -> io::Result<Vec<String>> {
+    let Some(json) = narrator_settings(state) else {
+        return Ok(Vec::new());
+    };
+    let name = if state == Narrator::On { "on" } else { "off" };
+    let path = dir.join(format!("claude-narrator-{name}.json"));
+    let tmp = path.with_extension("json.tmp");
+    fs::create_dir_all(dir)?;
+    fs::write(&tmp, json.to_string())?;
+    fs::rename(&tmp, &path)?;
+    Ok(vec![
+        "--settings".to_string(),
+        path.to_string_lossy().into_owned(),
+    ])
+}
 
 /// Drives the Claude Code CLI in headless mode (`claude -p --output-format stream-json`).
 ///
@@ -29,6 +64,8 @@ pub struct ClaudeCodeAdapter {
     tx: Option<mpsc::UnboundedSender<AgentEvent>>,
     child: Option<Child>,
     extra_args: Vec<String>,
+    /// Directory of `config.json`; read every turn for the narrator (feature 084).
+    config_dir: Option<PathBuf>,
 }
 
 /// Permission flags of `mode` (`claude --help`). `None` = unsupported.
@@ -63,6 +100,22 @@ pub fn turn_args(
     args
 }
 
+/// Flags that keep a launch free of the user's own hooks, MCP servers and
+/// skills (feature 045): no settings source (hooks live there), only MCP
+/// servers named by `--mcp-config` (none), no slash commands/skills. `--bare`
+/// is NOT used: it also drops OAuth/keychain login. The `=` form keeps the
+/// empty value alive through `.cmd` shims. Verified with `--resume` on the
+/// installed CLI. Additive: callers put them before the user's extra args.
+pub fn isolation_args() -> Vec<String> {
+    [
+        "--setting-sources=",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+    ]
+    .map(str::to_string)
+    .to_vec()
+}
+
 impl ClaudeCodeAdapter {
     pub fn new(cwd: Option<PathBuf>, session_id: Option<String>) -> Self {
         Self {
@@ -73,6 +126,7 @@ impl ClaudeCodeAdapter {
             tx: None,
             child: None,
             extra_args: Vec::new(),
+            config_dir: None,
         }
     }
 
@@ -80,6 +134,23 @@ impl ClaudeCodeAdapter {
     pub fn with_extra_args(mut self, extra: Vec<String>) -> Self {
         self.extra_args = extra;
         self
+    }
+
+    /// Where `config.json` lives. The narrator setting is read on every turn,
+    /// so a change applies to the live session as well as to new ones.
+    pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
+        self.config_dir = Some(dir);
+        self
+    }
+
+    /// Narrator flags of this turn (empty without a config dir or in Auto).
+    fn narrator_flags(&self) -> Result<Vec<String>, String> {
+        let Some(dir) = &self.config_dir else {
+            return Ok(Vec::new());
+        };
+        let state = AppConfig::load(dir).0.narrator;
+        narrator_args(dir, state)
+            .map_err(|e| format!("no se pudo escribir el ajuste del narrador: {e}"))
     }
 
     /// Uses a specific executable (e.g. a resolved `claude.cmd` shim).
@@ -124,17 +195,14 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 .map_err(|e| format!("failed to poll claude: {e}"))?
                 .is_none();
             if still_running {
-                return Err("previous turn still running; call stop() first".to_string());
+                return Err(TURN_BUSY.to_string());
             }
         }
 
         let session = self.session_id();
-        let args = turn_args(
-            &message,
-            session.as_deref(),
-            self.model.as_deref(),
-            &self.extra_args,
-        );
+        let mut extra = self.narrator_flags()?;
+        extra.extend(self.extra_args.iter().cloned());
+        let args = turn_args(&message, session.as_deref(), self.model.as_deref(), &extra);
         let mut cmd = Command::new(&self.program);
         cmd.args(args);
         if let Some(cwd) = &self.cwd {
@@ -194,9 +262,11 @@ impl AgentAdapter for ClaudeCodeAdapter {
 ///   content block, each line carrying the same usage. Usage is tracked per message id
 ///   as the largest value seen, and only the growth is emitted: repeats add nothing,
 ///   and a later larger value (streaming output tokens) adds just the difference.
-/// - The final `result` line carries the turn total. It is used only when no assistant
-///   line reported usage, so it never double counts the per-message values.
-/// - Input tokens include cache creation and cache read tokens.
+/// - The final `result` line carries the turn total. Its tokens are used only when no
+///   assistant line reported usage, so they never double count the per-message values.
+///   Its `total_cost_usd` is always reported (a usage event without tokens when needed).
+/// - Input tokens are the real input only. Cache read and cache creation tokens are
+///   reported in their own fields.
 #[derive(Default)]
 pub struct StreamMapper {
     /// Largest usage seen so far, per assistant `message.id`.
@@ -239,6 +309,11 @@ impl StreamMapper {
                 events
             }
             Some("result") => self.result_usage(&value),
+            // Plan limits of the account; feeds the usage bar even for isolated sessions.
+            Some("rate_limit_event") => {
+                crate::usage::record_claude_rate_limit(&value);
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -249,27 +324,27 @@ impl StreamMapper {
         let totals = usage_totals(message.get("usage"))?;
         self.saw_message_usage = true;
         let Some(id) = str_field(message, "id") else {
-            return Some(usage_event(totals));
+            return Some(usage_event(totals, None));
         };
         let seen = self.per_message.entry(id.to_string()).or_default();
-        let delta = Totals {
-            input: totals.input.saturating_sub(seen.input),
-            output: totals.output.saturating_sub(seen.output),
-        };
-        seen.input = seen.input.max(totals.input);
-        seen.output = seen.output.max(totals.output);
-        (delta != Totals::default()).then(|| usage_event(delta))
+        let delta = totals.growth_since(*seen);
+        *seen = seen.max_with(totals);
+        (delta != Totals::default()).then(|| usage_event(delta, None))
     }
 
-    /// The turn total, used only when no assistant message carried usage.
+    /// The turn total: tokens only when no assistant message carried usage, and the
+    /// cost whenever the result reports one.
     fn result_usage(&self, value: &Value) -> Vec<AgentEvent> {
-        if self.saw_message_usage {
+        let cost = value.get("total_cost_usd").and_then(Value::as_f64);
+        let tokens = if self.saw_message_usage {
+            None
+        } else {
+            usage_totals(value.get("usage"))
+        };
+        if tokens.is_none() && cost.is_none() {
             return Vec::new();
         }
-        usage_totals(value.get("usage"))
-            .map(usage_event)
-            .into_iter()
-            .collect()
+        vec![usage_event(tokens.unwrap_or_default(), cost)]
     }
 }
 
@@ -298,7 +373,10 @@ fn map_assistant(value: &Value) -> Vec<AgentEvent> {
                 }
             }
             Some("thinking") => {
-                if let Some(thinking) = str_field(block, "thinking") {
+                // Redacted reasoning arrives as an empty `thinking` plus a signature.
+                if let Some(thinking) =
+                    str_field(block, "thinking").filter(|text| !text.trim().is_empty())
+                {
                     events.push(AgentEvent::Thinking(thinking.to_string()));
                 }
             }
@@ -361,27 +439,54 @@ fn map_user(value: &Value) -> Vec<AgentEvent> {
 struct Totals {
     input: u64,
     output: u64,
+    cache_read: u64,
+    cache_creation: u64,
 }
 
-/// Reads a `usage` object. Cache creation and cache read tokens count as input.
+impl Totals {
+    /// Field-wise largest of the two.
+    fn max_with(self, other: Totals) -> Totals {
+        Totals {
+            input: self.input.max(other.input),
+            output: self.output.max(other.output),
+            cache_read: self.cache_read.max(other.cache_read),
+            cache_creation: self.cache_creation.max(other.cache_creation),
+        }
+    }
+
+    /// Field-wise growth of `self` over `seen`, never negative.
+    fn growth_since(self, seen: Totals) -> Totals {
+        Totals {
+            input: self.input.saturating_sub(seen.input),
+            output: self.output.saturating_sub(seen.output),
+            cache_read: self.cache_read.saturating_sub(seen.cache_read),
+            cache_creation: self.cache_creation.saturating_sub(seen.cache_creation),
+        }
+    }
+}
+
+/// Reads a `usage` object. Input stays the real input; cache tokens are kept apart.
 fn usage_totals(usage: Option<&Value>) -> Option<Totals> {
     let usage = usage?;
     let field = |key: &str| usage.get(key).and_then(Value::as_u64);
     let input = field("input_tokens");
     let output = field("output_tokens");
     input.or(output)?;
-    let cache = field("cache_creation_input_tokens").unwrap_or(0)
-        + field("cache_read_input_tokens").unwrap_or(0);
     Some(Totals {
-        input: input.unwrap_or(0).saturating_add(cache),
+        input: input.unwrap_or(0),
         output: output.unwrap_or(0),
+        cache_read: field("cache_read_input_tokens").unwrap_or(0),
+        cache_creation: field("cache_creation_input_tokens").unwrap_or(0),
     })
 }
 
-fn usage_event(totals: Totals) -> AgentEvent {
+fn usage_event(totals: Totals, cost_usd: Option<f64>) -> AgentEvent {
     AgentEvent::Usage {
         input_tokens: totals.input,
         output_tokens: totals.output,
+        cache_read_tokens: totals.cache_read,
+        cache_creation_tokens: totals.cache_creation,
+        cost_usd,
     }
 }
 
@@ -469,6 +574,25 @@ mod tests {
     }
 
     #[test]
+    fn narrator_args_per_state() {
+        let dir = std::env::temp_dir().join(format!("dragon-narrator-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        assert_eq!(narrator_settings(Narrator::Auto), None);
+        assert!(narrator_args(&dir, Narrator::Auto).unwrap().is_empty());
+        assert!(!dir.exists(), "auto writes nothing");
+        for (state, on) in [(Narrator::On, true), (Narrator::Off, false)] {
+            let args = narrator_args(&dir, state).unwrap();
+            assert_eq!(args.len(), 2, "{state:?}");
+            assert_eq!(args[0], "--settings");
+            let value: Value =
+                serde_json::from_str(&fs::read_to_string(&args[1]).unwrap()).unwrap();
+            assert_eq!(value["enabledPlugins"][NARRATOR_PLUGIN], on, "{state:?}");
+        }
+        assert_eq!(NARRATOR_PLUGIN, "narrator@better-claude");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn blank_model_builder_means_cli_default() {
         let adapter = ClaudeCodeAdapter::new(None, None).with_model("   ");
         assert_eq!(adapter.model, None);
@@ -481,24 +605,65 @@ mod tests {
         StreamMapper::default().map_line(line)
     }
 
+    #[test]
+    fn rate_limit_events_emit_nothing_for_the_chat() {
+        // Real capture (isolated session); they only feed the usage bar.
+        const LINE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797949800,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.03,"resetsAt":1797949800,"status":"allowed"},"seven_day":{"utilization":0.53,"resetsAt":1798074000,"status":"allowed"}}},"session_id":"s"}"#;
+        assert!(map_line(LINE).is_empty());
+    }
+
     /// Total (input, output) of all Usage events in `events`.
     fn usage_sum(events: &[AgentEvent]) -> (u64, u64) {
         events.iter().fold((0, 0), |(i, o), event| match event {
             AgentEvent::Usage {
                 input_tokens,
                 output_tokens,
+                ..
             } => (i + input_tokens, o + output_tokens),
             _ => (i, o),
         })
     }
 
+    /// Total (cache_read, cache_creation, cost) of all Usage events in `events`.
+    fn cache_and_cost(events: &[AgentEvent]) -> (u64, u64, f64) {
+        events
+            .iter()
+            .fold((0, 0, 0.0), |(r, c, cost), event| match event {
+                AgentEvent::Usage {
+                    cache_read_tokens,
+                    cache_creation_tokens,
+                    cost_usd,
+                    ..
+                } => (
+                    r + cache_read_tokens,
+                    c + cache_creation_tokens,
+                    cost + cost_usd.unwrap_or(0.0),
+                ),
+                _ => (r, c, cost),
+            })
+    }
+
+    /// A Usage event with no cache and no cost, for the common cases.
+    fn plain_usage(input_tokens: u64, output_tokens: u64) -> AgentEvent {
+        AgentEvent::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
+        }
+    }
+
     const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"C:\\proj","session_id":"sess-1","tools":["Bash"],"model":"claude-sonnet-5-5"}"#;
     const THINKING: &str = r#"{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"plan the listing","signature":"sig"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":0,"output_tokens":1}},"session_id":"sess-1"}"#;
+    const REDACTED_THINKING: &str = r#"{"type":"assistant","message":{"id":"msg_4","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig-redacted"}],"usage":{"input_tokens":3,"output_tokens":1}},"session_id":"sess-1"}"#;
     const TEXT: &str = r#"{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"Hi. Ready. What need?"}],"usage":{"input_tokens":2,"output_tokens":4}},"session_id":"sess-1"}"#;
     const TOOL_USE: &str = r#"{"type":"assistant","message":{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"ls -la"}}]},"session_id":"sess-1"}"#;
     const TASK_USE: &str = r#"{"type":"assistant","message":{"id":"msg_3","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_02","name":"Task","input":{"description":"scan","prompt":"look around","subagent_type":"Explore"}}]},"session_id":"sess-1"}"#;
     const TOOL_RESULT_OK: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":"Cargo.toml\nsrc","is_error":false}]},"session_id":"sess-1"}"#;
     const TOOL_RESULT_ERR: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_03","type":"tool_result","content":[{"type":"text","text":"exit 1"}],"is_error":true}]},"session_id":"sess-1"}"#;
+    const BLOCK_A_CACHED: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
+    const BLOCK_B_CACHED: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"thinking","thinking":"b"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
     const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1400,"result":"Hi. Ready. What need?","session_id":"sess-2","total_cost_usd":0.16,"usage":{"input_tokens":2,"cache_creation_input_tokens":41978,"cache_read_input_tokens":0,"output_tokens":13}}"#;
 
     #[test]
@@ -507,10 +672,7 @@ mod tests {
             map_line(TEXT),
             vec![
                 AgentEvent::Text("Hi. Ready. What need?".into()),
-                AgentEvent::Usage {
-                    input_tokens: 2,
-                    output_tokens: 4,
-                },
+                plain_usage(2, 4),
             ]
         );
     }
@@ -521,11 +683,19 @@ mod tests {
             map_line(THINKING),
             vec![
                 AgentEvent::Thinking("plan the listing".into()),
-                AgentEvent::Usage {
-                    input_tokens: 3,
-                    output_tokens: 1,
-                },
+                plain_usage(3, 1),
             ]
+        );
+    }
+
+    #[test]
+    fn redacted_empty_thinking_emits_no_thinking() {
+        let events = map_line(REDACTED_THINKING);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Thinking(_))),
+            "empty thinking must not become an event: {events:?}"
         );
     }
 
@@ -601,25 +771,53 @@ mod tests {
     }
 
     #[test]
-    fn maps_result_usage_with_cache_tokens_as_input() {
+    fn maps_result_usage_with_cache_tokens_apart() {
         assert_eq!(
             map_line(RESULT),
             vec![AgentEvent::Usage {
-                input_tokens: 2 + 41978,
+                input_tokens: 2,
                 output_tokens: 13,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 41978,
+                cost_usd: Some(0.16),
             }]
         );
     }
 
     #[test]
+    fn result_cost_is_reported_even_after_message_usage() {
+        let mut mapper = StreamMapper::default();
+        let mut events = mapper.map_line(TEXT);
+        events.extend(mapper.map_line(RESULT));
+        // Tokens come from the message only; the result adds just the cost.
+        assert_eq!(usage_sum(&events), (2, 4));
+        assert_eq!(cache_and_cost(&events), (0, 0, 0.16));
+    }
+
+    #[test]
+    fn result_without_cost_or_usage_emits_nothing() {
+        assert!(map_line(r#"{"type":"result","subtype":"success","session_id":"s"}"#).is_empty());
+    }
+
+    #[test]
+    fn repeated_message_lines_do_not_repeat_cache_tokens() {
+        let mut mapper = StreamMapper::default();
+        let mut events = mapper.map_line(BLOCK_A_CACHED);
+        events.extend(mapper.map_line(BLOCK_B_CACHED));
+        events.extend(mapper.map_line(RESULT));
+        // The result line adds the cost only; its tokens are already counted.
+        assert_eq!(usage_sum(&events), (5, 7));
+        assert_eq!(cache_and_cost(&events), (20, 10, 0.16));
+    }
+
+    #[test]
     fn repeated_lines_of_one_message_count_usage_once() {
         // Same message.id on two content blocks, identical usage on both lines.
-        const BLOCK_A: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
-        const BLOCK_B: &str = r#"{"type":"assistant","message":{"id":"msg_9","content":[{"type":"thinking","thinking":"b"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":7}},"session_id":"s"}"#;
         let mut mapper = StreamMapper::default();
-        let mut events = mapper.map_line(BLOCK_A);
-        events.extend(mapper.map_line(BLOCK_B));
-        assert_eq!(usage_sum(&events), (35, 7));
+        let mut events = mapper.map_line(BLOCK_A_CACHED);
+        events.extend(mapper.map_line(BLOCK_B_CACHED));
+        assert_eq!(usage_sum(&events), (5, 7));
+        assert_eq!(cache_and_cost(&events), (20, 10, 0.0));
         assert_eq!(
             events
                 .iter()
@@ -659,19 +857,32 @@ mod tests {
         let mut mapper = StreamMapper::default();
         let events = mapper.map_line(TEXT);
         assert_eq!(usage_sum(&events), (2, 4));
-        assert!(mapper.map_line(RESULT).is_empty());
+        // The result adds only the cost: its tokens are already counted.
+        assert_eq!(
+            mapper.map_line(RESULT),
+            vec![AgentEvent::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: Some(0.16),
+            }]
+        );
     }
 
     #[test]
-    fn cache_tokens_count_as_input() {
+    fn cache_tokens_are_reported_apart_from_input() {
         const CACHED: &str = r#"{"type":"assistant","message":{"id":"msg_5","content":[{"type":"text","text":"c"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":20,"cache_read_input_tokens":100,"output_tokens":6}}}"#;
         assert_eq!(
             map_line(CACHED),
             vec![
                 AgentEvent::Text("c".into()),
                 AgentEvent::Usage {
-                    input_tokens: 123,
+                    input_tokens: 3,
                     output_tokens: 6,
+                    cache_read_tokens: 100,
+                    cache_creation_tokens: 20,
+                    cost_usd: None,
                 },
             ]
         );
@@ -745,5 +956,75 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn isolation_args_are_additive_and_keep_user_args_last_after_resume() {
+        let iso = isolation_args();
+        for flag in [
+            "--setting-sources=",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+        ] {
+            assert!(iso.iter().any(|a| a == flag), "{flag} missing");
+        }
+        assert!(!iso.iter().any(|a| a == "--bare"), "--bare breaks login");
+        let mut extra = iso.clone();
+        extra.extend([
+            "--permission-mode".to_string(),
+            "plan".to_string(),
+            "--mine".to_string(),
+        ]);
+        let args = turn_args("hola", Some("s1"), Some("opus"), &extra);
+        let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+        assert!(pos("--model") < pos("--resume"));
+        assert_eq!(args[pos("--resume") + 1], "s1");
+        assert!(pos("--resume") < pos("--setting-sources="));
+        assert!(pos("--setting-sources=") < pos("--mine"));
+        assert_eq!(args.last().unwrap(), "--mine");
+    }
+
+    /// Real capture (claude -p "hola" --output-format stream-json --verbose,
+    /// hooks of the user enabled), trimmed: hook and init lines must not turn
+    /// into chat text; only the assistant message does.
+    #[test]
+    fn real_stream_with_hooks_yields_only_the_assistant_text() {
+        let fixture = include_str!("../../tests/fixtures/claude_stream_with_hooks.jsonl");
+        let mut mapper = StreamMapper::default();
+        let texts: Vec<String> = fixture
+            .lines()
+            .flat_map(|line| mapper.map_line(line))
+            .filter_map(|event| match event {
+                AgentEvent::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(!texts[0].contains("hook") && !texts[0].contains("system-reminder"));
+    }
+
+    /// The same capture: its usage is real input 2 with the cache tokens apart, and
+    /// the trimmed result line has no cost, so no cost is invented.
+    #[test]
+    fn real_stream_usage_keeps_cache_apart_and_cost_unknown() {
+        let fixture = include_str!("../../tests/fixtures/claude_stream_with_hooks.jsonl");
+        let mut mapper = StreamMapper::default();
+        let events: Vec<AgentEvent> = fixture
+            .lines()
+            .flat_map(|line| mapper.map_line(line))
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::Usage { .. }))
+                .collect::<Vec<_>>(),
+            vec![&AgentEvent::Usage {
+                input_tokens: 2,
+                output_tokens: 6,
+                cache_read_tokens: 19070,
+                cache_creation_tokens: 34265,
+                cost_usd: None,
+            }]
+        );
     }
 }

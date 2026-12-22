@@ -1,6 +1,8 @@
 pub mod pool;
 pub mod prompts;
 
+use crate::config::LaunchOverride;
+
 /// Roles from the CLAUDE.md "Roles" section. Only `Orquestador` is unique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -39,8 +41,9 @@ pub struct RoleInstance {
     pub role: Role,
     pub agent_kind: String,
     pub model: String,
+    /// Launch overrides (orchestrator only); `None` = adapter config alone.
+    pub launch: Option<LaunchOverride>,
     pub feature: Option<String>,
-    pub session_id: Option<String>,
 }
 
 #[cfg(test)]
