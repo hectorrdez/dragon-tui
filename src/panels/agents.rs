@@ -9,8 +9,9 @@ use ratatui::widgets::Paragraph;
 
 use crate::agent::event::AgentEvent;
 use crate::icons::{self, Icon};
-use crate::panels::detail::{SubagentNode, subagent_tree};
+use crate::panels::detail::{SubagentNode, cache_text, subagent_tree};
 use crate::theme::{self, Status};
+use crate::usage::{self, UsageLookup, UsageSnapshot};
 
 /// Ticks (50 ms each) a finished subagent stays in the panel before it vanishes.
 pub const SUBAGENT_LINGER_TICKS: u32 = 60;
@@ -30,9 +31,14 @@ pub struct AgentInfo {
     pub status: Status,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    pub cost_usd: f64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    /// Summed turn cost; `None` until the CLI reports one (never shown as `$0`).
+    pub cost_usd: Option<f64>,
     /// Runs without permission checks (shows the YOLO warning badge).
     pub yolo: bool,
+    /// Agent kind (`claude-code`, `codex`, ...) that picks the usage bar (feature 080).
+    pub agent: String,
 }
 
 impl AgentInfo {
@@ -44,9 +50,18 @@ impl AgentInfo {
             status,
             input_tokens: 0,
             output_tokens: 0,
-            cost_usd: 0.0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
             yolo: false,
+            agent: String::new(),
         }
+    }
+
+    /// Sets the agent kind (see `agent`).
+    pub fn with_agent(mut self, agent: &str) -> Self {
+        self.agent = agent.into();
+        self
     }
 }
 
@@ -90,6 +105,7 @@ impl AgentsPanel {
     }
 
     /// Three fake agents until the session layer feeds real ones.
+    #[cfg(test)]
     pub fn seeded() -> Self {
         Self::new(vec![
             AgentInfo::new("claude-1", "claude-1", "claude-sonnet", Status::Running),
@@ -123,10 +139,21 @@ impl AgentsPanel {
             AgentEvent::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                cost_usd,
             } => {
                 if let Some(agent) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                     agent.input_tokens = agent.input_tokens.saturating_add(*input_tokens);
                     agent.output_tokens = agent.output_tokens.saturating_add(*output_tokens);
+                    agent.cache_read_tokens =
+                        agent.cache_read_tokens.saturating_add(*cache_read_tokens);
+                    agent.cache_creation_tokens = agent
+                        .cache_creation_tokens
+                        .saturating_add(*cache_creation_tokens);
+                    if let Some(cost) = cost_usd {
+                        agent.cost_usd = Some(agent.cost_usd.unwrap_or(0.0) + cost);
+                    }
                 }
             }
             AgentEvent::SubagentSpawn {
@@ -222,6 +249,7 @@ impl AgentsPanel {
 
     /// Selects the row under a left click at (`column`, `row`) inside `area`,
     /// the panel's full rect. Returns true when a row was hit.
+    #[cfg(test)]
     pub fn handle_click(&mut self, area: Rect, column: u16, row: u16) -> bool {
         match self.hit_test(area, column, row) {
             Some(hit) => {
@@ -264,6 +292,7 @@ fn inside(inner: Rect, column: u16, row: u16) -> bool {
 
 /// Index of the agent drawn at (`column`, `row`) when the panel occupies `area`
 /// and no agent has subagent rows.
+#[cfg(test)]
 pub fn agent_at(area: Rect, agent_count: usize, column: u16, row: u16) -> Option<usize> {
     let inner = theme::panel_block(TITLE, false).inner(area);
     if !inside(inner, column, row) {
@@ -285,8 +314,20 @@ fn tree_prefix(prefix: &str) -> String {
     }
 }
 
-pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool) {
+/// Usage bars of the rows: (row in the panel, cells used by the row, row style, usage).
+type RowBar = (usize, u16, Style, UsageSnapshot);
+
+/// Draws the agents panel. Each agent's status row ends with its usage bar when
+/// `usage` gives one for its agent kind (feature 080).
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    panel: &AgentsPanel,
+    focused: bool,
+    usage: UsageLookup,
+) {
     let mut lines: Vec<Line> = Vec::new();
+    let mut bars: Vec<RowBar> = Vec::new();
     for (index, agent) in panel.agents.iter().enumerate() {
         let selected = index == panel.selected;
         let (bar, name_style, row_style) = if selected {
@@ -333,7 +374,11 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
             theme::dim(),
         ));
         status_line.push(Span::styled(agent.model.as_str(), theme::dim()));
-        lines.push(Line::from(status_line).style(row_style));
+        let status = Line::from(status_line).style(row_style);
+        if let Some(snap) = usage(&agent.agent) {
+            bars.push((lines.len(), status.width() as u16, row_style, snap));
+        }
+        lines.push(status);
         lines.push(
             Line::from(Span::styled(
                 format!(" in {} out {}", agent.input_tokens, agent.output_tokens),
@@ -341,13 +386,23 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
             ))
             .style(row_style),
         );
-        lines.push(
-            Line::from(Span::styled(
-                format!(" ${:.4}", agent.cost_usd),
-                theme::dim(),
+        // Cost and cache share the fourth row (kept for a stable height). Each part
+        // appears only when known or present: no `$0` for an unknown cost.
+        let parts: Vec<String> = agent
+            .cost_usd
+            .map(|cost| format!("${cost:.4}"))
+            .into_iter()
+            .chain(cache_text(
+                agent.cache_read_tokens,
+                agent.cache_creation_tokens,
             ))
-            .style(row_style),
-        );
+            .collect();
+        let detail = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", parts.join("  "))
+        };
+        lines.push(Line::from(Span::styled(detail, theme::dim())).style(row_style));
         let nodes: Vec<SubagentNode> = panel
             .children
             .iter()
@@ -384,10 +439,17 @@ pub fn render(frame: &mut Frame, area: Rect, panel: &AgentsPanel, focused: bool)
         focused,
         area.width,
     );
-    frame.render_widget(
-        Paragraph::new(lines).block(theme::panel_block(title, focused)),
-        area,
-    );
+    let block = theme::panel_block(title, focused);
+    let inner = block.inner(area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    for (row, used, style, snap) in &bars {
+        if let Ok(row) = u16::try_from(*row)
+            && row < inner.height
+        {
+            let line = Rect::new(inner.x, inner.y + row, inner.width, 1);
+            usage::render_after(frame, line, *used, snap, *style);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -409,6 +471,9 @@ mod tests {
         AgentEvent::Usage {
             input_tokens: input,
             output_tokens: output,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
         }
     }
 
@@ -462,6 +527,45 @@ mod tests {
     }
 
     #[test]
+    fn cost_stays_unknown_until_reported_then_sums() {
+        let mut panel = panel_of(1);
+        panel.apply_event("a0", &usage(10, 5));
+        assert_eq!(panel.agents[0].cost_usd, None, "no cost event, no cost");
+        let priced = |cost: f64| AgentEvent::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: Some(cost),
+        };
+        panel.apply_event("a0", &priced(0.25));
+        panel.apply_event("a0", &priced(0.5));
+        assert_eq!(panel.agents[0].cost_usd, Some(0.75));
+    }
+
+    #[test]
+    fn cache_tokens_accumulate_apart_from_input() {
+        let mut panel = panel_of(1);
+        panel.apply_event(
+            "a0",
+            &AgentEvent::Usage {
+                input_tokens: 2,
+                output_tokens: 13,
+                cache_read_tokens: 1907,
+                cache_creation_tokens: 3426,
+                cost_usd: None,
+            },
+        );
+        assert_eq!(panel.agents[0].input_tokens, 2);
+        assert_eq!(panel.agents[0].cache_read_tokens, 1907);
+        assert_eq!(panel.agents[0].cache_creation_tokens, 3426);
+        let text = render_text(&panel, false);
+        assert!(text.contains("in 2 out 13"), "{text}");
+        assert!(text.contains("cache r 1907 w 3426"), "{text}");
+        assert!(!text.contains('$'), "unknown cost is not shown: {text}");
+    }
+
+    #[test]
     fn apply_event_ignores_non_usage_and_unknown_agents() {
         let mut panel = panel_of(1);
         panel.apply_event("a0", &AgentEvent::Text("hola".into()));
@@ -495,9 +599,13 @@ mod tests {
     }
 
     fn render_text(panel: &AgentsPanel, focused: bool) -> String {
+        render_with_usage(panel, focused, &usage::no_usage)
+    }
+
+    fn render_with_usage(panel: &AgentsPanel, focused: bool, lookup: UsageLookup) -> String {
         let mut terminal = Terminal::new(TestBackend::new(25, 20)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), panel, focused))
+            .draw(|frame| render(frame, frame.area(), panel, focused, lookup))
             .unwrap();
         terminal
             .backend()
@@ -513,7 +621,7 @@ mod tests {
         let mut panel = AgentsPanel::seeded();
         panel.agents[0].input_tokens = 1200;
         panel.agents[0].output_tokens = 340;
-        panel.agents[0].cost_usd = 0.0123;
+        panel.agents[0].cost_usd = Some(0.0123);
         let text = render_text(&panel, false);
         assert!(text.contains("claude-1"));
         assert!(text.contains("RUNNING"));
@@ -523,6 +631,35 @@ mod tests {
         assert!(text.contains("ERROR"));
         assert!(text.contains("in 1200 out 340"));
         assert!(text.contains("$0.0123"));
+    }
+
+    #[test]
+    fn render_draws_usage_bar_only_for_agents_with_a_source() {
+        let claude = AgentInfo::new("a", "uno", "m", Status::Idle).with_agent("claude-code");
+        let strata = AgentInfo::new("b", "dos", "m", Status::Idle).with_agent("strata");
+        let panel = AgentsPanel::new(vec![claude, strata]);
+        let snap = usage::UsageSnapshot {
+            windows: vec![usage::UsageWindow {
+                label: "5h".into(),
+                percent: 40.0,
+                resets_in: None,
+                cap_percent: None,
+            }],
+            ..Default::default()
+        };
+        // Like `App::usage_for`: only the Claude agent has a source here.
+        let lookup = |kind: &str| (kind == "claude-code").then(|| snap.clone());
+        let text = render_with_usage(&panel, false, &lookup);
+        assert_eq!(text.matches("40%").count(), 1, "{text}");
+        assert_eq!(render_text(&panel, false).matches("40%").count(), 0);
+    }
+
+    #[test]
+    fn render_shows_no_fake_cost_when_unknown() {
+        let panel = AgentsPanel::new(vec![AgentInfo::new("a", "uno", "m", Status::Idle)]);
+        let text = render_text(&panel, false);
+        assert!(!text.contains('$'), "{text}");
+        assert!(!text.contains("$0"), "{text}");
     }
 
     #[test]
@@ -541,7 +678,7 @@ mod tests {
         panel.select_next();
         let mut terminal = Terminal::new(TestBackend::new(25, 20)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), &panel, true))
+            .draw(|frame| render(frame, frame.area(), &panel, true, &usage::no_usage))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         // Row 6 is the second agent's first line (border row 0, agent 0 at 1..=5).
@@ -554,7 +691,7 @@ mod tests {
         let panel = AgentsPanel::seeded();
         let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), &panel, true))
+            .draw(|frame| render(frame, frame.area(), &panel, true, &usage::no_usage))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text: String = buffer.content().iter().map(|c| c.symbol()).collect();

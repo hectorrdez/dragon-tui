@@ -6,10 +6,11 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::Clear;
 
 use crate::icons::Icon;
 use crate::theme;
+use crate::wrap;
 
 const POPUP_WIDTH: u16 = 52;
 pub const KEY_HINTS: &str = " s Si   n No   Izq/Der elegir   Enter confirmar   Esc cancelar";
@@ -19,6 +20,8 @@ pub const KEY_HINTS: &str = " s Si   n No   Izq/Der elegir   Enter confirmar   E
 pub enum ConfirmAction {
     DeleteConversation(String),
     DeleteAgent(String),
+    /// Empties the message queue of that chat (feature 072).
+    ClearQueue(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,15 +88,11 @@ fn popup_area(area: Rect, height: u16) -> Rect {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, modal: &ConfirmModal) {
-    let inner_width = usize::from(area.width.min(POPUP_WIDTH).saturating_sub(4)).max(1);
-    let message_rows = modal
-        .message
-        .split('\n')
-        .map(|l| l.chars().count().div_ceil(inner_width).max(1))
-        .sum::<usize>();
-    let height = u16::try_from(message_rows + 5).unwrap_or(u16::MAX);
-    let popup = popup_area(area, height);
-    frame.render_widget(Clear, popup);
+    // Width the body text really gets: the popup minus the panel borders and padding.
+    let popup_width = area.width.min(POPUP_WIDTH);
+    let text_width = theme::panel_block(Line::default(), true)
+        .inner(Rect::new(0, 0, popup_width, 0))
+        .width;
 
     let button = |label: &str, selected: bool| {
         let text = format!("[ {label} ]");
@@ -118,13 +117,16 @@ pub fn render(frame: &mut Frame, area: Rect, modal: &ConfirmModal) {
         "s Si   n/Esc No   Enter confirmar",
         theme::dim().add_modifier(Modifier::ITALIC),
     ));
+    // Height from the same paragraph that is drawn (feature 056), plus the two borders.
+    let body = wrap::paragraph(lines);
+    let height = 2 + u16::try_from(body.line_count(text_width)).unwrap_or(u16::MAX);
+    let popup = popup_area(area, height);
+    frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(theme::panel_block(
-                theme::panel_title(Icon::Close, &modal.title, None, true),
-                true,
-            )),
+        body.block(theme::panel_block(
+            theme::panel_title(Icon::Close, &modal.title, None, true),
+            true,
+        )),
         popup,
     );
 }

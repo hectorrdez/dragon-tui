@@ -1,12 +1,23 @@
 use std::collections::HashMap;
 
 use crate::agent::adapter::{AgentAdapter, EventStream};
+use crate::config::LaunchOverride;
 
 use super::{Role, RoleInstance};
 
 /// Builds the adapter for an instance. Kept as a trait so tests can inject a FakeAdapter.
 pub trait AdapterFactory: Send + Sync {
     fn make(&self, agent_kind: &str, model: &str) -> Box<dyn AgentAdapter>;
+
+    /// `make` with launch overrides. Default ignores them, so fakes stay valid.
+    fn make_with(
+        &self,
+        agent_kind: &str,
+        model: &str,
+        _launch: Option<&LaunchOverride>,
+    ) -> Box<dyn AgentAdapter> {
+        self.make(agent_kind, model)
+    }
 }
 
 /// Pure state for role instances plus the adapter handles of launched ones.
@@ -14,7 +25,6 @@ pub trait AdapterFactory: Send + Sync {
 pub struct RolePool {
     instances: Vec<RoleInstance>,
     next_n: HashMap<Role, u32>,
-    assignments: HashMap<String, u32>,
     adapters: HashMap<String, Box<dyn AgentAdapter>>,
 }
 
@@ -44,10 +54,33 @@ impl RolePool {
             role,
             agent_kind: agent_kind.to_string(),
             model: model.to_string(),
+            launch: None,
             feature: None,
-            session_id: None,
         });
         Ok(id)
+    }
+
+    /// Changes agent, model and launch overrides of an instance that is not
+    /// running, so its next launch uses them (orchestrator config on relaunch).
+    pub fn set_launch(
+        &mut self,
+        id: &str,
+        agent_kind: &str,
+        model: &str,
+        launch: Option<LaunchOverride>,
+    ) -> Result<(), String> {
+        if self.is_launched(id) {
+            return Err(format!("{id} ya esta activo"));
+        }
+        let instance = self
+            .instances
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| format!("no existe la instancia {id}"))?;
+        instance.agent_kind = agent_kind.to_string();
+        instance.model = model.to_string();
+        instance.launch = launch;
+        Ok(())
     }
 
     pub fn list(&self) -> &[RoleInstance] {
@@ -70,7 +103,6 @@ impl RolePool {
             .find(|i| i.id == id)
             .ok_or_else(|| format!("no existe la instancia {id}"))?;
         instance.feature = Some(feature.to_string());
-        *self.assignments.entry(id.to_string()).or_insert(0) += 1;
         Ok(())
     }
 
@@ -83,7 +115,6 @@ impl RolePool {
             .position(|i| i.id == id)
             .ok_or_else(|| format!("no existe la instancia {id}"))?;
         let instance = self.instances.remove(index);
-        self.assignments.remove(id);
         if let Some(mut adapter) = self.adapters.remove(id) {
             adapter.stop().await?;
         }
@@ -107,25 +138,6 @@ impl RolePool {
         }
     }
 
-    /// Refinador for `feature`: the one already assigned to it, else the least-assigned one.
-    pub fn route_refinement(&self, feature: &str) -> Option<String> {
-        let refiners = || self.instances.iter().filter(|i| i.role == Role::Refinador);
-        if let Some(assigned) = refiners().find(|i| i.feature.as_deref() == Some(feature)) {
-            return Some(assigned.id.clone());
-        }
-        refiners()
-            .min_by_key(|i| self.assignments.get(&i.id).copied().unwrap_or(0))
-            .map(|i| i.id.clone())
-    }
-
-    /// Free programador (no feature) in creation order, or None. The caller assigns the feature.
-    pub fn route_delegation(&self) -> Option<String> {
-        self.instances
-            .iter()
-            .find(|i| i.role == Role::Programador && i.feature.is_none())
-            .map(|i| i.id.clone())
-    }
-
     pub fn is_launched(&self, id: &str) -> bool {
         self.adapters.contains_key(id)
     }
@@ -142,7 +154,11 @@ impl RolePool {
         let instance = self
             .get(id)
             .ok_or_else(|| format!("no existe la instancia {id}"))?;
-        let mut adapter = factory.make(&instance.agent_kind, &instance.model);
+        let mut adapter = factory.make_with(
+            &instance.agent_kind,
+            &instance.model,
+            instance.launch.as_ref(),
+        );
         let stream = adapter.start().await?;
         self.adapters.insert(id.to_string(), adapter);
         Ok(stream)
@@ -208,50 +224,28 @@ mod tests {
         assert!(pool.assign_feature("programador-9", "019").is_err());
     }
 
-    #[tokio::test]
-    async fn delegation_targets_free_programador_and_two_instances_coexist() {
-        let mut pool = RolePool::new();
-        let p1 = pool.spawn(Role::Programador, "claude", "haiku").unwrap();
-        let p2 = pool.spawn(Role::Programador, "claude", "haiku").unwrap();
-
-        let first = pool.route_delegation().expect("free programador");
-        assert_eq!(first, p1);
-        pool.assign_feature(&first, "018").unwrap();
-
-        let second = pool.route_delegation().expect("second free programador");
-        assert_eq!(second, p2);
-        pool.assign_feature(&second, "019").unwrap();
-
-        assert_eq!(pool.get(&p1).unwrap().feature.as_deref(), Some("018"));
-        assert_eq!(pool.get(&p2).unwrap().feature.as_deref(), Some("019"));
-        assert!(pool.route_delegation().is_none());
-    }
-
+    /// Replacement for the 019 criterion that the routers used to cover: two
+    /// instances of one role coexist, each with the feature assigned by id.
     #[test]
-    fn refinement_prefers_assigned_then_least_assigned() {
+    fn two_instances_of_same_role_keep_their_own_features() {
         let mut pool = RolePool::new();
-        assert!(pool.route_refinement("019").is_none());
+        let first = pool.spawn(Role::Programador, "claude", "haiku").unwrap();
+        let second = pool.spawn(Role::Programador, "codex", "gpt").unwrap();
+        pool.assign_feature(&first, "019").unwrap();
+        pool.assign_feature(&second, "059").unwrap();
 
-        let r1 = pool.spawn(Role::Refinador, "claude", "sonnet").unwrap();
-        let r2 = pool.spawn(Role::Refinador, "claude", "sonnet").unwrap();
+        assert_eq!(first, "programador-1");
+        assert_eq!(second, "programador-2");
+        let instances = pool.by_role(Role::Programador);
+        assert_eq!(instances.len(), 2);
+        assert_eq!(pool.get(&first).unwrap().feature.as_deref(), Some("019"));
+        assert_eq!(pool.get(&second).unwrap().feature.as_deref(), Some("059"));
+        assert_eq!(pool.get(&second).unwrap().agent_kind, "codex");
 
-        // Both idle: least-assigned ties, first one wins.
-        assert_eq!(pool.route_refinement("019").as_deref(), Some(r1.as_str()));
-
-        pool.assign_feature(&r1, "018").unwrap();
-        // Nothing assigned to 019 yet: r2 has fewer assignments.
-        assert_eq!(pool.route_refinement("019").as_deref(), Some(r2.as_str()));
-
-        pool.assign_feature(&r2, "019").unwrap();
-        // Feature already assigned to r2 wins over counts.
-        assert_eq!(pool.route_refinement("019").as_deref(), Some(r2.as_str()));
-    }
-
-    #[test]
-    fn refinement_ignores_other_roles() {
-        let mut pool = RolePool::new();
-        pool.spawn(Role::Programador, "claude", "haiku").unwrap();
-        assert!(pool.route_refinement("019").is_none());
+        // Reassigning one instance leaves the other untouched.
+        pool.assign_feature(&first, "060").unwrap();
+        assert_eq!(pool.get(&first).unwrap().feature.as_deref(), Some("060"));
+        assert_eq!(pool.get(&second).unwrap().feature.as_deref(), Some("059"));
     }
 
     #[tokio::test]

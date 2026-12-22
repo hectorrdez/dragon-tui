@@ -13,7 +13,8 @@
 //! - Headless: `-p/--print` (alias `--prompt`) runs one prompt and exits;
 //!   `--output-format stream-json` plus `--input-format stream-json` gives an
 //!   NDJSON turn-by-turn protocol on stdin/stdout.
-//! - Resume: `--conversation <id>` / `-c`; `--model`, `--agent`, `--mode`
+//! - Resume: `--conversation <id>` / `-r`; `-c` continues the latest session.
+//!   `--model`, `--agent`, `--mode`
 //!   (accept-edits|auto|plan) and `--dangerously-skip-permissions` exist.
 //! - `agy acp` starts an Agent Client Protocol stdio server, which is probably
 //!   the cleanest integration path. Its message shapes are not verified yet.
@@ -63,12 +64,6 @@ impl OpencodeAdapter {
             model: None,
             reader: None,
         }
-    }
-
-    /// Reuse an existing session instead of creating a new one on `start`.
-    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.session_id = Some(session_id.into());
-        self
     }
 
     /// Model in `provider/model` form, e.g. `anthropic/claude-sonnet-4`.
@@ -221,10 +216,11 @@ pub fn map_event(event: &Value, session_id: &str) -> Vec<AgentEvent> {
             vec![AgentEvent::Text(str_field(part, "text"))]
         }
         Some("reasoning") => {
-            if !is_finished(part) {
+            let text = str_field(part, "text");
+            if !is_finished(part) || text.trim().is_empty() {
                 return Vec::new();
             }
-            vec![AgentEvent::Thinking(str_field(part, "text"))]
+            vec![AgentEvent::Thinking(text)]
         }
         Some("tool") => map_tool_part(part),
         Some("step-finish") => {
@@ -232,6 +228,9 @@ pub fn map_event(event: &Value, session_id: &str) -> Vec<AgentEvent> {
             vec![AgentEvent::Usage {
                 input_tokens: tokens["input"].as_u64().unwrap_or(0),
                 output_tokens: tokens["output"].as_u64().unwrap_or(0),
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             }]
         }
         _ => Vec::new(),
@@ -356,6 +355,16 @@ mod tests {
     }
 
     #[test]
+    fn blank_reasoning_is_skipped() {
+        let ev = part_event(json!({
+            "id": "prt_9", "sessionID": SES, "messageID": "msg_1",
+            "type": "reasoning", "text": "   ",
+            "time": { "start": 1, "end": 3 }
+        }));
+        assert!(map_event(&ev, SES).is_empty());
+    }
+
+    #[test]
     fn running_tool_maps_to_tool_call() {
         let ev = part_event(json!({
             "id": "prt_3", "sessionID": SES, "messageID": "msg_1",
@@ -435,7 +444,10 @@ mod tests {
             map_event(&ev, SES),
             vec![AgentEvent::Usage {
                 input_tokens: 10,
-                output_tokens: 5
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             }]
         );
     }

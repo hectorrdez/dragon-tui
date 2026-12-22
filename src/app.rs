@@ -3,25 +3,31 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::actions::{self, Action, Launcher, SavePrompt, SaveResult};
 use crate::agent::event::AgentEvent;
 use crate::blocks::{self, Block, BlockState, HitTarget};
+use crate::chat_polish::spinner_frame;
+use crate::completion;
 use crate::config::AppConfig;
 use crate::enrage::EnrageState;
+use crate::enrage_viewer::{Content, PromptOutcome};
 use crate::harness::watcher::{HarnessEvent, HarnessWatcher};
 use crate::interact::{self, Interact};
 use crate::live::{Hub, LiveMsg};
+use crate::orchestrator;
 use crate::panels::agents::{AgentInfo, AgentsPanel};
 use crate::panels::detail::AgentDetail;
 use crate::picker::{Picker, PickerQuestion, PickerResult};
+use crate::text_input::{TextInput, is_text_key};
 use crate::theme::Status;
 use crate::ui;
 use crate::viewer::Viewer;
 
 mod lifecycle;
+mod queue_ops;
 
 use crate::confirm::ConfirmModal;
 use crate::dialog::{DialogResult, NewConversationDialog};
@@ -32,6 +38,9 @@ use crate::transition::{Direction, Transition};
 
 /// Lines moved by one PageUp / PageDown press.
 pub const PAGE_LINES: u16 = 5;
+
+/// Lines moved by one mouse wheel notch (feature 048).
+pub const WHEEL_LINES: u16 = 3;
 
 /// Panel that currently receives focus. Tab cycles it forward, BackTab backward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,12 +77,57 @@ fn reduced_motion_from_env(value: Option<&str>) -> bool {
 pub enum Role {
     User,
     Agent,
+    /// App-generated note (command results): drawn as a dim icon row (067).
+    System,
+    /// Inter-agent message (tell, ask, round, escalation): not the human's, so
+    /// no user header and no user bar (088). Its origin is in `ChatMessage::peer`.
+    Peer,
+}
+
+/// Kind of an inter-agent chat line (088).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerKind {
+    /// `tell` between roles, or a message the orchestrator sends to an agent.
+    Tell,
+    /// `ask` of a role to the orchestrator.
+    Ask,
+    /// Patrol round the app sends to the orchestrator (086).
+    Round,
+    /// Question of an agent the orchestrator passes to the user (085).
+    Escalation,
+}
+
+/// Origin of an inter-agent message: who sends it and who receives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerMsg {
+    pub kind: PeerKind,
+    pub from: String,
+    pub to: String,
+}
+
+impl PeerMsg {
+    /// Text shown in the chat: the wire text without its routing prefix
+    /// (`[de X]`, `[ASK de X]`, `[RONDA]`). The model still gets the prefix.
+    pub fn body<'a>(&self, wire: &'a str) -> &'a str {
+        let prefix = match self.kind {
+            PeerKind::Tell => format!("[de {}]", self.from),
+            PeerKind::Ask => format!("[ASK de {}]", self.from),
+            PeerKind::Round => "[RONDA]".to_string(),
+            PeerKind::Escalation => return wire,
+        };
+        match wire.strip_prefix(prefix.as_str()) {
+            Some(rest) => rest.trim_start(),
+            None => wire,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: Role,
     pub blocks: Vec<Block>,
+    /// Origin of a `Role::Peer` message (088).
+    pub peer: Option<PeerMsg>,
 }
 
 impl ChatMessage {
@@ -82,6 +136,7 @@ impl ChatMessage {
         Self {
             role,
             blocks: vec![Block::Text(text.into())],
+            peer: None,
         }
     }
 
@@ -106,12 +161,38 @@ pub struct ScreenHit {
     pub target: HitTarget,
 }
 
+/// Text field that can open the `/` skills or `@` files menu (063, 064): the chat
+/// box, or the Enrage input being typed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuField {
+    Chat,
+    Interact,
+}
+
+/// Which dropdown a trigger word opens: `/` lists skills, `@` lists files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    Skills,
+    Files,
+}
+
+/// The word before the cursor when it is a menu trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuWord {
+    kind: MenuKind,
+    /// Byte index where the word starts.
+    start: usize,
+    /// Text typed after the trigger.
+    query: String,
+}
+
 pub struct App {
     pub should_quit: bool,
     pub focus: Focus,
     pub messages: Vec<ChatMessage>,
     /// Text being composed in the chat input box. May contain '\n'.
-    pub input: String,
+    pub input: TextInput,
+    /// Skills cache and `/` dropdown state (feature 047).
     /// Lines scrolled up from the newest message (0 = bottom).
     pub scroll: u16,
     /// "Nueva conversacion" modal; while open it receives every key.
@@ -130,13 +211,18 @@ pub struct App {
     pub settings: Option<SettingsScreen>,
     /// Enrage transition sweep, while it runs. Any key skips it.
     pub transition: Option<Transition>,
-    /// Reduced motion (env `DRAGON_REDUCED_MOTION=1`): no transition is started.
+    /// Reduced motion: no transition is started. On when the env
+    /// `DRAGON_REDUCED_MOTION=1` is set or the Ajustes option is on (054).
     pub reduced_motion: bool,
+    /// The env override alone; it wins over the Ajustes option.
+    reduced_motion_env: bool,
     /// Enrage mode state; `Some` only when a harness was found at startup.
     pub enrage: Option<EnrageState>,
     /// Whether the Enrage view replaces the main area.
     pub enrage_active: bool,
     harness_watcher: Option<HarnessWatcher>,
+    /// The harness state comes from a conversation folder, not the process cwd (046).
+    conv_harness: bool,
     harness_events: Option<UnboundedReceiver<HarnessEvent>>,
     /// Id of the conversation whose chat is shown in `messages`.
     pub active: Option<String>,
@@ -146,6 +232,10 @@ pub struct App {
     chats: HashMap<String, Vec<ChatMessage>>,
     /// Sessions whose last chat message is an agent reply still being streamed.
     streaming: HashSet<String>,
+    /// Queued messages of the conversations (feature 071).
+    queues: crate::queue::QueueSet,
+    /// Selection and edit state of the queue panel of each conversation (072).
+    pub queue_uis: HashMap<String, crate::queue_panel::QueueUi>,
     hub: Hub,
     /// Pending agent questions per session. While the active session has one,
     /// the picker takes every key (feature 034).
@@ -155,6 +245,8 @@ pub struct App {
     /// Subscription usage monitors (feature 035).
     pub usage_claude: crate::usage::UsageMonitor,
     pub usage_codex: crate::usage::UsageMonitor,
+    /// Gemini keeps no quota data locally, so this monitor has no source (feature 089).
+    pub usage_gemini: crate::usage::UsageMonitor,
     /// Collapse state and focus of the chat blocks (feature 036).
     pub blocks: BlockState,
     /// Full-screen viewer opened by the Ver button.
@@ -171,18 +263,37 @@ pub struct App {
     pub chat_hits: RefCell<Vec<ScreenHit>>,
     /// Width and height of the chat message area of the last render.
     pub chat_view: Cell<(u16, u16)>,
+    /// "ir abajo" button of the chat in the last render; None when it is not shown (082).
+    pub jump_button: Cell<Option<Rect>>,
+    /// Narrator control of the chat title row in the last render (084); None when hidden.
+    pub narrator_button: Cell<Option<Rect>>,
+    /// Claude Code narrator, as in `config.json` (feature 084). Shown by the chat control.
+    pub narrator: crate::config::Narrator,
+    /// Stitch thumbnails of the chat; loaded on worker threads (057).
+    pub thumbs: RefCell<crate::stitch::ThumbCache>,
+    /// Where thumbnail PNGs come from (`<store_root>/stitch/<id>.png`).
+    pub thumb_source: std::sync::Arc<dyn crate::stitch::ImageSource>,
+    /// How the terminal shows images; text fallback unless the host sets it.
+    pub image_support: crate::stitch::ImageSupport,
+    /// Events of the conversation bound as orchestrator, waiting for `drive` (046).
+    bound_events: Vec<(String, AgentEvent)>,
     /// Yes/No modal for destructive actions (feature 037); takes every key while open.
     pub confirm: Option<ConfirmModal>,
     /// Sessions whose adapter was closed; their late live events are dropped.
     closed: HashSet<String>,
+    /// Skills found for the `/` dropdown, cached per (agent, cwd) (feature 047).
+    pub skills: crate::skills::SkillCache,
+    /// File list for the `@` dropdown, cached per cwd (feature 064).
+    pub files: crate::files::FileCache,
+    /// Highlighted row of the open dropdown.
+    pub menu_selected: usize,
+    /// Field, word start and kind of a menu the user closed with Esc.
+    menu_dismissed: Option<(MenuField, usize, MenuKind)>,
 }
 
 impl App {
     pub fn new() -> Self {
-        let mut app = Self::with_store_root(SessionStore::default_root());
-        app.reduced_motion =
-            reduced_motion_from_env(std::env::var("DRAGON_REDUCED_MOTION").ok().as_deref());
-        app
+        Self::with_store_root(SessionStore::default_root())
     }
 
     /// App that persists sessions under `store_root`, using the real adapters.
@@ -194,6 +305,17 @@ impl App {
     /// App with an injected live hub (tests pass fake adapters).
     pub fn with_hub(store_root: PathBuf, hub: Hub) -> Self {
         let interact = Interact::with_real_adapters_in(store_root.clone());
+        let stitch_dir = store_root.join("stitch");
+        let reduced_motion_env =
+            reduced_motion_from_env(std::env::var("DRAGON_REDUCED_MOTION").ok().as_deref());
+        let app_config = AppConfig::load(&store_root).0;
+        let reduced_motion_config = app_config.reduced_motion;
+        let mut interact = interact;
+        interact.chat_cfg = app_config.chat;
+        interact.orch.patrol_enabled = app_config.patrol;
+        interact.orch.autoclear_enabled = app_config.autoclear;
+        interact.orch.autoclear_tokens = app_config.autoclear_tokens;
+        interact.reduced_motion = reduced_motion_env || app_config.reduced_motion;
         Self {
             should_quit: false,
             focus: Focus::Chat,
@@ -202,27 +324,35 @@ impl App {
             notice: None,
             store_root,
             messages: Vec::new(),
-            input: String::new(),
+            input: TextInput::new(),
+            menu_selected: 0,
             scroll: 0,
             agents: AgentsPanel::new(Vec::new()),
             details: HashMap::new(),
             open_detail: None,
             settings: None,
             transition: None,
-            reduced_motion: false,
+            reduced_motion: reduced_motion_env || reduced_motion_config,
+            reduced_motion_env,
             enrage: None,
             enrage_active: false,
             harness_watcher: None,
+            conv_harness: false,
             harness_events: None,
             active: None,
             conv_selected: 0,
             chats: HashMap::new(),
             streaming: HashSet::new(),
+            queues: crate::queue::QueueSet::default(),
+            queue_uis: HashMap::new(),
             hub,
             pickers: HashMap::new(),
             interact,
             confirm: None,
             closed: HashSet::new(),
+            skills: crate::skills::SkillCache::new(),
+            files: crate::files::FileCache::new(),
+            menu_dismissed: None,
             usage_claude: crate::usage::UsageMonitor::start(
                 std::sync::Arc::new(crate::usage::ClaudeCodeUsageSource::new()),
                 crate::usage::REFRESH_INTERVAL,
@@ -231,6 +361,7 @@ impl App {
                 std::sync::Arc::new(crate::usage::CodexUsageSource::new()),
                 crate::usage::REFRESH_INTERVAL,
             ),
+            usage_gemini: crate::usage::UsageMonitor::fixed(None),
             blocks: BlockState::default(),
             viewer: None,
             save_prompt: None,
@@ -239,6 +370,30 @@ impl App {
             temp_dir: actions::app_temp_dir(),
             chat_hits: RefCell::new(Vec::new()),
             chat_view: Cell::new((60, 20)),
+            jump_button: Cell::new(None),
+            narrator_button: Cell::new(None),
+            narrator: app_config.narrator,
+            thumbs: RefCell::new(crate::stitch::ThumbCache::new()),
+            thumb_source: std::sync::Arc::new(crate::stitch::DirSource(stitch_dir)),
+            image_support: crate::stitch::ImageSupport::None,
+            bound_events: Vec::new(),
+        }
+    }
+
+    /// Usage for agent kind `agent` (feature 080): Codex agents read the Codex
+    /// monitor, other subscription agents the Claude one. `None` for agents
+    /// without a subscription, and while the source never had data (old data is
+    /// returned marked `stale`).
+    pub fn usage_for(&self, agent: &str) -> Option<crate::usage::UsageSnapshot> {
+        if !crate::usage::is_subscription_agent(agent) {
+            return None;
+        }
+        if crate::usage::is_gemini_agent(agent) {
+            self.usage_gemini.snapshot()
+        } else if crate::usage::is_codex_agent(agent) {
+            self.usage_codex.snapshot()
+        } else {
+            self.usage_claude.snapshot()
         }
     }
 
@@ -246,14 +401,7 @@ impl App {
     pub fn active_usage(&self) -> Option<crate::usage::UsageSnapshot> {
         let id = self.active.as_ref()?;
         let agent = &self.conversations.iter().find(|c| &c.id == id)?.agent;
-        if !crate::usage::is_subscription_agent(agent) {
-            return None;
-        }
-        if crate::usage::is_codex_agent(agent) {
-            self.usage_codex.snapshot()
-        } else {
-            self.usage_claude.snapshot()
-        }
+        self.usage_for(agent)
     }
 
     fn store(&self) -> SessionStore {
@@ -262,10 +410,50 @@ impl App {
 
     /// Drains live events without blocking and applies them. Call once per loop turn.
     pub fn tick(&mut self) {
+        self.skills.poll();
+        self.files.poll();
+        // The loop redraws every turn, so applying loads is all a refresh needs.
+        self.thumbs.get_mut().poll();
+        if let Some(field) = self.menu_field()
+            && let Some(word) = self.menu_word(field)
+        {
+            match word.kind {
+                MenuKind::Skills => {
+                    let (agent, cwd) = self.skill_target();
+                    self.skills.request(agent, &cwd);
+                }
+                MenuKind::Files => self.files.request(&self.session_cwd()),
+            }
+        }
         for (session_id, msg) in self.hub.poll() {
             self.on_live(&session_id, msg);
         }
-        self.interact.pump_into(self.enrage.as_mut());
+        let extra = std::mem::take(&mut self.bound_events);
+        self.interact.pump_into_with(self.enrage.as_mut(), extra);
+        self.flush_orchestrator_outbox();
+        self.pump_queues();
+    }
+
+    /// Hands the orchestrator's messages to the bound conversation's agent (046).
+    fn flush_orchestrator_outbox(&mut self) {
+        let texts = self.interact.orch.take_outbox();
+        if texts.is_empty() {
+            return;
+        }
+        let Some(id) = self.interact.orch.bound().map(str::to_string) else {
+            return;
+        };
+        if !self.conversations.iter().any(|c| c.id == id) {
+            self.notice = Some("orquestador: la conversacion ya no existe".into());
+            self.interact.orch.requeue(texts);
+            return;
+        }
+        // The queue keeps them in order behind what the user already sent.
+        let rest = self.queue_silent(&id, texts);
+        if !rest.is_empty() {
+            self.notice = Some("orquestador: cola llena, se reintenta".into());
+            self.interact.orch.requeue(rest);
+        }
     }
 
     fn on_live(&mut self, session_id: &str, msg: LiveMsg) {
@@ -277,6 +465,12 @@ impl App {
                 if let Err(err) = self.store().append(session_id, &event) {
                     self.notice = Some(format!("no se pudo guardar el evento: {err}"));
                 }
+                if self.interact.bound_orchestrator()
+                    && self.interact.orch.bound() == Some(session_id)
+                {
+                    self.bound_events
+                        .push((session_id.to_string(), event.clone()));
+                }
                 self.on_agent_event(session_id, &event);
                 self.apply_to_chat(session_id, &event);
                 if let Some(question) = PickerQuestion::from_event(&event) {
@@ -287,7 +481,11 @@ impl App {
                     self.set_status(session_id, Status::Waiting);
                 }
             }
+            LiveMsg::Sent => self.on_queue_sent(session_id),
             LiveMsg::Error(err) => {
+                if self.on_queue_error(session_id, &err) {
+                    return;
+                }
                 self.set_status(session_id, Status::Error);
                 self.notice = Some(format!("{}: {err}", self.title_of(session_id)));
             }
@@ -341,6 +539,34 @@ impl App {
                     })
                 })
             }
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                ..
+            } => {
+                let model = self
+                    .agents
+                    .agents
+                    .iter()
+                    .find(|a| a.id == session_id)
+                    .map(|a| a.model.clone())
+                    .unwrap_or_default();
+                // The report belongs to the turn being answered.
+                if let Some(last) = self
+                    .chat_mut(session_id)
+                    .last_mut()
+                    .filter(|m| m.role == Role::Agent)
+                {
+                    blocks::add_usage(
+                        &mut last.blocks,
+                        &model,
+                        *input_tokens,
+                        *output_tokens,
+                        *cost_usd,
+                    );
+                }
+            }
             AgentEvent::ToolResult {
                 id,
                 output,
@@ -374,6 +600,7 @@ impl App {
                 let mut message = ChatMessage {
                     role: Role::Agent,
                     blocks: Vec::new(),
+                    peer: None,
                 };
                 edit(&mut message.blocks);
                 chat.push(message);
@@ -393,6 +620,7 @@ impl App {
             meta.model.clone()
         };
         let mut info = AgentInfo::new(&meta.id, &meta.title, &model, Status::Idle);
+        info.agent = meta.agent.clone();
         info.yolo = AppConfig::load(&self.store_root).0.is_yolo(&meta.agent);
         self.details
             .insert(info.id.clone(), AgentDetail::new(&info));
@@ -416,12 +644,20 @@ impl App {
         let Some(meta) = self.conversations.iter().find(|c| c.id == id).cloned() else {
             return;
         };
+        if self.interact.bound_orchestrator() {
+            self.leave_enrage();
+        }
         if let Some(prev) = self.active.take() {
             let chat = std::mem::take(&mut self.messages);
             self.chats.insert(prev, chat);
         }
         self.messages = self.chats.remove(id).unwrap_or_default();
         self.active = Some(id.to_string());
+        self.skills.invalidate();
+        self.files.invalidate();
+
+        self.menu_selected = 0;
+        self.menu_dismissed = None;
         self.scroll = 0;
         self.blocks.focus = None;
         self.ensure_agent(&meta);
@@ -466,47 +702,168 @@ impl App {
 
     /// Drains pending harness events without blocking. Called once per frame.
     pub fn poll_harness(&mut self) {
-        let Some(events) = self.harness_events.as_mut() else {
-            return;
-        };
-        while let Ok(event) = events.try_recv() {
-            if let Some(enrage) = self.enrage.as_mut() {
-                enrage.apply_harness_event(&event);
+        if let Some(events) = self.harness_events.as_mut() {
+            while let Ok(event) = events.try_recv() {
+                if let Some(enrage) = self.enrage.as_mut() {
+                    enrage.apply_harness_event(&event);
+                }
             }
+        }
+        // Feature files the viewer shows are re-read when their mtime moves.
+        if let Some(enrage) = self.enrage.as_mut() {
+            enrage.refresh_viewer();
         }
     }
 
-    /// Flips Enrage on or off. Turning it on needs a harness; otherwise a notice says so.
+    /// Flips Enrage on or off. Turning it on from an active conversation looks
+    /// for the harness in that conversation's folder and makes the conversation
+    /// the orchestrator (046); without one it uses the harness of the process
+    /// directory and launches an orchestrator instance.
     fn toggle_enrage(&mut self) {
-        if self.enrage.is_none() {
-            self.notice = Some("no harness en este directorio".into());
+        if self.enrage_active {
+            self.leave_enrage();
+            self.start_transition(Direction::Exit);
             return;
         }
-        self.enrage_active = !self.enrage_active;
-        let direction = if self.enrage_active {
-            Direction::Enter
-        } else {
-            Direction::Exit
+        let meta = self
+            .active
+            .as_ref()
+            .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
+            .cloned();
+        match meta {
+            Some(meta) => {
+                if !self.bind_conversation_orchestrator(&meta) {
+                    return;
+                }
+            }
+            None => {
+                if self.enrage.is_none() {
+                    self.notice = Some("no harness en este directorio".into());
+                    return;
+                }
+                self.enrage_active = true;
+                self.ensure_orchestrator();
+            }
+        }
+        self.enrage_active = true;
+        self.start_transition(Direction::Enter);
+    }
+
+    /// Turns Enrage off and releases a conversation bound as orchestrator.
+    fn leave_enrage(&mut self) {
+        self.enrage_active = false;
+        let was_bound = self.interact.bound_orchestrator();
+        self.interact.release_conversation();
+        if was_bound && self.conv_harness {
+            self.restore_process_harness();
+        }
+    }
+
+    /// Drops a harness taken from a conversation folder (and its watcher) and
+    /// detects the one of the process directory again (046).
+    fn restore_process_harness(&mut self) {
+        self.conv_harness = false;
+        self.enrage = None;
+        self.harness_watcher = None;
+        self.harness_events = None;
+        if let Ok(cwd) = std::env::current_dir() {
+            self.attach_harness(&cwd);
+        }
+    }
+
+    /// Detects the harness in the conversation's folder and binds the
+    /// conversation as orchestrator. False (with a notice) without a harness.
+    fn bind_conversation_orchestrator(&mut self, meta: &SessionMeta) -> bool {
+        let dir = self.session_cwd();
+        if self.enrage.as_ref().is_none_or(|e| e.dir() != dir) {
+            self.attach_harness(&dir);
+            self.conv_harness = self.enrage.as_ref().is_some_and(|e| e.dir() == dir);
+        }
+        if self.enrage.as_ref().is_none_or(|e| e.dir() != dir) {
+            self.notice = Some("no harness en este directorio".into());
+            return false;
+        }
+        // One orchestrator only: a launched instance gives way to the conversation.
+        let launched: Vec<String> = self
+            .interact
+            .pool
+            .by_role(crate::roles::Role::Orquestador)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        for id in launched {
+            if let Err(err) = self.interact.close(&id) {
+                self.notice = Some(format!("orquestador: no se pudo cerrar {id}: {err}"));
+                return false;
+            }
+        }
+        if let Some(state) = self.enrage.as_mut() {
+            state.sync_pool(&self.interact.pool);
+        }
+        self.interact
+            .bind_conversation(&meta.id, &meta.agent, &meta.model, &dir);
+        true
+    }
+
+    /// Creates and launches the orchestrator when Enrage has none (idempotent).
+    /// A launch failure becomes a notice; `r` retries it.
+    fn ensure_orchestrator(&mut self) {
+        let Some(state) = self.enrage.as_mut() else {
+            return;
         };
-        self.start_transition(direction);
+        let config = crate::config::AppConfig::load(&self.store_root).0;
+        let available = |id: &str| {
+            crate::orchestrator::executable_of(id)
+                .is_none_or(|exe| crate::agent::which::resolve_exe(exe).is_some())
+        };
+        if let Err(err) =
+            crate::orchestrator::ensure(&mut self.interact, state, &config, &available)
+        {
+            self.notice = Some(format!("orquestador: {err}"));
+        }
     }
 
     /// Keys while Enrage is active: Esc leaves, Tab/BackTab move the focus,
     /// the rest goes to the focused pipeline column or role panel.
     fn on_enrage_key(&mut self, key: KeyEvent) {
+        if self.on_menu_key(key) {
+            return;
+        }
+        self.on_enrage_key_inner(key);
+        self.after_menu_key();
+    }
+
+    fn on_enrage_key_inner(&mut self, key: KeyEvent) {
+        if self.on_enrage_block_key(key) {
+            return;
+        }
         let Some(state) = self.enrage.as_mut() else {
-            self.enrage_active = false;
+            self.leave_enrage();
             return;
         };
+        if state.viewer.prompting() {
+            match state.viewer.prompt_key(key) {
+                PromptOutcome::Submit(path) => {
+                    if let Err(err) = state.open_file(&path) {
+                        self.notice = Some(err);
+                    }
+                }
+                PromptOutcome::Pending | PromptOutcome::Cancel => {}
+            }
+            return;
+        }
         let outcome = self.interact.handle_key(key, state);
         if let Some(notice) = outcome.notice {
             self.notice = Some(notice);
+        }
+        if outcome.confirm.is_some() {
+            self.confirm = outcome.confirm;
         }
         if outcome.consumed {
             return;
         }
         match key.code {
-            KeyCode::Esc => self.enrage_active = false,
+            KeyCode::Esc => self.leave_enrage(),
             KeyCode::Tab => state.cycle_focus(true),
             KeyCode::BackTab => state.cycle_focus(false),
             KeyCode::Char('q')
@@ -516,7 +873,32 @@ impl App {
             {
                 self.should_quit = true
             }
-            code => state.handle_key(code),
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.viewer.open_prompt()
+            }
+            KeyCode::Enter if !state.viewer_focus && state.focus == 0 => {
+                let assigned = state.selected_card_id().and_then(|card| {
+                    self.interact
+                        .pool
+                        .list()
+                        .iter()
+                        .find(|i| i.feature.as_deref() == Some(card.as_str()))
+                        .map(|i| i.id.clone())
+                });
+                match assigned {
+                    Some(id) if state.open_instance(&id) => state.focus_viewer(),
+                    _ => {
+                        if let Some(notice) = state.handle_key(KeyCode::Enter) {
+                            self.notice = Some(notice);
+                        }
+                    }
+                }
+            }
+            code => {
+                if let Some(notice) = state.handle_key(code) {
+                    self.notice = Some(notice);
+                }
+            }
         }
     }
 
@@ -540,6 +922,7 @@ impl App {
         self.conversations = SessionStore::new(self.store_root.clone())
             .list()
             .unwrap_or_default();
+        self.load_saved_queues();
     }
 
     /// Persists a new session and lists it in the Conversaciones panel.
@@ -660,7 +1043,8 @@ impl App {
         }
 
         // While typing to an instance or filling the spawn prompt, every key goes there.
-        if self.enrage_active && self.interact.captures_input() {
+        let prompting = self.enrage.as_ref().is_some_and(|e| e.viewer.prompting());
+        if self.enrage_active && (self.interact.captures_input() || prompting) {
             self.on_enrage_key(key);
             return;
         }
@@ -672,6 +1056,16 @@ impl App {
         }
         if self.enrage_active {
             self.on_enrage_key(key);
+            return;
+        }
+
+        // Alt+M cycles the Claude Code narrator in a Claude Code conversation (feature 084).
+        if alt && key.code == KeyCode::Char('m') && self.active_agent() == Some("claude-code") {
+            self.cycle_narrator();
+            return;
+        }
+
+        if self.on_menu_key(key) {
             return;
         }
 
@@ -705,6 +1099,55 @@ impl App {
         } else if key.code == KeyCode::Char('q') && !ctrl && !alt {
             self.should_quit = true;
         }
+    }
+
+    /// Bracketed paste (feature 070): the text goes into the field that would
+    /// take typed keys, at the cursor. Nothing is sent or confirmed; the `/` and
+    /// `@` menus refresh with the new text.
+    pub fn on_paste(&mut self, text: &str) {
+        if self.transition.is_some() || self.confirm.is_some() {
+            return;
+        }
+        let truncated = if let Some(dialog) = self.dialog.as_mut() {
+            dialog.paste(text)
+        } else if self.viewer.is_some() {
+            return;
+        } else if let Some(prompt) = self.save_prompt.as_mut() {
+            prompt.paste(text)
+        } else if let Some(id) = self.active_picker_session() {
+            self.pickers
+                .get_mut(&id)
+                .is_some_and(|picker| picker.paste(text))
+        } else if let Some(settings) = self.settings.as_mut() {
+            settings.paste(text)
+        } else if self.open_detail.is_some() {
+            return;
+        } else if self.enrage_active {
+            self.enrage_paste(text)
+        } else if self.focus == Focus::Chat {
+            self.input.paste(text)
+        } else {
+            return;
+        };
+        if truncated {
+            self.notice = Some(format!(
+                "pegado recortado a {} caracteres",
+                crate::text_input::PASTE_MAX_CHARS
+            ));
+        }
+        self.after_menu_key();
+    }
+
+    /// Paste into Enrage: the file path prompt, else the typed line. Other
+    /// Enrage views take no text.
+    fn enrage_paste(&mut self, text: &str) -> bool {
+        let Some(state) = self.enrage.as_mut() else {
+            return false;
+        };
+        if state.viewer.prompting() {
+            return state.viewer.paste(text);
+        }
+        self.interact.paste(text)
     }
 
     /// Active session that has a question waiting, if any.
@@ -743,6 +1186,42 @@ impl App {
         }
     }
 
+    /// Reduced motion follows the Ajustes option live (054); the env override
+    /// keeps it on whatever the option says.
+    fn sync_reduced_motion(&mut self) {
+        if let Some(settings) = self.settings.as_ref() {
+            self.reduced_motion = self.reduced_motion_env || settings.reduced_motion();
+            // The chat options apply live to all three chats (feature 067).
+            self.interact.chat_cfg = settings.config.chat;
+            self.interact.orch.patrol_enabled = settings.config.patrol;
+            self.interact.orch.autoclear_enabled = settings.config.autoclear;
+            self.interact.orch.autoclear_tokens = settings.config.autoclear_tokens;
+            self.narrator = settings.config.narrator;
+        }
+        self.interact.reduced_motion = self.reduced_motion;
+    }
+
+    /// Agent kind of the active conversation, if any.
+    pub fn active_agent(&self) -> Option<&str> {
+        let id = self.active.as_deref()?;
+        self.conversations
+            .iter()
+            .find(|meta| meta.id == id)
+            .map(|meta| meta.agent.as_str())
+    }
+
+    /// Cycles the narrator (automatic, on, off) and saves it to `config.json`.
+    /// Only the Claude Code control calls it; the setting is read on every turn.
+    fn cycle_narrator(&mut self) {
+        let mut config = AppConfig::load(&self.store_root).0;
+        config.narrator = config.narrator.step(1);
+        self.narrator = config.narrator;
+        self.notice = Some(match config.save(&self.store_root) {
+            Ok(()) => format!("narrador de Claude: {}", config.narrator.label()),
+            Err(err) => format!("no se pudo guardar config.json: {err}"),
+        });
+    }
+
     /// Keys while the settings screen is open: Esc or F2 closes it, Up/Down select.
     fn on_settings_key(&mut self, key: KeyEvent) {
         let Some(settings) = self.settings.as_mut() else {
@@ -757,12 +1236,10 @@ impl App {
             KeyCode::Up => settings.select_prev(),
             KeyCode::Down => settings.select_next(),
             KeyCode::Tab => settings.toggle_field(),
-            KeyCode::Left if settings.field == crate::settings::Field::Permission => {
-                settings.cycle_mode(-1)
-            }
-            KeyCode::Right if settings.field == crate::settings::Field::Permission => {
-                settings.cycle_mode(1)
-            }
+            KeyCode::PageUp => settings.page(-1),
+            KeyCode::PageDown => settings.page(1),
+            KeyCode::Left if settings.arrows_cycle() => settings.step(-1),
+            KeyCode::Right if settings.arrows_cycle() => settings.step(1),
             KeyCode::Enter => settings.activate(),
             KeyCode::Char('q')
                 if !key
@@ -773,6 +1250,7 @@ impl App {
             }
             _ => {}
         }
+        self.sync_reduced_motion();
     }
 
     /// Opens the detail view of the highlighted agent.
@@ -800,16 +1278,24 @@ impl App {
         }
     }
 
-    /// Left click inside the Agents panel selects the row under the cursor and
-    /// focuses the panel. `screen` is the full terminal area.
+    /// Mouse entry point. A left click selects what is under the cursor; the
+    /// wheel scrolls the view (feature 048). `screen` is the full terminal area.
     pub fn on_mouse(&mut self, mouse: MouseEvent, screen: Rect) {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left)
-            || self.confirm.is_some()
-            || self.dialog.is_some()
-        {
+        if self.confirm.is_some() || self.dialog.is_some() {
             return;
         }
         let (columns, _) = ui::layout(screen);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.on_left_click(mouse, columns),
+            MouseEventKind::ScrollUp => self.on_wheel(mouse, columns, true),
+            MouseEventKind::ScrollDown => self.on_wheel(mouse, columns, false),
+            _ => {}
+        }
+    }
+
+    /// Left click inside the Agents panel selects the row under the cursor and
+    /// focuses the panel.
+    fn on_left_click(&mut self, mouse: MouseEvent, columns: [Rect; 3]) {
         if self.enrage_active {
             self.on_enrage_click(mouse, columns);
             return;
@@ -817,53 +1303,684 @@ impl App {
         if self.settings.is_some() || self.open_detail.is_some() {
             return;
         }
+        // The "ir abajo" button of the chat, as drawn last frame (feature 082).
+        if self
+            .jump_button
+            .get()
+            .is_some_and(|rect| rect.contains(Position::new(mouse.column, mouse.row)))
+        {
+            self.scroll = 0;
+            return;
+        }
+        // The narrator control of the chat title, as drawn last frame (feature 084).
+        if self
+            .narrator_button
+            .get()
+            .is_some_and(|rect| rect.contains(Position::new(mouse.column, mouse.row)))
+        {
+            self.cycle_narrator();
+            return;
+        }
         if self.on_chat_click(mouse.column, mouse.row) {
+            return;
+        }
+        if !self.modal_open() && self.on_queue_click(mouse.column, mouse.row, columns[1]) {
+            return;
+        }
+        if self.on_chat_input_click(mouse, columns) {
             return;
         }
         self.on_lifecycle_click(mouse, columns);
     }
 
-    /// Left click in Enrage: focuses the pipeline or role panel and selects the clicked instance.
+    /// Mouse wheel (`up` = towards older content, like PageUp). Routed in the
+    /// same order as `on_key`: the full-screen viewer, settings, the agent
+    /// detail, then the Enrage view under the cursor or else the chat.
+    /// Confirm and dialog block it (see `on_mouse`).
+    fn on_wheel(&mut self, mouse: MouseEvent, columns: [Rect; 3], up: bool) {
+        let lines = usize::from(WHEEL_LINES);
+        if let Some(viewer) = self.viewer.as_mut() {
+            if up {
+                viewer.scroll_up(lines);
+            } else {
+                viewer.scroll_down(lines);
+            }
+            return;
+        }
+        if self.save_prompt.is_some() {
+            return;
+        }
+        if let Some(settings) = self.settings.as_mut() {
+            // Scrolls the view; the selection stays where it is (feature 073).
+            if !settings.is_editing() {
+                let lines = WHEEL_LINES as isize;
+                settings.scroll_by(if up { -lines } else { lines });
+            }
+            return;
+        }
+        if let Some(id) = self.open_detail.as_ref() {
+            if let Some(detail) = self.details.get_mut(id) {
+                if up {
+                    detail.scroll_reasoning_up(lines);
+                } else {
+                    detail.scroll_reasoning_down(lines);
+                }
+            }
+            return;
+        }
+        if self.enrage_active {
+            self.on_enrage_wheel(mouse, columns, up);
+            return;
+        }
+        self.scroll_chat(up, WHEEL_LINES);
+    }
+
+    /// Wheel in Enrage: scrolls the orchestrator panel when it is under the
+    /// cursor, else a pipeline column, else the file or session tab of the viewer. Focus and selection do
+    /// not change; nothing moves anywhere else.
+    fn on_enrage_wheel(&mut self, mouse: MouseEvent, columns: [Rect; 3], up: bool) {
+        if self.interact.prompt.is_some() {
+            return;
+        }
+        let lines = usize::from(WHEEL_LINES);
+        let point = ratatui::layout::Position::new(mouse.column, mouse.row);
+        if orchestrator_panel(columns).contains(point) {
+            // Up = older rows (offset grows); down = newer, never below the tail.
+            let id = self.interact.orchestrator_id().unwrap_or_default();
+            self.interact.scroll_transcript(&id, up, lines);
+            return;
+        }
+        let Some(state) = self.enrage.as_mut() else {
+            return;
+        };
+        if state.wheel_pipeline(enrage_main(columns), mouse.column, mouse.row, up, lines) {
+            return;
+        }
+        let Some(id) = state.wheel(enrage_main(columns), mouse.column, mouse.row, up, lines) else {
+            return;
+        };
+        // Over the transcript of the session it scrolls the chat, as in the
+        // normal one; over the agent detail on top, its reasoning.
+        if self
+            .enrage_chat_at(columns, point)
+            .is_some_and(|(chat_id, _, _)| chat_id == id)
+        {
+            self.interact.scroll_transcript(&id, up, lines);
+            return;
+        }
+        if let Some(detail) = self.interact.details.get_mut(&id) {
+            if up {
+                detail.scroll_reasoning_up(lines);
+            } else {
+                detail.scroll_reasoning_down(lines);
+            }
+        }
+    }
+
+    /// Moves the chat view `lines` towards older messages (`up`) or towards the
+    /// newest ones. Never below the bottom.
+    fn scroll_chat(&mut self, up: bool, lines: u16) {
+        self.scroll = if up {
+            self.scroll.saturating_add(lines)
+        } else {
+            self.scroll.saturating_sub(lines)
+        };
+    }
+
+    /// Left click on the chat input box (not in Enrage): focuses the chat and puts
+    /// the cursor on the clicked cell (feature 050). False when the click is elsewhere.
+    fn on_chat_input_click(&mut self, mouse: MouseEvent, columns: [Rect; 3]) -> bool {
+        if self.modal_open() {
+            return false;
+        }
+        let text = ui::chat_input_text(self, columns[1]);
+        if !text.contains(Position::new(mouse.column, mouse.row)) {
+            return false;
+        }
+        self.focus = Focus::Chat;
+        self.input.place_cursor_at(text, mouse.column, mouse.row);
+        true
+    }
+
+    /// Left click in Enrage (features 048 to 050). Order: a click in the text box
+    /// being typed into moves its cursor; any other click leaves typing; the
+    /// orchestrator panel focuses itself and types, as `o` does; the pipeline and
+    /// the viewer take the click as `EnrageState::click`, and the message box of a
+    /// viewer agent tab starts typing to that agent. A spawn prompt ignores clicks
+    /// (confirm and dialog never reach here, see `on_mouse`).
     fn on_enrage_click(&mut self, mouse: MouseEvent, columns: [Rect; 3]) {
         if self.interact.prompt.is_some() {
             return;
         }
-        let main = Rect::new(
-            columns[0].x,
-            columns[0].y,
-            columns[2].right() - columns[0].x,
-            columns[0].height,
-        );
+        let point = Position::new(mouse.column, mouse.row);
+        if let Some((id, chat, from_bottom)) = self.enrage_chat_at(columns, point)
+            && interact::jump_button_hit(chat, from_bottom, mouse.column, mouse.row)
+        {
+            self.interact.set_transcript_offset(&id, 0);
+            return;
+        }
+        if self.on_enrage_queue_click(columns, mouse) {
+            return;
+        }
+        if self.interact.typing {
+            if self.place_typing_cursor(columns, mouse) {
+                return;
+            }
+            self.interact.stop_typing();
+        }
+        if let Some((id, chat, from_bottom)) = self.enrage_chat_at(columns, point) {
+            let cwd = self.enrage_cwd();
+            let layout = self
+                .interact
+                .transcript_layout(&id, usize::from(chat.width), &cwd);
+            if let Some(target) =
+                interact::hit_target(&layout, chat, from_bottom, mouse.column, mouse.row)
+            {
+                self.on_enrage_block_hit(&id, target, &cwd);
+                return;
+            }
+        }
         let Some(state) = self.enrage.as_mut() else {
             return;
         };
-        let (view, _) = interact::split_main(main, state.selected_instance_id().is_some());
-        state.click(view, mouse.column, mouse.row);
+        if orchestrator_panel(columns).contains(point) {
+            let outcome = self.interact.type_to_orchestrator(state);
+            if let Some(notice) = outcome.notice {
+                self.notice = Some(notice);
+            }
+            self.place_typing_cursor(columns, mouse);
+            return;
+        }
+        if !state.click(enrage_main(columns), mouse.column, mouse.row) {
+            return;
+        }
+        let agent_box = self
+            .viewer_agent_box(columns)
+            .filter(|(_, text)| text.contains(point));
+        if let Some((id, _)) = agent_box {
+            self.interact.start_typing(Some(id));
+            self.place_typing_cursor(columns, mouse);
+        }
+    }
+
+    /// Moves the cursor of the text being typed into to the clicked cell when the
+    /// click is inside its box. False when there is no such box under the cursor.
+    fn place_typing_cursor(&mut self, columns: [Rect; 3], mouse: MouseEvent) -> bool {
+        let point = Position::new(mouse.column, mouse.row);
+        match self.typing_box(columns) {
+            Some(text) if text.contains(point) => {
+                self.interact
+                    .input
+                    .place_cursor_at(text, mouse.column, mouse.row);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Text box of the message being typed to: the orchestrator line when typing
+    /// to the orchestrator, else the message box of the viewer's agent tab.
+    fn typing_box(&self, columns: [Rect; 3]) -> Option<Rect> {
+        let target = self.interact.typing_target()?;
+        if self.interact.orchestrator_id().as_deref() == Some(target) {
+            return Some(orchestrator::panel_input_text(
+                orchestrator_panel(columns),
+                &self.interact,
+            ));
+        }
+        self.viewer_agent_box(columns)
+            .filter(|(id, _)| id == target)
+            .map(|(_, text)| text)
+    }
+
+    /// Agent of the viewer's active tab and the area of its session view, when
+    /// the tab shows an agent session.
+    fn viewer_agent_content(&self, columns: [Rect; 3]) -> Option<(String, Rect)> {
+        let state = self.enrage.as_ref()?;
+        let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
+        let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
+        match &state.viewer.active_tab()?.content {
+            Content::Agent(id) => Some((id.clone(), content)),
+            Content::File(_) => None,
+        }
+    }
+
+    /// Agent of the viewer's active tab and the text box of its message box, when
+    /// the tab shows an agent session.
+    fn viewer_agent_box(&self, columns: [Rect; 3]) -> Option<(String, Rect)> {
+        let (id, content) = self.viewer_agent_content(columns)?;
+        let text = interact::session_input_text(content, &self.interact, &id);
+        Some((id, text))
+    }
+
+    /// Left click on a queue panel of Enrage (the orchestrator's or the viewer's
+    /// session): selects the row, double click edits it (feature 072). False
+    /// when the click is on no panel.
+    fn on_enrage_queue_click(&mut self, columns: [Rect; 3], mouse: MouseEvent) -> bool {
+        let orchestrator = self.interact.orchestrator_id().map(|id| {
+            let area = orchestrator::panel_queue(orchestrator_panel(columns), &self.interact);
+            (id, area, true)
+        });
+        let viewer = self.viewer_agent_content(columns).map(|(id, content)| {
+            let area = interact::session_queue(content, &self.interact, &id);
+            (id, area, false)
+        });
+        for (id, area, is_orchestrator) in orchestrator.into_iter().chain(viewer) {
+            let items = self.interact.queue_view(&id);
+            let selected = self
+                .interact
+                .queue_uis
+                .get(&id)
+                .and_then(|ui| ui.index_in(&items))
+                .unwrap_or(0);
+            let Some(row) =
+                crate::queue_panel::row_at(area, items.len(), selected, mouse.column, mouse.row)
+            else {
+                continue;
+            };
+            let Some(state) = self.enrage.as_mut() else {
+                return false;
+            };
+            if is_orchestrator {
+                self.interact.type_to_orchestrator(state);
+            } else {
+                state.click(enrage_main(columns), mouse.column, mouse.row);
+            }
+            let outcome = self.interact.queue_click(&id, row);
+            if outcome.notice.is_some() {
+                self.notice = outcome.notice;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Directory of the Enrage harness: where Enrage block buttons act.
+    fn enrage_cwd(&self) -> PathBuf {
+        self.enrage
+            .as_ref()
+            .map_or_else(|| self.session_cwd(), |state| state.dir().to_path_buf())
+    }
+
+    /// Transcript the block keys act on in Enrage: the orchestrator panel when it
+    /// has the focus, else the agent of the viewer's active tab (feature 051).
+    fn enrage_block_target(&self) -> Option<String> {
+        let state = self.enrage.as_ref()?;
+        if state.viewer_focus {
+            return state.viewer.active_agent().map(str::to_string);
+        }
+        let slot = state
+            .role_panels
+            .iter()
+            .position(|p| p.role == crate::roles::Role::Orquestador)?;
+        if state.focus != slot + 1 {
+            return None;
+        }
+        self.interact.orchestrator_id()
+    }
+
+    /// Block keys in Enrage (feature 051), same keys as the chat: Up/Down move
+    /// the focus, Enter toggles it, Esc clears it, `+`/`-` expand and collapse all,
+    /// and v/g/o/c run the buttons of an expanded block. Never while typing, so
+    /// letters always reach the input. False when the key is not a block key.
+    fn on_enrage_block_key(&mut self, key: KeyEvent) -> bool {
+        if self.interact.typing || self.interact.prompt.is_some() {
+            return false;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return false;
+        }
+        if self.enrage.as_ref().is_none_or(|s| s.viewer.prompting()) {
+            return false;
+        }
+        let Some(id) = self.enrage_block_target() else {
+            return false;
+        };
+        let cwd = self.enrage_cwd();
+        let items = blocks::items_for(
+            &self.interact.transcript(&id),
+            &id,
+            &self.interact.chat_cfg,
+            &self.interact.blocks,
+            false,
+        );
+        let focused = self
+            .interact
+            .blocks
+            .focus
+            .clone()
+            .filter(|f| items.iter().any(|(k, _)| k == f));
+        match key.code {
+            KeyCode::Up if !items.is_empty() => self.step_enrage_focus(&id, &items, -1, &cwd),
+            KeyCode::Down if !items.is_empty() => self.step_enrage_focus(&id, &items, 1, &cwd),
+            KeyCode::Esc if focused.is_some() => self.interact.blocks.focus = None,
+            KeyCode::Enter => match focused {
+                Some(key) => self.interact.blocks.toggle(&key),
+                None => return false,
+            },
+            KeyCode::Char(c) => {
+                let Some(key) = focused else {
+                    return false;
+                };
+                match c {
+                    'j' => self.step_enrage_focus(&id, &items, 1, &cwd),
+                    'k' => self.step_enrage_focus(&id, &items, -1, &cwd),
+                    '+' | '=' => self
+                        .interact
+                        .blocks
+                        .expand_all(items.iter().map(|(k, _)| k.clone())),
+                    '-' => self.interact.blocks.collapse_all(),
+                    _ => match Action::from_key(c) {
+                        Some(action) if self.interact.blocks.is_expanded(&key) => {
+                            if let Some((_, block)) = items.iter().find(|(k, _)| *k == key) {
+                                self.run_block_action_in(block, action, &cwd);
+                            }
+                        }
+                        _ => return false,
+                    },
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Moves the block focus by `delta` (from the first or last block when none
+    /// is focused) and scrolls the panel so it stays on screen.
+    fn step_enrage_focus(&mut self, id: &str, items: &[(String, Block)], delta: isize, cwd: &Path) {
+        let current = self
+            .interact
+            .blocks
+            .focus
+            .as_ref()
+            .and_then(|f| items.iter().position(|(k, _)| k == f));
+        let next = match current {
+            None if delta < 0 => items.len() - 1,
+            None => 0,
+            Some(i) => (i as isize + delta).clamp(0, items.len() as isize - 1) as usize,
+        };
+        self.interact.blocks.focus = Some(items[next].0.clone());
+        self.reveal_enrage_focus(id, cwd);
+    }
+
+    /// Keeps the focused block row on screen in the orchestrator panel (the only
+    /// Enrage transcript with a scroll offset).
+    fn reveal_enrage_focus(&mut self, id: &str, cwd: &Path) {
+        if self.interact.orchestrator_id().as_deref() != Some(id) {
+            return;
+        }
+        let Some(key) = self.interact.blocks.focus.clone() else {
+            return;
+        };
+        let (width, height) = self.interact.orch_view.get();
+        if height == 0 {
+            return;
+        }
+        let layout = self.interact.transcript_layout(id, usize::from(width), cwd);
+        let Some(row) = layout
+            .block_rows
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, row)| *row)
+        else {
+            return;
+        };
+        let visible = usize::from(height);
+        let total = layout.lines.len();
+        let top = interact::chat_top(total, visible, self.interact.orch_scroll.get());
+        let new_top = if row < top {
+            row
+        } else if row >= top + visible {
+            row + 1 - visible
+        } else {
+            top
+        };
+        let max = total.saturating_sub(visible);
+        self.interact.orch_scroll.set(max - new_top.min(max));
+    }
+
+    /// Applies a click on a block row of an Enrage transcript (feature 051).
+    fn on_enrage_block_hit(&mut self, id: &str, target: blocks::HitTarget, cwd: &Path) {
+        let items = blocks::items(&self.interact.transcript(id), id);
+        let key = match &target {
+            HitTarget::Toggle(k) | HitTarget::More(k) | HitTarget::Action(k, _) => k.clone(),
+        };
+        self.interact.blocks.focus = Some(key.clone());
+        match target {
+            HitTarget::Toggle(_) => self.interact.blocks.toggle(&key),
+            HitTarget::More(_) => self.interact.blocks.toggle_full(&key),
+            HitTarget::Action(_, action) => {
+                if let Some((_, block)) = items.iter().find(|(k, _)| *k == key) {
+                    self.run_block_action_in(block, action, cwd);
+                }
+            }
+        }
+    }
+
+    /// Transcript under a click in Enrage with its chat rect and the rows skipped
+    /// from its tail: the orchestrator panel, or the viewer's active agent tab.
+    fn enrage_chat_at(&self, columns: [Rect; 3], point: Position) -> Option<(String, Rect, usize)> {
+        let panel = orchestrator_panel(columns);
+        if panel.contains(point) {
+            let [chat, _] = orchestrator::panel_parts(panel, &self.interact);
+            if !chat.contains(point) {
+                return None;
+            }
+            let id = self.interact.orchestrator_id()?;
+            return Some((id, chat, self.interact.orch_scroll.get()));
+        }
+        let state = self.enrage.as_ref()?;
+        let id = state.viewer.active_agent()?.to_string();
+        let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
+        let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
+        let chat = interact::session_chat_area(content, &self.interact, &id);
+        let from_bottom = self.interact.transcript_offset(&id);
+        chat.contains(point).then_some((id, chat, from_bottom))
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
+        self.on_chat_key_inner(key);
+        self.after_menu_key();
+    }
+
+    fn on_chat_key_inner(&mut self, key: KeyEvent) {
+        if self.on_queue_key(key) {
+            return;
+        }
         if self.on_block_key(key) {
+            return;
+        }
+        if self.on_queue_esc(key) {
+            return;
+        }
+        if key.code == KeyCode::End && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Ctrl+End: back to the tail and follow the new messages (feature 082).
+            self.scroll = 0;
             return;
         }
         let newline = key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        // Ctrl or Alt with arrows and Backspace work by word; Ctrl or Alt with a letter is no text.
+        let word = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Enter if newline => self.input.push('\n'),
+            KeyCode::Enter if newline => self.input.insert('\n'),
             KeyCode::Enter => self.send(),
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.input.push(c)
-            }
-            KeyCode::Backspace => {
-                self.input.pop();
-            }
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(PAGE_LINES),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE_LINES),
+            KeyCode::Char(c) if !word || is_text_key(&key).is_some() => self.input.insert(c),
+            KeyCode::Backspace if word => self.input.delete_word_back(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left if word => self.input.word_left(),
+            KeyCode::Left => self.input.left(),
+            KeyCode::Right if word => self.input.word_right(),
+            KeyCode::Right => self.input.right(),
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Up => self.input.up(),
+            KeyCode::Down => self.input.down(),
+            KeyCode::PageUp => self.scroll_chat(true, PAGE_LINES),
+            KeyCode::PageDown => self.scroll_chat(false, PAGE_LINES),
             _ => {}
+        }
+    }
+
+    /// Agent whose skills the `/` menu offers, and the folder it scans: the active
+    /// conversation's agent (orchestrator chat and Enrage included), else Claude Code.
+    fn skill_target(&self) -> (crate::dialog::AgentKind, PathBuf) {
+        let agent = self
+            .active
+            .as_ref()
+            .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
+            .and_then(|c| crate::skills::agent_from_id(&c.agent))
+            .unwrap_or(crate::dialog::AgentKind::ClaudeCode);
+        (crate::skills::skill_source(agent), self.session_cwd())
+    }
+
+    /// The input that takes the `/` or `@` menu: the chat box when it has focus,
+    /// else the Enrage input being typed to (orchestrator or instance).
+    fn menu_field(&self) -> Option<MenuField> {
+        if self.enrage_active {
+            (self.interact.typing && self.interact.prompt.is_none()).then_some(MenuField::Interact)
+        } else {
+            (self.focus == Focus::Chat).then_some(MenuField::Chat)
+        }
+    }
+
+    fn menu_text(&self, field: MenuField) -> &TextInput {
+        match field {
+            MenuField::Chat => &self.input,
+            MenuField::Interact => &self.interact.input,
+        }
+    }
+
+    fn menu_text_mut(&mut self, field: MenuField) -> &mut TextInput {
+        match field {
+            MenuField::Chat => &mut self.input,
+            MenuField::Interact => &mut self.interact.input,
+        }
+    }
+
+    /// The word before the cursor when it starts with `/` (skills) or `@` (files).
+    /// A word has one first character, so at most one menu is open.
+    fn menu_word(&self, field: MenuField) -> Option<MenuWord> {
+        let before = self.menu_text(field).before_cursor();
+        let (kind, (start, query)) = match completion::trigger_query(before, '/') {
+            Some(found) => (MenuKind::Skills, found),
+            None => (MenuKind::Files, completion::trigger_query(before, '@')?),
+        };
+        Some(MenuWord {
+            kind,
+            start,
+            query: query.to_string(),
+        })
+    }
+
+    /// Skills matching the `/` query of `field`, when that field's menu is open.
+    pub fn menu_view(&self, field: MenuField) -> Option<crate::skills::MenuView> {
+        if self.menu_field() != Some(field) {
+            return None;
+        }
+        let word = self.menu_word(field)?;
+        if self.menu_dismissed == Some((field, word.start, word.kind)) {
+            return None;
+        }
+        let (title, noun, loading, rows) = match word.kind {
+            MenuKind::Skills => {
+                let (agent, cwd) = self.skill_target();
+                let cached = self.skills.get(agent, &cwd);
+                let found =
+                    cached.map_or_else(Vec::new, |all| crate::skills::filter(all, &word.query));
+                let rows = crate::skills::skill_rows(crate::skills::prefix(agent)?, &found);
+                ("Skills", "skills", cached.is_none(), rows)
+            }
+            MenuKind::Files => {
+                let cached = self.files.get(&self.session_cwd());
+                let found =
+                    cached.map_or_else(Vec::new, |all| crate::files::filter(all, &word.query));
+                let rows = crate::files::menu_rows(&found);
+                ("Archivos", "archivos", cached.is_none(), rows)
+            }
+        };
+        Some(crate::skills::MenuView {
+            title,
+            noun,
+            selected: self.menu_selected.min(rows.len().saturating_sub(1)),
+            loading,
+            rows,
+        })
+    }
+
+    /// Box the Enrage `/` menu opens above: the orchestrator's typing row, or the
+    /// message box of the viewer's session tab. `None` when the input is not on screen.
+    pub fn enrage_menu_anchor(&self, columns: [Rect; 3]) -> Option<Rect> {
+        let target = self.interact.typing_target()?;
+        if self.interact.orchestrator_id().as_deref() == Some(target) {
+            return Some(orchestrator::panel_parts(orchestrator_panel(columns), &self.interact)[1]);
+        }
+        let state = self.enrage.as_ref()?;
+        if state.viewer.active_agent() != Some(target) {
+            return None;
+        }
+        let [_, _, _, viewer] = crate::enrage::areas(enrage_main(columns));
+        let [_, content, _] = crate::enrage_viewer::parts(&state.viewer, viewer);
+        Some(interact::session_input_box(content, &self.interact, target))
+    }
+
+    /// Keys for the open `/` dropdown. True when the key was consumed.
+    fn on_menu_key(&mut self, key: KeyEvent) -> bool {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+        {
+            return false;
+        }
+        let Some(field) = self.menu_field() else {
+            return false;
+        };
+        let Some(view) = self.menu_view(field) else {
+            return false;
+        };
+        let Some(word) = self.menu_word(field) else {
+            return false;
+        };
+        let count = view.rows.len();
+        let selected = view.selected;
+        match key.code {
+            KeyCode::Esc => self.menu_dismissed = Some((field, word.start, word.kind)),
+            KeyCode::Down if count > 0 => self.menu_selected = (selected + 1) % count,
+            KeyCode::Up if count > 0 => self.menu_selected = (selected + count - 1) % count,
+            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL && count > 0 => {
+                self.menu_selected = (selected + 1) % count
+            }
+            KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL && count > 0 => {
+                self.menu_selected = (selected + count - 1) % count
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                let Some(insert) = view.rows.get(selected).map(|row| row.insert.clone()) else {
+                    return false;
+                };
+                self.menu_text_mut(field)
+                    .replace_before_cursor(word.start, &insert);
+                self.menu_selected = 0;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Runs after each key of a text field: the menu selection starts again, and a
+    /// dismissed menu reopens once its word is gone.
+    fn after_menu_key(&mut self) {
+        self.menu_selected = 0;
+        if let Some((field, start, kind)) = self.menu_dismissed
+            && self.menu_word(field).map(|w| (w.start, w.kind)) != Some((start, kind))
+        {
+            self.menu_dismissed = None;
         }
     }
 
@@ -899,16 +2016,36 @@ impl App {
             agent,
             state: &self.blocks,
             cwd: &self.session_cwd(),
+            chat: self.interact.chat_cfg,
+            thinking: self
+                .active_busy()
+                .then(|| spinner_frame(self.reduced_motion)),
+        })
+    }
+
+    /// True while the active conversation's agent is working on a turn.
+    fn active_busy(&self) -> bool {
+        self.active.as_deref().is_some_and(|id| {
+            self.agents
+                .agents
+                .iter()
+                .any(|a| a.id == id && a.status == Status::Running)
         })
     }
 
     /// Moves the block focus by `delta` blocks; false when the chat has none.
     fn move_block_focus(&mut self, delta: isize) -> bool {
         let session = self.session_key();
-        let keys: Vec<String> = blocks::items(&self.messages, &session)
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
+        let keys: Vec<String> = blocks::items_for(
+            &self.messages,
+            &session,
+            &self.interact.chat_cfg,
+            &self.blocks,
+            false,
+        )
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
         if keys.is_empty() {
             return false;
         }
@@ -944,7 +2081,7 @@ impl App {
         };
         let visible = (height as usize).max(1);
         let max_scroll = layout.lines.len().saturating_sub(visible);
-        let top = max_scroll - (self.scroll as usize).min(max_scroll);
+        let top = interact::chat_top(layout.lines.len(), visible, self.scroll as usize);
         let new_top = if row < top {
             row
         } else if row >= top + visible {
@@ -957,9 +2094,15 @@ impl App {
 
     fn expand_all_blocks(&mut self) {
         let session = self.session_key();
-        let keys = blocks::items(&self.messages, &session)
-            .into_iter()
-            .map(|(key, _)| key);
+        let keys = blocks::items_for(
+            &self.messages,
+            &session,
+            &self.interact.chat_cfg,
+            &self.blocks,
+            true,
+        )
+        .into_iter()
+        .map(|(key, _)| key);
         self.blocks.expand_all(keys);
     }
 
@@ -1025,19 +2168,28 @@ impl App {
             return;
         };
         let cwd = self.session_cwd();
-        if !actions::available(&block, &cwd).contains(&action) {
+        self.run_block_action_in(&block, action, &cwd);
+    }
+
+    /// Runs `action` on `block`, paths relative to `cwd`; a button that does not
+    /// apply becomes a notice (shared by the chat and Enrage, feature 051).
+    fn run_block_action_in(&mut self, block: &Block, action: Action, cwd: &Path) {
+        if !actions::available(block, cwd).contains(&action) {
             self.notice = Some(format!("{} no disponible en este bloque", action.label()));
             return;
         }
         let ctx = actions::Ctx {
-            cwd: &cwd,
+            cwd,
             temp_dir: &self.temp_dir,
             launcher: self.launcher.as_ref(),
             save_dir: self.save_dir.as_deref(),
         };
-        match actions::run(action, &block, &ctx) {
+        match actions::run(action, block, &ctx) {
             Ok(actions::Outcome::View { title, text }) => {
-                self.viewer = Some(Viewer::new(&title, &text));
+                match self.enrage.as_mut().filter(|_| self.enrage_active) {
+                    Some(enrage) => enrage.open_text(&title, &text),
+                    None => self.viewer = Some(Viewer::new(&title, &text)),
+                }
             }
             Ok(actions::Outcome::Notice(text)) => self.notice = Some(text),
             Ok(actions::Outcome::Save(prompt)) => self.save_prompt = Some(prompt),
@@ -1090,7 +2242,7 @@ impl App {
     /// Moves the input into the chat and hands it to the active conversation's
     /// adapter. Blank input is ignored; without a conversation a notice is shown.
     fn send(&mut self) {
-        if self.input.trim().is_empty() {
+        if self.input.as_str().trim().is_empty() {
             return;
         }
         let Some(meta) = self
@@ -1102,15 +2254,24 @@ impl App {
             self.notice = Some("sin conversacion activa: Ctrl+N crea una".into());
             return;
         };
-        let text = std::mem::take(&mut self.input);
+        if self.finish_queue_edit(&meta.id) {
+            return;
+        }
+        if self.queue_blocks_send(&meta.id) {
+            return;
+        }
+        let text = self.input.take();
         self.send_user_text(&meta, text);
     }
 
-    /// Adds `text` to the chat of `meta` as a user message and hands it to its adapter.
+    /// Adds `text` to the chat of `meta` as a user message and hands it to its
+    /// adapter, through the message queue unless "enviar directo" is on (071).
     fn send_user_text(&mut self, meta: &SessionMeta, text: String) {
-        self.chat_mut(&meta.id)
-            .push(ChatMessage::new(Role::User, text.clone()));
-        self.scroll = 0;
+        self.submit_text(meta, text);
+    }
+
+    /// Hands `text` to the adapter of `meta` without touching the visible chat.
+    fn dispatch_text(&mut self, meta: &SessionMeta, text: String) -> bool {
         self.streaming.remove(&meta.id);
         self.closed.remove(&meta.id);
         self.restore_agent_row(meta);
@@ -1119,7 +2280,9 @@ impl App {
         if let Err(err) = self.hub.send(meta, text) {
             self.set_status(&meta.id, Status::Error);
             self.notice = Some(format!("{}: {err}", meta.title));
+            return false;
         }
+        true
     }
 }
 
@@ -1155,11 +2318,25 @@ impl Default for App {
     }
 }
 
+/// Main area of the Enrage mode (all three columns).
+fn enrage_main(columns: [Rect; 3]) -> Rect {
+    Rect::new(
+        columns[0].x,
+        columns[0].y,
+        columns[2].right() - columns[0].x,
+        columns[0].height,
+    )
+}
+
+/// Orchestrator panel of the Enrage view: below the pipeline, left column.
+fn orchestrator_panel(columns: [Rect; 3]) -> Rect {
+    crate::enrage::areas(enrage_main(columns))[2]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::enrage::test_support::{FakeHarness, HISTORY};
-    use crate::roles::pool::RolePool;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::from(code)
@@ -1184,12 +2361,38 @@ mod tests {
     }
 
     #[test]
+    fn usage_for_picks_the_source_by_agent_kind() {
+        use crate::usage::{UsageMonitor, UsageSnapshot, UsageWindow};
+        let snap = |pct: f32| UsageSnapshot {
+            windows: vec![UsageWindow {
+                label: "5h".into(),
+                percent: pct,
+                resets_in: None,
+                cap_percent: None,
+            }],
+            ..Default::default()
+        };
+        let mut app = App::new();
+        app.usage_claude = UsageMonitor::fixed(Some(snap(40.0)));
+        app.usage_codex = UsageMonitor::fixed(Some(snap(70.0)));
+        assert_eq!(app.usage_for("claude-code"), Some(snap(40.0)));
+        assert_eq!(app.usage_for("codex"), Some(snap(70.0)));
+        for agent in ["strata", "opencode", "pi", ""] {
+            assert_eq!(app.usage_for(agent), None, "{agent}");
+        }
+        // No data from one source means no bar there; the other source is unaffected.
+        app.usage_codex = UsageMonitor::fixed(None);
+        assert_eq!(app.usage_for("codex"), None);
+        assert_eq!(app.usage_for("claude-code"), Some(snap(40.0)));
+    }
+
+    #[test]
     fn q_types_into_chat_input() {
         let mut app = App::new();
         assert_eq!(app.focus, Focus::Chat);
         app.on_key(key(KeyCode::Char('q')));
         assert!(!app.should_quit);
-        assert_eq!(app.input, "q");
+        assert_eq!(app.input.as_str(), "q");
     }
 
     #[test]
@@ -1262,7 +2465,50 @@ mod tests {
     fn typing_appends_to_input() {
         let mut app = App::new();
         type_str(&mut app, "hola");
-        assert_eq!(app.input, "hola");
+        assert_eq!(app.input.as_str(), "hola");
+    }
+
+    #[test]
+    fn arrows_move_the_cursor_and_typing_goes_there() {
+        let mut app = App::new();
+        type_str(&mut app, "abcdef");
+        for _ in 0..3 {
+            app.on_key(key(KeyCode::Left));
+        }
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(app.input.as_str(), "abcXdef");
+        app.on_key(key(KeyCode::Home));
+        app.on_key(key(KeyCode::Delete));
+        assert_eq!(app.input.as_str(), "bcXdef");
+        app.on_key(key(KeyCode::End));
+        app.on_key(key(KeyCode::Backspace));
+        assert_eq!(app.input.as_str(), "bcXde");
+    }
+
+    #[test]
+    fn ctrl_left_moves_by_word_and_ctrl_backspace_removes_it() {
+        let mut app = App::new();
+        type_str(&mut app, "uno dos");
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(app.input.as_str(), "uno Xdos");
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(
+            app.input.as_str(),
+            "uno dos",
+            "removes the typed X back to the word start"
+        );
+    }
+
+    #[test]
+    fn up_and_down_move_between_rows_of_a_multiline_input() {
+        let mut app = App::new();
+        type_str(&mut app, "uno");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_str(&mut app, "dos");
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(app.input.as_str(), "unoX\ndos");
     }
 
     #[test]
@@ -1270,12 +2516,12 @@ mod tests {
         let mut app = App::new();
         type_str(&mut app, "hola");
         app.on_key(key(KeyCode::Backspace));
-        assert_eq!(app.input, "hol");
+        assert_eq!(app.input.as_str(), "hol");
         app.on_key(key(KeyCode::Backspace));
         app.on_key(key(KeyCode::Backspace));
         app.on_key(key(KeyCode::Backspace));
         app.on_key(key(KeyCode::Backspace)); // extra presses on empty input are harmless
-        assert_eq!(app.input, "");
+        assert_eq!(app.input.as_str(), "");
     }
 
     #[test]
@@ -1286,8 +2532,28 @@ mod tests {
         type_str(&mut app, "b");
         app.on_key(with_mods(KeyCode::Enter, KeyModifiers::ALT));
         type_str(&mut app, "c");
-        assert_eq!(app.input, "a\nb\nc");
+        assert_eq!(app.input.as_str(), "a\nb\nc");
         assert!(app.messages.is_empty(), "newline must not send");
+    }
+
+    #[test]
+    fn altgr_chars_are_typed_into_chat_input() {
+        let mut app = App::new();
+        app.on_key(with_mods(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.on_key(with_mods(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(app.input.as_str(), "@A");
+    }
+
+    #[test]
+    fn ctrl_or_alt_alone_with_a_letter_is_not_typed_into_chat_input() {
+        let mut app = App::new();
+        type_str(&mut app, "x");
+        app.on_key(with_mods(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.on_key(with_mods(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(app.input.as_str(), "x");
     }
 
     #[test]
@@ -1295,7 +2561,7 @@ mod tests {
         let mut app = App::new();
         type_str(&mut app, "hola");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.input, "hola");
+        assert_eq!(app.input.as_str(), "hola");
         assert!(app.messages.is_empty());
         assert!(app.notice.is_some());
     }
@@ -1314,7 +2580,7 @@ mod tests {
         let mut app = live_app(&root, Vec::new(), None);
         type_str(&mut app, "hola");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.input, "");
+        assert_eq!(app.input.as_str(), "");
         assert_eq!(app.messages.len(), 1);
         let last = app.messages.last().unwrap();
         assert_eq!(last.role, Role::User);
@@ -1470,6 +2736,611 @@ mod tests {
         assert_eq!(app.focus, Focus::Chat);
     }
 
+    fn wheel_screen() -> Rect {
+        Rect::new(0, 0, 120, 40)
+    }
+
+    /// One wheel notch at (`x`, `y`): `up` = ScrollUp, else ScrollDown.
+    fn turn(app: &mut App, up: bool, x: u16, y: u16) {
+        let kind = if up {
+            MouseEventKind::ScrollUp
+        } else {
+            MouseEventKind::ScrollDown
+        };
+        let mouse = MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(mouse, wheel_screen());
+    }
+
+    #[test]
+    fn wheel_scrolls_chat_up_and_never_below_bottom() {
+        let mut app = App::new();
+        turn(&mut app, true, 60, 10);
+        assert_eq!(app.scroll, WHEEL_LINES);
+        turn(&mut app, true, 60, 10);
+        assert_eq!(app.scroll, WHEEL_LINES * 2);
+        turn(&mut app, false, 60, 10);
+        assert_eq!(app.scroll, WHEEL_LINES);
+        for _ in 0..3 {
+            turn(&mut app, false, 60, 10);
+        }
+        assert_eq!(app.scroll, 0, "scroll never goes below the bottom");
+    }
+
+    #[test]
+    fn ctrl_end_returns_the_chat_to_the_bottom() {
+        let mut app = App::new();
+        turn(&mut app, true, 60, 10);
+        assert!(app.scroll > 0);
+        app.on_key(with_mods(KeyCode::End, KeyModifiers::CONTROL));
+        assert_eq!(app.scroll, 0, "Ctrl+End follows the newest rows again");
+    }
+
+    #[test]
+    fn clicking_the_jump_button_returns_the_chat_to_the_bottom() {
+        let mut app = App::new();
+        for i in 0..60 {
+            app.messages
+                .push(ChatMessage::new(Role::User, format!("mensaje {i}")));
+        }
+        app.scroll = 5;
+        // Draw once so the button rect of this frame is stored.
+        let _ = draw_text(&app);
+        let button = app.jump_button.get().expect("scrolled up: button drawn");
+        left_click(&mut app, button.x, button.y);
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn wheel_moves_full_screen_viewer_within_both_ends() {
+        let mut app = App::new();
+        let text = (0..30)
+            .map(|i| format!("linea {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.viewer = Some(Viewer::new("notas", &text));
+        // 30 lines and 20 rows shown: the last page starts at line 10.
+        for _ in 0..10 {
+            turn(&mut app, false, 60, 10);
+        }
+        assert_eq!(
+            app.viewer.as_ref().unwrap().scroll,
+            10,
+            "clamped at the end"
+        );
+        for _ in 0..10 {
+            turn(&mut app, true, 60, 10);
+        }
+        assert_eq!(app.viewer.as_ref().unwrap().scroll, 0, "clamped at the top");
+        assert_eq!(app.scroll, 0, "chat untouched while the viewer is open");
+    }
+
+    #[test]
+    fn wheel_moves_open_agent_detail_reasoning() {
+        let mut app = App::seeded();
+        app.open_detail = Some("claude-1".into());
+        turn(&mut app, true, 60, 10);
+        assert_eq!(
+            app.details["claude-1"].reasoning_scroll,
+            usize::from(WHEEL_LINES)
+        );
+        for _ in 0..3 {
+            turn(&mut app, false, 60, 10);
+        }
+        assert_eq!(app.details["claude-1"].reasoning_scroll, 0);
+        assert_eq!(app.scroll, 0, "chat untouched while the detail is open");
+    }
+
+    #[test]
+    fn wheel_scrolls_settings_view_and_keeps_selection() {
+        let root = temp_store_root("wheel-settings");
+        let mut app = App::new();
+        app.settings = Some(SettingsScreen::open(root.clone()));
+        turn(&mut app, false, 60, 10);
+        let settings = app.settings.as_ref().unwrap();
+        assert_eq!(settings.selected, 0, "wheel does not select");
+        assert_eq!(settings.scroll_offset(), usize::from(WHEEL_LINES));
+        turn(&mut app, true, 60, 10);
+        assert_eq!(app.settings.as_ref().unwrap().scroll_offset(), 0);
+        turn(&mut app, true, 60, 10);
+        assert_eq!(
+            app.settings.as_ref().unwrap().scroll_offset(),
+            0,
+            "not below the top"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn wheel_is_blocked_by_confirm_and_dialog() {
+        let mut app = App::new();
+        app.dialog = Some(NewConversationDialog::new());
+        turn(&mut app, true, 60, 10);
+        assert_eq!(app.scroll, 0);
+        app.dialog = None;
+        app.confirm = Some(ConfirmModal::new(
+            crate::confirm::ConfirmAction::DeleteAgent("x".into()),
+            "Borrar",
+            "¿seguro?",
+        ));
+        turn(&mut app, true, 60, 10);
+        assert_eq!(app.scroll, 0);
+        assert!(app.confirm.is_some(), "the wheel does not answer the modal");
+    }
+
+    #[test]
+    fn wheel_in_enrage_scrolls_only_the_viewer_under_the_cursor() {
+        let fx = FakeHarness::new("wheel-enrage", HISTORY);
+        let mut app = enrage_app("wheel-enrage", &fx);
+        app.interact
+            .spawn(crate::roles::Role::Programador, "claude", "haiku")
+            .unwrap();
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
+        app.enrage_active = true;
+
+        let (columns, _) = ui::layout(wheel_screen());
+        let [_, pipeline, _, viewer] = crate::enrage::areas(enrage_main(columns));
+        let on_pipeline = (pipeline.x + 1, pipeline.y + 1);
+        let on_viewer = (viewer.x + 1, viewer.y + 1);
+
+        let text = (0..60)
+            .map(|i| format!("fila {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.enrage.as_mut().unwrap().open_text("doc.txt", &text);
+        let doc_scroll = |app: &App| match &app.enrage.as_ref().unwrap().viewer.tabs[0].content {
+            crate::enrage_viewer::Content::File(doc) => doc.scroll,
+            crate::enrage_viewer::Content::Agent(_) => panic!("expected a file tab"),
+        };
+        let focus_before = app.enrage.as_ref().unwrap().focus;
+
+        turn(&mut app, false, on_pipeline.0, on_pipeline.1);
+        assert_eq!(doc_scroll(&app), 0, "pipeline has no scroll");
+
+        turn(&mut app, false, on_viewer.0, on_viewer.1);
+        assert_eq!(doc_scroll(&app), usize::from(WHEEL_LINES));
+        turn(&mut app, true, on_viewer.0, on_viewer.1);
+        assert_eq!(doc_scroll(&app), 0);
+        assert_eq!(app.scroll, 0, "chat is not shown in Enrage");
+        assert_eq!(
+            app.enrage.as_ref().unwrap().focus,
+            focus_before,
+            "focus kept"
+        );
+
+        // An agent tab scrolls its session reasoning instead.
+        app.enrage.as_mut().unwrap().open_instance("programador-1");
+        app.enrage.as_mut().unwrap().focus_viewer();
+        let info = AgentInfo::new("programador-1", "programador-1", "haiku", Status::Idle);
+        app.interact
+            .details
+            .insert("programador-1".into(), AgentDetail::new(&info));
+        turn(&mut app, true, on_viewer.0, on_viewer.1);
+        assert_eq!(
+            app.interact.details["programador-1"].reasoning_scroll,
+            usize::from(WHEEL_LINES)
+        );
+    }
+
+    #[test]
+    fn wheel_over_orchestrator_panel_moves_only_its_offset() {
+        let fx = FakeHarness::new("wheel-orch", HISTORY);
+        let mut app = enrage_app("wheel-orch", &fx);
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
+        app.enrage_active = true;
+
+        let (columns, _) = ui::layout(wheel_screen());
+        let panel = orchestrator_panel(columns);
+        let on_panel = (panel.x + 1, panel.y + 1);
+        let [_, pipeline, _, viewer] = crate::enrage::areas(enrage_main(columns));
+        let offset = |app: &App| app.interact.orch_scroll.get();
+
+        turn(&mut app, true, on_panel.0, on_panel.1);
+        assert_eq!(offset(&app), usize::from(WHEEL_LINES), "up = older");
+        turn(&mut app, true, on_panel.0, on_panel.1);
+        assert_eq!(offset(&app), usize::from(WHEEL_LINES) * 2);
+        turn(&mut app, false, on_panel.0, on_panel.1);
+        assert_eq!(offset(&app), usize::from(WHEEL_LINES), "down = newer");
+        for _ in 0..3 {
+            turn(&mut app, false, on_panel.0, on_panel.1);
+        }
+        assert_eq!(offset(&app), 0, "never below the tail");
+
+        turn(&mut app, true, pipeline.x + 1, pipeline.y + 1);
+        turn(&mut app, true, viewer.x + 1, viewer.y + 1);
+        assert_eq!(offset(&app), 0, "wheel elsewhere does not move the panel");
+        assert_eq!(app.scroll, 0, "chat untouched");
+    }
+
+    #[test]
+    fn wheel_over_pipeline_column_scrolls_only_that_column() {
+        use crate::roles::Role as R;
+        let cards: String = (0..12)
+            .map(|i| format!("{i:03}|slug|PENDING|backend||\n"))
+            .collect();
+        let history = format!("id|slug|state|role|commit|commit_url\n{cards}");
+        let (mut app, _fx) = enrage_app_with(
+            "wheel-pipe-074",
+            &history,
+            vec![R::Orquestador, R::Programador],
+        );
+        let (pipeline, viewer, panel) = enrage_areas();
+        let columns = crate::pipeline::column_areas(pipeline);
+        let on_first = (columns[0].x + 1, columns[0].y + 1);
+        let on_second = (columns[1].x + 1, columns[1].y + 1);
+
+        let text = (0..60)
+            .map(|i| format!("fila {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.enrage.as_mut().unwrap().open_text("doc.txt", &text);
+        let cursor = |app: &App| app.enrage.as_ref().unwrap().view.cursor.clone();
+        let doc_scroll = |app: &App| match &app.enrage.as_ref().unwrap().viewer.tabs[0].content {
+            crate::enrage_viewer::Content::File(doc) => doc.scroll,
+            crate::enrage_viewer::Content::Agent(_) => panic!("expected a file tab"),
+        };
+        let before = cursor(&app);
+        let focus_before = app.enrage.as_ref().unwrap().focus;
+
+        // One notch = one card (WHEEL_LINES is less than a card height).
+        turn(&mut app, false, on_first.0, on_first.1);
+        turn(&mut app, false, on_first.0, on_first.1);
+        assert_eq!(cursor(&app).scroll[0], 2, "two notches down");
+        assert_eq!(cursor(&app).rows, before.rows, "selection not moved");
+        assert_eq!(cursor(&app).column, before.column, "column not changed");
+        assert_eq!(
+            app.enrage.as_ref().unwrap().focus,
+            focus_before,
+            "focus kept"
+        );
+        turn(&mut app, true, on_first.0, on_first.1);
+        assert_eq!(cursor(&app).scroll[0], 1, "up = towards the first card");
+
+        turn(&mut app, false, on_second.0, on_second.1);
+        assert_eq!(cursor(&app).scroll[0], 1, "other column untouched");
+        assert_eq!(
+            cursor(&app).scroll[1],
+            0,
+            "empty column has nothing to scroll"
+        );
+
+        let doc_before = doc_scroll(&app);
+        turn(&mut app, false, viewer.x + 1, viewer.y + 1);
+        assert_eq!(doc_scroll(&app), doc_before + usize::from(WHEEL_LINES));
+        assert_eq!(
+            cursor(&app).scroll[0],
+            1,
+            "viewer wheel leaves the pipeline"
+        );
+
+        let offset = |app: &App| app.interact.orch_scroll.get();
+        let orch_before = offset(&app);
+        turn(&mut app, true, panel.x + 1, panel.y + 1);
+        assert_ne!(offset(&app), orch_before, "orchestrator panel scrolled");
+        assert_eq!(
+            cursor(&app).scroll[0],
+            1,
+            "orchestrator wheel leaves the pipeline"
+        );
+    }
+
+    #[test]
+    fn enrage_pipeline_home_and_end_keys_move_the_card_cursor() {
+        let cards: String = (0..12)
+            .map(|i| format!("{i:03}|slug|PENDING|backend||\n"))
+            .collect();
+        let history = format!("id|slug|state|role|commit|commit_url\n{cards}");
+        let (mut app, _fx) = enrage_app_with("keys-pipe-074", &history, vec![]);
+        let row = |app: &App| app.enrage.as_ref().unwrap().view.cursor.rows[0];
+
+        app.on_key(key(KeyCode::End));
+        assert_eq!(row(&app), 11, "End goes to the last card");
+        app.on_key(key(KeyCode::Home));
+        assert_eq!(row(&app), 0, "Home goes to the first card");
+        app.on_key(key(KeyCode::PageDown));
+        assert!(row(&app) > 0, "PageDown moves the pipeline cursor");
+        assert!(
+            app.enrage.as_ref().unwrap().focus == 0,
+            "pipeline keeps focus"
+        );
+    }
+
+    /// Left click at (`x`, `y`) on the screen of the wheel tests.
+    fn left_click(app: &mut App, x: u16, y: u16) {
+        app.on_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            wheel_screen(),
+        );
+    }
+
+    /// Three pending features: one pipeline column holds all of them.
+    const PIPELINE_CARDS: &str = "id|slug|state|role|commit|commit_url\n\
+        001|alfa|PENDING|backend||\n\
+        002|bravo|PENDING|backend||\n\
+        003|charlie|PENDING|frontend||\n";
+
+    /// Enrage over `history` with one instance spawned per role in `roles`.
+    fn enrage_app_with(
+        tag: &str,
+        history: &str,
+        roles: Vec<crate::roles::Role>,
+    ) -> (App, FakeHarness) {
+        let fx = FakeHarness::new(tag, history);
+        let mut app = enrage_app(tag, &fx);
+        for role in roles {
+            app.interact.spawn(role, "claude", "haiku").unwrap();
+        }
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
+        app.enrage_active = true;
+        (app, fx)
+    }
+
+    /// Pipeline, viewer and orchestrator-panel areas of the wheel screen.
+    fn enrage_areas() -> (Rect, Rect, Rect) {
+        let (columns, _) = ui::layout(wheel_screen());
+        let [_, pipeline, _, viewer] = crate::enrage::areas(enrage_main(columns));
+        (pipeline, viewer, orchestrator_panel(columns))
+    }
+
+    #[test]
+    fn enrage_orchestrator_panel_shows_the_queue_and_takes_clicks_and_keys() {
+        use crate::roles::Role as R;
+        let (mut app, _fx) = enrage_app_with("queue-072", PIPELINE_CARDS, vec![R::Orquestador]);
+        app.interact.chat_cfg.queue_send = crate::queue::QueueSend::Manual;
+        let orch = app.interact.orchestrator_id().unwrap();
+        for t in ["uno", "dos", "tres"] {
+            app.interact.send(&orch, t).unwrap();
+        }
+        let screen = wheel_screen();
+        let (columns, _) = ui::layout(screen);
+        let panel = orchestrator_panel(columns);
+        let area = orchestrator::panel_queue(panel, &app.interact);
+        assert_eq!(area.height, 5, "three rows and the border");
+        let [chat, input] = orchestrator::panel_parts(panel, &app.interact);
+        assert!(chat.bottom() <= area.y && area.bottom() == input.y);
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+            screen.width,
+            screen.height,
+        ))
+        .unwrap();
+        terminal.draw(|f| ui::draw(f, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Cola (3)"));
+        assert!(text.contains("manual: Alt+N"));
+
+        let inner = crate::queue_panel::rows_area(area);
+        let click = |app: &mut App| {
+            app.on_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: inner.x + 2,
+                    row: inner.y + 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+                screen,
+            )
+        };
+        click(&mut app);
+        assert!(app.interact.typing && app.interact.queue_focused(&orch));
+        assert!(app.interact.input.is_empty());
+        click(&mut app);
+        assert_eq!(app.interact.input.as_str(), "dos", "double click edits");
+
+        // Keys: the panel again, then `x` opens the confirmation.
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.interact.input.clear();
+        app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.confirm.as_ref().map(|m| &m.action),
+            Some(crate::confirm::ConfirmAction::ClearQueue(id)) if *id == orch
+        ));
+        app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.interact.queue_items(&orch).is_empty());
+    }
+
+    #[test]
+    fn enrage_layout_viewer_right_orchestrator_below_pipeline() {
+        let (mut app, _fx) = enrage_app_with(
+            "layout-066",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Orquestador],
+        );
+        app.enrage
+            .as_mut()
+            .unwrap()
+            .open_text("doc.txt", "uno\ndos");
+        let (columns, _) = ui::layout(wheel_screen());
+        let main = enrage_main(columns);
+        let (pipeline, viewer, panel) = enrage_areas();
+
+        // Left column: pipeline on top, orchestrator below it. Right: the viewer, full height.
+        assert_eq!(pipeline.x, main.x);
+        assert_eq!(pipeline.y, main.y + 1, "one header row above");
+        assert_eq!(panel.x, pipeline.x, "orchestrator in the left column");
+        assert_eq!(
+            panel.y,
+            pipeline.bottom(),
+            "orchestrator below the pipeline"
+        );
+        assert!(panel.height > 0 && panel.right() <= pipeline.right());
+        assert!(viewer.x >= pipeline.right(), "viewer right of the pipeline");
+        assert_eq!((viewer.y, viewer.height), (main.y, main.height));
+
+        // A click in each zone focuses that zone.
+        let cols = crate::pipeline::column_areas(pipeline);
+        left_click(&mut app, cols[0].x + 2, cols[0].y + 1);
+        let state = app.enrage.as_ref().unwrap();
+        assert!(!state.viewer_focus);
+        assert_eq!(state.focus, 0, "pipeline focused");
+
+        left_click(&mut app, viewer.x + 2, viewer.y + 1);
+        assert!(app.enrage.as_ref().unwrap().viewer_focus, "viewer focused");
+
+        left_click(&mut app, panel.x + 3, panel.y + 1);
+        let orch = app.interact.orchestrator_id();
+        assert!(app.interact.typing, "orchestrator panel types");
+        assert_eq!(app.interact.typing_target(), orch.as_deref());
+        assert!(!app.enrage.as_ref().unwrap().viewer_focus);
+    }
+
+    #[test]
+    fn click_selects_pipeline_column_and_card() {
+        let (mut app, _fx) = enrage_app_with("click-pipe", PIPELINE_CARDS, vec![]);
+        let (pipeline, _, _) = enrage_areas();
+        let cols = crate::pipeline::column_areas(pipeline);
+
+        // Header of an empty column: only the column changes.
+        left_click(&mut app, cols[2].x + 2, cols[2].y + 1);
+        let state = app.enrage.as_ref().unwrap();
+        assert_eq!(state.view.cursor.column, 2);
+        assert!(!state.viewer_focus);
+        assert_eq!(state.focus, 0);
+
+        // The second card (its rows are 4 tall, below the header) of the column with three.
+        let column = state
+            .view
+            .columns
+            .iter()
+            .position(|c| c.len() >= 2)
+            .unwrap();
+        let card_top = cols[column].y + 2;
+        left_click(&mut app, cols[column].x + 2, card_top + 4 + 1);
+        let state = app.enrage.as_ref().unwrap();
+        assert_eq!(state.view.cursor.column, column);
+        assert_eq!(state.view.cursor.rows[column], 1);
+        assert_eq!(state.selected_card_id().as_deref(), Some("002"));
+    }
+
+    #[test]
+    fn click_on_orchestrator_panel_focuses_it_and_types() {
+        let (mut app, _fx) = enrage_app_with(
+            "click-orch",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Orquestador],
+        );
+        let (_, _, panel) = enrage_areas();
+        left_click(&mut app, panel.x + 3, panel.y + 1);
+
+        let orch = app.interact.orchestrator_id();
+        assert!(orch.is_some());
+        assert!(app.interact.typing);
+        assert_eq!(app.interact.typing_target(), orch.as_deref());
+        let state = app.enrage.as_ref().unwrap();
+        assert_eq!(state.selected_instance_id(), orch, "same as pressing o");
+        assert!(!state.viewer_focus);
+    }
+
+    #[test]
+    fn click_on_orchestrator_panel_without_orchestrator_only_warns() {
+        let (mut app, _fx) = enrage_app_with("click-orch-none", PIPELINE_CARDS, vec![]);
+        let (_, _, panel) = enrage_areas();
+        left_click(&mut app, panel.x + 3, panel.y + 1);
+        assert!(!app.interact.typing);
+        assert_eq!(app.notice.as_deref(), Some("no hay orquestador"));
+    }
+
+    #[test]
+    fn click_in_typing_line_moves_cursor_and_outside_leaves_typing() {
+        let (mut app, _fx) = enrage_app_with(
+            "click-typing",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Orquestador],
+        );
+        let (pipeline, _, panel) = enrage_areas();
+        left_click(&mut app, panel.x + 3, panel.y + 1);
+        app.interact.input.set("uno dos");
+
+        let line = crate::orchestrator::panel_input_text(panel, &app.interact);
+        left_click(&mut app, line.x + 1, line.y);
+        assert!(app.interact.typing, "a click inside keeps typing");
+        assert_eq!(app.interact.input.cursor(), 1);
+        assert_eq!(app.interact.input.as_str(), "uno dos", "text untouched");
+
+        // Outside the box: typing ends and the click is applied to the pipeline.
+        let cols = crate::pipeline::column_areas(pipeline);
+        left_click(&mut app, cols[0].x + 2, cols[0].y + 1);
+        assert!(!app.interact.typing);
+        let state = app.enrage.as_ref().unwrap();
+        assert_eq!(state.view.cursor.column, 0);
+        assert!(!state.viewer_focus);
+    }
+
+    #[test]
+    fn click_in_agent_message_box_types_to_that_agent() {
+        let (mut app, _fx) = enrage_app_with(
+            "click-agent",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Programador],
+        );
+        app.enrage.as_mut().unwrap().open_instance("programador-1");
+        app.enrage.as_mut().unwrap().focus_viewer();
+        let (_, viewer, _) = enrage_areas();
+        let [_, content, _] =
+            crate::enrage_viewer::parts(&app.enrage.as_ref().unwrap().viewer, viewer);
+        let text = crate::interact::session_input_text(content, &app.interact, "programador-1");
+        app.interact.input.set("hola");
+
+        left_click(&mut app, text.x + 2, text.y);
+        assert!(app.interact.typing);
+        assert_eq!(app.interact.typing_target(), Some("programador-1"));
+        assert_eq!(app.interact.input.cursor(), 2);
+    }
+
+    #[test]
+    fn click_while_spawn_prompt_is_open_is_ignored() {
+        let (mut app, _fx) = enrage_app_with("click-prompt", PIPELINE_CARDS, vec![]);
+        app.on_key(key(KeyCode::Char('n')));
+        assert!(app.interact.prompt.is_some(), "n opens the prompt");
+        let (pipeline, _, _) = enrage_areas();
+        let cols = crate::pipeline::column_areas(pipeline);
+        left_click(&mut app, cols[2].x + 2, cols[2].y + 1);
+        assert_eq!(app.enrage.as_ref().unwrap().view.cursor.column, 0);
+    }
+
+    #[test]
+    fn click_with_confirm_open_is_ignored() {
+        let (mut app, _fx) = enrage_app_with("click-confirm", PIPELINE_CARDS, vec![]);
+        app.confirm = Some(crate::confirm::ConfirmModal::new(
+            crate::confirm::ConfirmAction::DeleteAgent("x".into()),
+            "Borrar",
+            "¿seguro?",
+        ));
+        let (pipeline, _, _) = enrage_areas();
+        let cols = crate::pipeline::column_areas(pipeline);
+        left_click(&mut app, cols[2].x + 2, cols[2].y + 1);
+        assert_eq!(app.enrage.as_ref().unwrap().view.cursor.column, 0);
+        assert!(app.confirm.is_some());
+    }
+
+    #[test]
+    fn click_in_chat_input_focuses_chat_and_places_cursor() {
+        let mut app = App::new();
+        app.focus = Focus::Agents;
+        app.input.set("hola mundo");
+        let (columns, _) = ui::layout(wheel_screen());
+        let text = ui::chat_input_text(&app, columns[1]);
+        left_click(&mut app, text.x + 4, text.y);
+        assert_eq!(app.focus, Focus::Chat);
+        assert_eq!(app.input.cursor(), 4);
+    }
+
     use crate::agent::adapter::{AgentAdapter, FakeAdapter};
     use crate::live::AdapterFactory;
     use std::sync::Arc;
@@ -1515,6 +3386,259 @@ mod tests {
     }
 
     #[test]
+    fn skill_menu_filters_inserts_and_dismisses() {
+        let root = temp_store_root("skills-menu");
+        let skill = root.join(".claude/skills/deploy");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: deploy\ndescription: ship code\n---\n",
+        )
+        .unwrap();
+        let other = root.join(".claude/skills/debug");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("SKILL.md"),
+            "---\nname: debug\ndescription: diagnose\n---\n",
+        )
+        .unwrap();
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "claude-code".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        app.skills = crate::skills::SkillCache::with_home(None);
+        type_str(&mut app, "/");
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
+        });
+        app.on_key(with_mods(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(app.menu_view(MenuField::Chat).unwrap().selected, 1);
+        app.on_key(with_mods(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.menu_view(MenuField::Chat).unwrap().selected, 0);
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.input.as_str(), "/j");
+        app.input.clear();
+        type_str(&mut app, "/dep");
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
+        });
+        assert_eq!(
+            app.menu_view(MenuField::Chat).unwrap().rows[0].label,
+            "/deploy"
+        );
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.input.as_str(), "/deploy ");
+        assert!(app.menu_view(MenuField::Chat).is_none());
+        app.input.clear();
+        type_str(&mut app, "/");
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.input.as_str(), "/");
+        assert!(app.menu_view(MenuField::Chat).is_none());
+        app.on_key(key(KeyCode::Backspace));
+        type_str(&mut app, "/dep");
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "/deploy ");
+        app.input.set("/nomatch");
+        assert!(app.menu_view(MenuField::Chat).unwrap().rows.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Writes a `deploy` skill under `home/<folder>` for the `/` menu tests.
+    fn write_deploy_skill(home: &std::path::Path, folder: &str) {
+        let skill = home.join(folder).join("deploy");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: deploy\ndescription: ship code\n---\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn strata_menu_offers_claude_skills_with_slash() {
+        let root = temp_store_root("skills-strata");
+        write_deploy_skill(&root, ".claude/skills");
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "strata".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        app.skills = crate::skills::SkillCache::with_home(None);
+        type_str(&mut app, "/");
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
+        });
+        let menu = app.menu_view(MenuField::Chat).unwrap();
+        assert!(menu.rows[0].label.starts_with('/'));
+        assert_eq!(menu.rows[0].label, "/deploy");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.input.as_str(), "/deploy ");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn codex_conversation_menu_inserts_dollar_prefix() {
+        let root = temp_store_root("skills-codex");
+        write_deploy_skill(&root, ".codex/skills");
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "codex".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        app.skills = crate::skills::SkillCache::with_home(None);
+        type_str(&mut app, "/");
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
+        });
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "$deploy ");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Project with `src/app.rs` and `README.md` for the `@` menu tests.
+    fn file_menu_root(tag: &str) -> PathBuf {
+        let root = temp_store_root(tag);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("README.md"), "# readme").unwrap();
+        root
+    }
+
+    #[test]
+    fn at_after_text_opens_file_menu_and_replaces_only_that_word() {
+        let root = file_menu_root("files-word");
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "strata".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        type_str(&mut app, "mira ");
+        assert!(app.menu_view(MenuField::Chat).is_none(), "no word, no menu");
+        type_str(&mut app, "@app tail");
+        for _ in 0..5 {
+            app.on_key(key(KeyCode::Left));
+        }
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
+        });
+        let menu = app.menu_view(MenuField::Chat).unwrap();
+        assert_eq!(menu.title, "Archivos");
+        assert_eq!(menu.rows[0].label, "@src/app.rs");
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "mira @src/app.rs  tail");
+        assert!(app.menu_view(MenuField::Chat).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn slash_word_opens_skills_never_files() {
+        let root = file_menu_root("files-slash");
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "claude-code".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        type_str(&mut app, "/app");
+        assert_eq!(app.menu_view(MenuField::Chat).unwrap().title, "Skills");
+        app.input.set("ver@app");
+        assert!(app.menu_view(MenuField::Chat).is_none(), "@ inside a word");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enrage_orchestrator_input_opens_the_file_menu() {
+        let fx = FakeHarness::new("files-orch", HISTORY);
+        let mut app = enrage_app("files-orch", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.interact.typing);
+        type_str(&mut app, "mira @REA");
+        let view = app.menu_view(MenuField::Interact).expect("menu in Enrage");
+        assert_eq!(view.title, "Archivos");
+    }
+
+    #[test]
+    fn slash_after_text_opens_menu_and_replaces_only_that_word() {
+        let root = temp_store_root("skills-word");
+        write_deploy_skill(&root, ".claude/skills");
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "claude-code".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        app.skills = crate::skills::SkillCache::with_home(None);
+        type_str(&mut app, "usa ");
+        assert!(app.menu_view(MenuField::Chat).is_none(), "no word, no menu");
+        type_str(&mut app, "/dep tail");
+        for _ in 0..5 {
+            app.on_key(key(KeyCode::Left));
+        }
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
+        });
+        assert_eq!(
+            app.menu_view(MenuField::Chat).unwrap().rows[0].label,
+            "/deploy"
+        );
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "usa /deploy  tail");
+        assert!(app.menu_view(MenuField::Chat).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enrage_orchestrator_input_opens_the_menu() {
+        let home = temp_store_root("skills-orch-home");
+        write_deploy_skill(&home, ".claude/skills");
+        let fx = FakeHarness::new("skills-orch", HISTORY);
+        let mut app = enrage_app("skills-orch", &fx);
+        app.skills = crate::skills::SkillCache::with_home(Some(home.clone()));
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.interact.typing);
+        assert_eq!(
+            app.interact.typing_target(),
+            app.interact.orchestrator_id().as_deref()
+        );
+        type_str(&mut app, "hola /dep");
+        assert!(
+            app.menu_view(MenuField::Chat).is_none(),
+            "chat stays closed"
+        );
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Interact).is_some_and(|m| !m.loading)
+        });
+        let (columns, _) = ui::layout(wheel_screen());
+        assert!(app.enrage_menu_anchor(columns).is_some());
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.interact.input.as_str(), "hola /deploy ");
+        assert!(
+            app.interact.typing,
+            "Tab completes, it does not leave typing"
+        );
+        assert!(app.enrage_active);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn enrage_instance_input_menu_esc_closes_without_leaving() {
+        use crate::roles::Role;
+        let fx = FakeHarness::new("skills-inst", HISTORY);
+        let mut app = enrage_app("skills-inst", &fx);
+        app.interact.spawn(Role::Programador, "nope", "m1").ok();
+        let state = EnrageState::build(fx.path(), &app.interact.pool).unwrap();
+        app.enrage = Some(state);
+        app.enrage_active = true;
+        app.on_key(key(KeyCode::Char(']')));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.interact.typing);
+        type_str(&mut app, "/");
+        assert!(app.menu_view(MenuField::Interact).is_some());
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.menu_view(MenuField::Interact).is_none());
+        assert!(app.enrage_active, "Esc closes the menu, not Enrage");
+        assert!(app.interact.typing);
+        type_str(&mut app, "x");
+        assert!(
+            app.menu_view(MenuField::Interact).is_none(),
+            "a dismissed word stays closed"
+        );
+        assert_eq!(app.interact.input.as_str(), "/x");
+    }
+
+    #[test]
     fn sending_with_fake_adapter_fills_chat_panel_and_jsonl() {
         let root = temp_store_root("live");
         let mut app = live_app(
@@ -1526,6 +3650,9 @@ mod tests {
                 AgentEvent::Usage {
                     input_tokens: 7,
                     output_tokens: 3,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_usd: None,
                 },
             ],
             None,
@@ -1606,6 +3733,9 @@ mod tests {
                 &AgentEvent::Usage {
                     input_tokens: 2,
                     output_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_usd: None,
                 },
             )
             .expect("append");
@@ -1820,7 +3950,7 @@ mod tests {
         let mut app = App::new();
         app.on_key(key(KeyCode::F(2)));
         type_str(&mut app, "abc");
-        assert_eq!(app.input, "", "keys must not reach the chat input");
+        assert_eq!(app.input.as_str(), "", "keys must not reach the chat input");
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.settings.as_ref().unwrap().selected, 2);
@@ -1898,7 +4028,11 @@ mod tests {
         app.start_transition(Direction::Exit);
         type_str(&mut app, "a");
         assert!(app.transition.is_none());
-        assert_eq!(app.input, "", "the skipping key must not reach the chat");
+        assert_eq!(
+            app.input.as_str(),
+            "",
+            "the skipping key must not reach the chat"
+        );
     }
 
     #[test]
@@ -1909,8 +4043,21 @@ mod tests {
         assert!(app.should_quit);
     }
 
+    struct NullFactory;
+
+    impl crate::roles::pool::AdapterFactory for NullFactory {
+        fn make(&self, _kind: &str, _model: &str) -> Box<dyn crate::agent::adapter::AgentAdapter> {
+            Box::new(crate::agent::adapter::FakeAdapter::new(Vec::new()))
+        }
+    }
+
+    fn fake_interact() -> Interact {
+        Interact::new(std::sync::Arc::new(NullFactory))
+    }
+
     fn enrage_app(tag: &str, harness: &FakeHarness) -> App {
         let mut app = App::with_store_root(temp_store_root(tag));
+        app.interact = fake_interact();
         app.attach_harness(harness.path());
         app
     }
@@ -1921,6 +4068,34 @@ mod tests {
             app.tick_transition();
         }
         assert!(app.transition.is_none());
+    }
+
+    #[test]
+    fn attach_harness_on_an_orchestrator_folder_loads_every_repo() {
+        let root = temp_store_root("ws-root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# orquestador\n").unwrap();
+        for (repo, row) in [
+            ("srv-a", "001|uno|PENDING|backend||\n"),
+            ("srv-b", "001|dos|ENDED|frontend||\n"),
+        ] {
+            let claude = root.join(repo).join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(claude.join("history.md"), row).unwrap();
+        }
+        let mut app = App::with_store_root(temp_store_root("ws-app"));
+        app.interact = fake_interact();
+        app.attach_harness(&root);
+        let enrage = app.enrage.as_ref().expect("workspace harness attached");
+        let ids: Vec<&str> = enrage
+            .harness
+            .features
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a:001", "b:001"]);
+        assert!(app.harness_watcher.is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1947,7 +4122,7 @@ mod tests {
         let fx = FakeHarness::new("chat-e", HISTORY);
         let mut app = enrage_app("chat-e", &fx);
         type_str(&mut app, "e");
-        assert_eq!(app.input, "e");
+        assert_eq!(app.input.as_str(), "e");
         assert!(!app.enrage_active);
     }
 
@@ -1961,6 +4136,187 @@ mod tests {
         finish_transition(&mut app);
         app.on_key(key(KeyCode::Char('E')));
         assert!(!app.enrage_active);
+    }
+
+    fn conv_in(app: &mut App, dir: &std::path::Path) {
+        app.add_conversation(SessionMeta {
+            id: "c1".into(),
+            title: "conv".into(),
+            agent: "claude-code".into(),
+            model: "sonnet".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            created_at: 1,
+        });
+        assert_eq!(app.active.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn e_in_conversation_detects_harness_in_its_cwd_and_binds_it() {
+        let fx = FakeHarness::new("046-bind", HISTORY);
+        // Process-cwd detection found nothing: the harness only exists in the conversation folder.
+        let mut app = App::with_store_root(temp_store_root("046-bind"));
+        app.interact = fake_interact();
+        assert!(app.enrage.is_none());
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.enrage_active);
+        assert_eq!(app.enrage.as_ref().unwrap().dir(), fx.path());
+        assert!(
+            app.interact
+                .pool
+                .by_role(crate::roles::Role::Orquestador)
+                .is_empty(),
+            "no orchestrator instance is launched"
+        );
+        assert_eq!(app.interact.orchestrator_id().as_deref(), Some("c1"));
+        assert!(app.interact.bound_orchestrator());
+        assert_eq!(app.interact.orch.root.as_deref(), Some(fx.path()));
+    }
+
+    #[test]
+    fn e_in_conversation_without_harness_notices_and_stays_off() {
+        let dir = temp_store_root("046-none");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::with_store_root(temp_store_root("046-none-root"));
+        app.interact = fake_interact();
+        conv_in(&mut app, &dir);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(!app.enrage_active);
+        assert_eq!(app.notice.as_deref(), Some("no harness en este directorio"));
+        assert!(app.interact.orchestrator_id().is_none());
+    }
+
+    #[test]
+    fn toggling_off_unbinds_the_conversation() {
+        let fx = FakeHarness::new("046-off", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-off"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert!(app.interact.bound_orchestrator());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(!app.enrage_active);
+        assert!(app.interact.orchestrator_id().is_none());
+        assert!(!app.interact.bound_orchestrator());
+    }
+
+    #[test]
+    fn bound_conversation_text_drives_commands_and_feedback_is_queued() {
+        let fx = FakeHarness::new("046-drive", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-drive"));
+        app.interact = fake_interact();
+        app.interact.orch.settle = Duration::ZERO;
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        let block = "```dragon\n{\"cmd\":\"close\",\"instance\":\"nadie-9\"}\n```\n";
+        app.on_live("c1", LiveMsg::Event(AgentEvent::Text(block.into())));
+        let extra = std::mem::take(&mut app.bound_events);
+        assert_eq!(
+            extra.len(),
+            1,
+            "the conversation text reaches the orchestrator logic"
+        );
+        app.interact.pump_into_with(app.enrage.as_mut(), extra);
+        app.interact.pump_into_with(app.enrage.as_mut(), Vec::new());
+        let sent = app.interact.orch.take_outbox().join("\n");
+        assert!(sent.contains("resultados de comandos"), "{sent}");
+        assert!(sent.contains("ERR"), "{sent}");
+        let chat = app.interact.orchestrator_chat().expect("orchestrator chat");
+        assert!(chat.iter().any(|l| l.text.contains("dragon")));
+    }
+
+    #[test]
+    fn esc_without_enrage_state_releases_binding() {
+        let fx = FakeHarness::new("046-esc", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-esc"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        app.enrage = None;
+        app.on_key(key(KeyCode::Esc));
+        assert!(!app.enrage_active);
+        assert!(!app.interact.bound_orchestrator());
+    }
+
+    #[test]
+    fn leaving_conversation_enrage_restores_process_cwd_harness() {
+        let fx = FakeHarness::new("046-stale", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-stale"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert_eq!(app.enrage.as_ref().unwrap().dir(), fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        let cwd = std::env::current_dir().unwrap();
+        let expected = crate::harness::detect(&cwd).map(|_| cwd.clone());
+        assert_eq!(
+            app.enrage.as_ref().map(|e| e.dir().to_path_buf()),
+            expected,
+            "the conversation folder must not linger"
+        );
+    }
+
+    #[test]
+    fn undeliverable_outbox_is_requeued_with_notice() {
+        let fx = FakeHarness::new("046-lost", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-lost"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        app.interact.orch.queue("uno");
+        app.interact.orch.queue("dos");
+        app.conversations.clear();
+        app.flush_orchestrator_outbox();
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("orquestador"))
+        );
+        assert_eq!(app.interact.orch.take_outbox(), ["uno", "dos"]);
+    }
+
+    #[test]
+    fn switching_conversation_releases_the_binding() {
+        let fx = FakeHarness::new("046-switch", HISTORY);
+        let mut app = App::with_store_root(temp_store_root("046-switch"));
+        app.interact = fake_interact();
+        conv_in(&mut app, fx.path());
+        app.add_conversation(SessionMeta {
+            id: "c2".into(),
+            title: "otra".into(),
+            agent: "claude-code".into(),
+            model: "sonnet".into(),
+            cwd: String::new(),
+            created_at: 2,
+        });
+        app.activate("c1");
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert!(app.interact.bound_orchestrator());
+        app.activate("c2");
+        assert!(!app.enrage_active);
+        assert!(!app.interact.bound_orchestrator());
+    }
+
+    #[test]
+    fn bound_intro_has_no_executable_fences() {
+        let intro = crate::orchestrator::bound_intro_prompt();
+        assert!(!intro.contains("```"));
+        assert!(intro.contains("\"cmd\":\"spawn\""));
+        assert!(
+            crate::roles::Role::Orquestador
+                .prompt()
+                .contains("```dragon")
+        );
+        assert!(
+            crate::orchestrator::BlockParser::new()
+                .feed(&intro)
+                .is_empty(),
+            "quoting the intro runs nothing"
+        );
     }
 
     #[test]
@@ -1985,13 +4341,14 @@ mod tests {
     #[test]
     fn enrage_routes_keys_and_swallows_typing() {
         let fx = FakeHarness::new("route", HISTORY);
-        let mut pool = RolePool::new();
-        pool.spawn(crate::roles::Role::Programador, "claude", "haiku")
-            .unwrap();
-        pool.spawn(crate::roles::Role::Programador, "claude", "haiku")
-            .unwrap();
         let mut app = App::with_store_root(temp_store_root("route"));
-        app.enrage = EnrageState::build(fx.path(), &pool);
+        app.interact = fake_interact();
+        for _ in 0..2 {
+            app.interact
+                .spawn(crate::roles::Role::Programador, "claude", "haiku")
+                .unwrap();
+        }
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
         app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
         assert!(app.enrage_active);
         finish_transition(&mut app);
@@ -2002,13 +4359,28 @@ mod tests {
         app.on_key(key(KeyCode::Right));
         assert_eq!(app.enrage.as_ref().unwrap().view.cursor.column, 1);
 
-        app.on_key(key(KeyCode::Tab)); // pipeline -> programador panel
-        app.on_key(key(KeyCode::Right));
-        let panel = &app.enrage.as_ref().unwrap().role_panels[0];
-        assert_eq!(panel.selected_id(), Some("programador-2"));
+        app.on_key(key(KeyCode::Char(']'))); // pipeline: opens the first agent tab
+        app.on_key(key(KeyCode::Char(']')));
+        app.on_key(key(KeyCode::Tab)); // pipeline -> viewer
+        let state = app.enrage.as_ref().unwrap();
+        assert!(state.viewer_focus);
+        assert_eq!(
+            state.selected_instance_id().as_deref(),
+            Some("programador-2")
+        );
+        app.on_key(key(KeyCode::Char('w')));
+        assert_eq!(app.enrage.as_ref().unwrap().viewer.tabs.len(), 1);
 
-        app.on_key(key(KeyCode::Tab)); // wraps back to the pipeline
-        assert_eq!(app.enrage.as_ref().unwrap().focus, 0);
+        // Tab walks viewer -> (orchestrator) -> pipeline.
+        for _ in 0..2 {
+            app.on_key(key(KeyCode::Tab));
+            let state = app.enrage.as_ref().unwrap();
+            if !state.viewer_focus && state.focus == 0 {
+                break;
+            }
+        }
+        let state = app.enrage.as_ref().unwrap();
+        assert!(!state.viewer_focus && state.focus == 0);
         assert!(!app.should_quit);
     }
 
@@ -2022,12 +4394,299 @@ mod tests {
         let state = EnrageState::build(fx.path(), &app.interact.pool).unwrap();
         app.enrage = Some(state);
         app.enrage_active = true;
-        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Char(']'))); // opens the agent tab
+        app.on_key(key(KeyCode::Tab)); // viewer
         app.on_key(key(KeyCode::Enter));
         assert!(app.interact.typing);
         app.on_key(key(KeyCode::Char('e')));
         assert!(app.enrage_active, "typing e must not leave Enrage");
-        assert_eq!(app.interact.input, "e");
+        assert_eq!(app.interact.input.as_str(), "e");
+    }
+
+    #[test]
+    fn entering_enrage_creates_orchestrator_once_and_o_esc_work() {
+        let fx = FakeHarness::new("orch-keys", HISTORY);
+        let mut app = enrage_app("orch-keys", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert_eq!(
+            app.interact
+                .pool
+                .by_role(crate::roles::Role::Orquestador)
+                .len(),
+            1
+        );
+        app.on_key(key(KeyCode::Esc)); // leaves Enrage
+        assert!(!app.enrage_active);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        assert_eq!(
+            app.interact
+                .pool
+                .by_role(crate::roles::Role::Orquestador)
+                .len(),
+            1
+        );
+        assert_eq!(app.enrage.as_ref().unwrap().focus, 0);
+
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.interact.typing);
+        assert_eq!(
+            app.enrage
+                .as_ref()
+                .unwrap()
+                .selected_instance_id()
+                .as_deref(),
+            Some("orquestador-1")
+        );
+        type_str(&mut app, "hola");
+        assert_eq!(app.interact.input.as_str(), "hola");
+        app.on_key(key(KeyCode::Esc));
+        assert!(!app.interact.typing);
+        assert_eq!(
+            app.enrage.as_ref().unwrap().focus,
+            0,
+            "Esc returns to the pipeline"
+        );
+        assert!(app.enrage_active);
+    }
+
+    #[test]
+    fn orchestrator_panel_is_visible_in_enrage() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let fx = FakeHarness::new("orch-ui", HISTORY);
+        let mut app = enrage_app("orch-ui", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("o para escribir al orquestador"));
+    }
+
+    /// Draws the whole app on a 140x40 screen and returns the buffer text.
+    fn draw_text(app: &App) -> String {
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn alt_enter() -> KeyEvent {
+        with_mods(KeyCode::Enter, KeyModifiers::ALT)
+    }
+
+    /// Enrage with a launched orchestrator, typing to it (068).
+    fn enrage_typing_orchestrator(tag: &str) -> (App, FakeHarness) {
+        let (mut app, fx) =
+            enrage_app_with(tag, PIPELINE_CARDS, vec![crate::roles::Role::Orquestador]);
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.interact.typing);
+        (app, fx)
+    }
+
+    #[test]
+    fn enrage_orchestrator_input_is_a_titled_box_with_placeholder() {
+        let (app, _fx) = enrage_app_with(
+            "box-orch",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Orquestador],
+        );
+        let text = draw_text(&app);
+        assert!(text.contains("Mensaje"), "title of the box");
+        assert!(text.contains("o para escribir al orquestador"));
+        let (_, _, panel) = enrage_areas();
+        let [_, input] = orchestrator::panel_parts(panel, &app.interact);
+        assert_eq!(input.height, 3, "bordered box with one text row");
+    }
+
+    #[test]
+    fn enrage_orchestrator_input_grows_with_lines_up_to_the_configured_maximum() {
+        let (mut app, _fx) = enrage_typing_orchestrator("grow-orch");
+        let (_, _, panel) = enrage_areas();
+        let height = |app: &App| orchestrator::panel_parts(panel, &app.interact)[1].height;
+        assert_eq!(height(&app), 3);
+        type_str(&mut app, "uno");
+        app.on_key(alt_enter());
+        type_str(&mut app, "dos");
+        app.on_key(alt_enter());
+        type_str(&mut app, "tres");
+        assert_eq!(app.interact.input.as_str(), "uno\ndos\ntres");
+        assert_eq!(height(&app), 5);
+        let text = draw_text(&app);
+        assert!(text.contains("uno") && text.contains("tres"));
+        for _ in 0..10 {
+            app.on_key(alt_enter());
+        }
+        assert_eq!(height(&app), 7, "default maximum of 5 rows plus border");
+        app.interact.chat_cfg.input_max_lines = 12;
+        assert!(height(&app) > 7, "the maximum is read live from the config");
+        app.interact.chat_cfg.input_max_lines = 3;
+        assert_eq!(height(&app), 5);
+    }
+
+    #[test]
+    fn enrage_line_style_is_one_row_for_orchestrator_and_session() {
+        let (mut app, _fx) = enrage_typing_orchestrator("line-orch");
+        app.interact.chat_cfg.input_style = crate::config::InputStyle::Line;
+        type_str(&mut app, "a");
+        app.on_key(alt_enter());
+        type_str(&mut app, "b");
+        let (_, viewer, panel) = enrage_areas();
+        assert_eq!(orchestrator::panel_parts(panel, &app.interact)[1].height, 1);
+        let text = draw_text(&app);
+        assert!(!text.contains("Mensaje"), "no box title in line style");
+        assert!(text.contains("> "));
+        let [_, content, _] =
+            crate::enrage_viewer::parts(&app.enrage.as_ref().unwrap().viewer, viewer);
+        assert_eq!(
+            interact::session_input_box(content, &app.interact, "programador-1").height,
+            1
+        );
+    }
+
+    #[test]
+    fn enrage_input_keys_newline_cancel_and_send() {
+        let (mut app, _fx) = enrage_typing_orchestrator("keys-orch");
+        type_str(&mut app, "a");
+        app.on_key(with_mods(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_str(&mut app, "b");
+        assert_eq!(app.interact.input.as_str(), "a\nb");
+        app.on_key(key(KeyCode::Esc));
+        assert!(!app.interact.typing, "Esc stops typing");
+        assert_eq!(app.interact.input.as_str(), "a\nb", "text is kept");
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(app.interact.typing);
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.interact.input.is_empty(), "Enter sends the text");
+    }
+
+    #[test]
+    fn enrage_session_message_box_grows_and_shows_text() {
+        let (mut app, _fx) = enrage_app_with(
+            "box-session",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Programador],
+        );
+        app.enrage.as_mut().unwrap().open_instance("programador-1");
+        app.enrage.as_mut().unwrap().focus_viewer();
+        assert!(draw_text(&app).contains("Enter para escribir"));
+        app.interact.start_typing(Some("programador-1".into()));
+        type_str(&mut app, "x");
+        app.on_key(alt_enter());
+        type_str(&mut app, "y");
+        let (_, viewer, _) = enrage_areas();
+        let [_, content, _] =
+            crate::enrage_viewer::parts(&app.enrage.as_ref().unwrap().viewer, viewer);
+        let boxed = interact::session_input_box(content, &app.interact, "programador-1");
+        assert_eq!(boxed.height, 4, "two text rows plus the border");
+        let text = draw_text(&app);
+        assert!(text.contains("Mensaje") && text.contains('y'));
+    }
+
+    #[test]
+    fn click_on_second_row_of_multiline_enrage_input_places_the_cursor_there() {
+        let (mut app, _fx) = enrage_typing_orchestrator("click-multi");
+        app.interact.input.set("uno\ndos");
+        let (_, _, panel) = enrage_areas();
+        let text = orchestrator::panel_input_text(panel, &app.interact);
+        assert_eq!(text.height, 2);
+        // The text must have been drawn once so the click uses its scroll.
+        let _ = draw_text(&app);
+        left_click(&mut app, text.x + 1, text.y + 1);
+        assert!(app.interact.typing);
+        assert_eq!(app.interact.input.cursor(), 5, "second row, one column in");
+    }
+
+    #[test]
+    fn page_keys_scroll_the_orchestrator_and_session_transcripts_while_typing() {
+        let (mut app, _fx) = enrage_typing_orchestrator("pages-orch");
+        let orch = app.interact.orchestrator_id().unwrap();
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(
+            app.interact.transcript_offset(&orch),
+            usize::from(PAGE_LINES)
+        );
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.interact.transcript_offset(&orch), 0);
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(
+            app.interact.transcript_offset(&orch),
+            0,
+            "never below the tail"
+        );
+
+        app.interact.start_typing(Some("programador-1".into()));
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(
+            app.interact.transcript_offset("programador-1"),
+            usize::from(PAGE_LINES)
+        );
+        assert_eq!(
+            app.interact.transcript_offset(&orch),
+            0,
+            "orchestrator untouched"
+        );
+    }
+
+    #[test]
+    fn wheel_over_session_transcript_scrolls_it_not_the_reasoning() {
+        let (mut app, _fx) = enrage_app_with(
+            "wheel-session",
+            PIPELINE_CARDS,
+            vec![crate::roles::Role::Programador],
+        );
+        app.enrage.as_mut().unwrap().open_instance("programador-1");
+        let (columns, _) = ui::layout(wheel_screen());
+        let chat = app.enrage_chat_at(columns, ratatui::layout::Position::new(0, 0));
+        assert!(chat.is_none());
+        let (_, viewer, _) = enrage_areas();
+        let [_, content, _] =
+            crate::enrage_viewer::parts(&app.enrage.as_ref().unwrap().viewer, viewer);
+        let chat_area = interact::session_chat_area(content, &app.interact, "programador-1");
+        turn(&mut app, true, chat_area.x + 1, chat_area.y + 1);
+        assert_eq!(
+            app.interact.transcript_offset("programador-1"),
+            usize::from(WHEEL_LINES)
+        );
+    }
+
+    #[test]
+    fn enrage_menus_render_for_slash_and_at() {
+        let home = temp_store_root("menus-render-home");
+        write_deploy_skill(&home, ".claude/skills");
+        let (mut app, _fx) = enrage_typing_orchestrator("menus-render");
+        app.skills = crate::skills::SkillCache::with_home(Some(home.clone()));
+        type_str(&mut app, "/dep");
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Interact).is_some_and(|m| !m.loading)
+        });
+        let text = draw_text(&app);
+        assert!(
+            text.contains("Skills") && text.contains("/deploy"),
+            "slash menu"
+        );
+        app.interact.input.clear();
+        type_str(&mut app, "@REA");
+        assert_eq!(
+            app.menu_view(MenuField::Interact).map(|m| m.title),
+            Some("Archivos")
+        );
+        assert!(draw_text(&app).contains("Archivos"), "file menu is drawn");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]
@@ -2083,6 +4742,52 @@ mod tests {
     }
 
     #[test]
+    fn settings_toggle_turns_transition_off_and_persists() {
+        let fx = FakeHarness::new("tr-setting", HISTORY);
+        let mut app = enrage_app("tr-setting", &fx);
+        let root = app.store_root.clone();
+        let general = crate::settings::GENERAL_ROW;
+        let toggle = |app: &mut App| {
+            app.on_key(key(KeyCode::F(2)));
+            for _ in 0..general {
+                app.on_key(key(KeyCode::Down));
+            }
+            app.on_key(key(KeyCode::Enter));
+            app.on_key(key(KeyCode::Esc));
+        };
+        toggle(&mut app);
+        assert!(app.reduced_motion, "option turned on");
+        assert!(AppConfig::load(&root).0.reduced_motion, "persisted");
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.enrage_active, "Enrage still toggles");
+        assert!(app.transition.is_none(), "no sweep with the option on");
+        assert!(App::with_store_root(root.clone()).reduced_motion, "reloads");
+        toggle(&mut app);
+        assert!(!app.reduced_motion, "option turned off");
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.transition.is_some(), "sweep back with the option off");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn env_override_keeps_reduced_motion_whatever_the_option() {
+        let fx = FakeHarness::new("tr-env", HISTORY);
+        let mut app = enrage_app("tr-env", &fx);
+        app.reduced_motion_env = true;
+        app.reduced_motion = true;
+        app.settings = Some(SettingsScreen::open(app.store_root.clone()));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.reduced_motion, "env still forces it on");
+        std::fs::remove_dir_all(&app.store_root).ok();
+    }
+
+    #[test]
     fn reduced_motion_env_value_must_be_one() {
         assert!(reduced_motion_from_env(Some("1")));
         assert!(!reduced_motion_from_env(Some("0")));
@@ -2112,6 +4817,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn alt_m_cycles_the_narrator_only_in_claude_conversations() {
+        use crate::config::Narrator;
+        let mut fx = fixture("narrator-key");
+        fx.app.focus = Focus::Chat;
+        fx.app
+            .on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+        assert_eq!(fx.app.narrator, Narrator::On);
+        let saved = AppConfig::load(&fx.root.join("store")).0;
+        assert_eq!(saved.narrator, Narrator::On, "persisted");
+        fx.app.conversations[0].agent = "codex".into();
+        fx.app
+            .on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+        assert_eq!(fx.app.narrator, Narrator::On, "no control for codex");
+    }
+
     fn fixture(tag: &str) -> Fx {
         let root = temp_dir(tag);
         let cwd = root.join("proj");
@@ -2127,6 +4848,8 @@ mod tests {
             created_at: 1,
         };
         let mut app = App::with_store_root(root.join("store"));
+        // These tests click single tool rows; grouping has its own tests.
+        app.interact.chat_cfg.group_tools = false;
         SessionStore::new(root.join("store")).create(&meta).unwrap();
         app.conversations.push(meta);
         app.active = Some("s1".into());
@@ -2246,7 +4969,10 @@ mod tests {
         feed_scenario(&mut fx.app);
         let text = all_text(&fx.app);
         assert!(text.contains("a.txt"), "edit path in summary");
-        assert!(text.contains("ls -la"), "bash command in summary");
+        assert!(
+            text.contains("Archivos listados"),
+            "listing outcome in summary"
+        );
         assert!(text.contains("rust") && text.contains("1 lineas"));
         assert!(text.contains("+2") && text.contains("-1"), "line counts");
         assert!(!text.contains("fn a()"), "code body hidden while collapsed");
@@ -2259,7 +4985,7 @@ mod tests {
         let mut fx = fixture("click");
         feed_scenario(&mut fx.app);
         let buf = screen(&fx.app);
-        let y = find_row(&buf, "ls -la").expect("bash row");
+        let y = find_row(&buf, "Archivos listados").expect("listing row");
         click(&mut fx.app, 40, y);
         let text = all_text(&fx.app);
         assert!(text.contains("total 0"), "result visible once expanded");
@@ -2338,7 +5064,7 @@ mod tests {
         type_str(&mut fx.app, "hola");
         fx.app.on_key(key(KeyCode::Up));
         assert!(fx.app.blocks.focus.is_none());
-        assert_eq!(fx.app.input, "hola");
+        assert_eq!(fx.app.input.as_str(), "hola");
     }
 
     #[test]
@@ -2425,6 +5151,73 @@ mod tests {
     }
 
     #[test]
+    fn ver_opens_a_viewer_tab_while_enrage_is_active() {
+        let mut fx = fixture("ver-enrage");
+        let harness = FakeHarness::new("ver-enrage", HISTORY);
+        live(
+            &mut fx.app,
+            call(
+                "w1",
+                "Write",
+                json!({"file_path":"nota.txt","content":"hola visor"}),
+            ),
+        );
+        let k = keys_of(&fx.app)[0].clone();
+        fx.app.blocks.expanded.insert(k.clone());
+        fx.app.enrage = EnrageState::build(harness.path(), &fx.app.interact.pool);
+        fx.app.enrage_active = true;
+        fx.app.run_block_action(&k, Action::View);
+        assert!(fx.app.viewer.is_none(), "no full-screen viewer in Enrage");
+        let state = fx.app.enrage.as_ref().unwrap();
+        assert!(state.viewer_focus);
+        assert_eq!(state.viewer.tabs.len(), 1);
+        assert_eq!(state.viewer.tabs[0].title, "nota.txt");
+    }
+
+    #[test]
+    fn ctrl_o_prompts_for_a_path_and_opens_it_inside_the_project() {
+        let fx = FakeHarness::new("ctrl-o", HISTORY);
+        let mut app = enrage_app("ctrl-o", &fx);
+        app.on_key(with_mods(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        finish_transition(&mut app);
+        app.on_key(with_mods(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(app.enrage.as_ref().unwrap().viewer.prompting());
+        type_str(&mut app, "e"); // swallowed by the prompt, Enrage stays on
+        assert!(app.enrage_active);
+        app.on_key(key(KeyCode::Backspace));
+        type_str(&mut app, ".claude/history.md");
+        app.on_key(key(KeyCode::Enter));
+        let state = app.enrage.as_ref().unwrap();
+        assert!(!state.viewer.prompting());
+        assert_eq!(state.viewer.tabs[0].title, "history.md");
+
+        app.on_key(with_mods(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        type_str(&mut app, "../fuera.txt");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.notice.is_some(), "outside path rejected with a notice");
+        assert_eq!(app.enrage.as_ref().unwrap().viewer.tabs.len(), 1);
+    }
+
+    #[test]
+    fn enter_on_an_assigned_card_opens_its_agent_tab() {
+        use crate::roles::Role;
+        let fx = FakeHarness::new("enter-card", HISTORY);
+        let mut app = enrage_app("enter-card", &fx);
+        app.interact.spawn(Role::Programador, "nope", "m1").ok();
+        app.enrage = EnrageState::build(fx.path(), &app.interact.pool);
+        app.enrage_active = true;
+        app.enrage.as_mut().unwrap().view.select_column(1); // 002 IN_PROCESS
+        app.interact
+            .pool
+            .assign_feature("programador-1", "002")
+            .unwrap();
+        app.on_key(key(KeyCode::Enter));
+        let state = app.enrage.as_ref().unwrap();
+        assert!(state.viewer_focus);
+        assert_eq!(state.viewer.active_agent(), Some("programador-1"));
+    }
+
+    #[test]
     fn expanded_body_is_capped_and_ver_mas_reveals_the_rest() {
         let mut fx = fixture("cap");
         let body = (0..40)
@@ -2482,5 +5275,274 @@ mod tests {
         fx.app.activate("s2");
         fx.app.activate("s1");
         assert!(fx.app.blocks.is_expanded(&k));
+    }
+
+    /// Orchestrator with a finished tool call in its panel (feature 051): the
+    /// app, the orchestrator id and the key of the tool block.
+    fn enrage_with_orchestrator_tool(tag: &str) -> (App, FakeHarness, String, String) {
+        use crate::roles::Role;
+        let (mut app, fx) = enrage_app_with(tag, PIPELINE_CARDS, vec![Role::Orquestador]);
+        let id = app.interact.orchestrator_id().expect("orchestrator");
+        app.interact
+            .chats
+            .entry(id.clone())
+            .or_default()
+            .push(crate::interact::ChatLine {
+                user: false,
+                system: false,
+                text: String::new(),
+                peer: None,
+                block: Some(Block::Tool {
+                    id: "t1".into(),
+                    name: "Bash".into(),
+                    args: serde_json::json!({"command": "cargo test"}),
+                    result: Some(("ok".into(), false)),
+                }),
+            });
+        let key = blocks::items(&app.interact.transcript(&id), &id)
+            .pop()
+            .expect("the tool block")
+            .0;
+        (app, fx, id, key)
+    }
+
+    #[test]
+    fn click_on_a_block_row_of_the_orchestrator_panel_toggles_it() {
+        let (mut app, _fx, _id, key) = enrage_with_orchestrator_tool("block-click");
+        let (_, _, panel) = enrage_areas();
+        let [chat, _] = orchestrator::panel_parts(panel, &app.interact);
+        let layout = app
+            .interact
+            .panel_layout(usize::from(chat.width), Path::new("."));
+        let row = layout.block_rows.iter().find(|(k, _)| *k == key).unwrap().1;
+        let top = interact::chat_top(layout.lines.len(), usize::from(chat.height), 0);
+        let y = chat.y + (row - top) as u16;
+        left_click(&mut app, chat.x + 1, y);
+        assert!(
+            app.interact.blocks.is_expanded(&key),
+            "click opens the block"
+        );
+        assert_eq!(app.interact.blocks.focus.as_deref(), Some(key.as_str()));
+        left_click(&mut app, chat.x + 1, y);
+        assert!(
+            !app.interact.blocks.is_expanded(&key),
+            "second click folds it"
+        );
+    }
+
+    #[test]
+    fn block_keys_act_on_the_focused_block_when_not_typing() {
+        let (mut app, _fx, _id, key) = enrage_with_orchestrator_tool("block-keys");
+        app.enrage
+            .as_mut()
+            .expect("enrage")
+            .focus_role(crate::roles::Role::Orquestador);
+        app.on_enrage_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(app.interact.blocks.focus.as_deref(), Some(key.as_str()));
+        app.on_enrage_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.interact.blocks.is_expanded(&key));
+        app.on_enrage_key(KeyEvent::from(KeyCode::Char('-')));
+        assert!(!app.interact.blocks.is_expanded(&key));
+        app.on_enrage_key(KeyEvent::from(KeyCode::Char('+')));
+        assert!(app.interact.blocks.is_expanded(&key));
+        assert!(!app.interact.typing, "block keys never start typing");
+    }
+
+    #[test]
+    fn block_keys_do_not_steal_letters_while_typing() {
+        let (mut app, _fx, id, key) = enrage_with_orchestrator_tool("block-typing");
+        app.interact.blocks.focus = Some(key.clone());
+        app.interact.start_typing(Some(id.clone()));
+        for c in ['j', 'k', '+', '-', 'o', 'v', 'c', 'g'] {
+            app.on_enrage_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert_eq!(app.interact.input.as_str(), "jk+-ovcg");
+        assert!(!app.interact.blocks.is_expanded(&key));
+        assert_eq!(app.interact.blocks.focus.as_deref(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn chat_option_in_settings_reaches_all_chats_live() {
+        let fx = FakeHarness::new("chat-live", HISTORY);
+        let mut app = enrage_app("chat-live", &fx);
+        let root = app.store_root.clone();
+        app.on_key(key(KeyCode::F(2)));
+        for _ in 0..crate::settings::CHAT_ROW {
+            app.on_key(key(KeyCode::Down));
+        }
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(
+            app.interact.chat_cfg.headers,
+            crate::config::HeaderStyle::Compact
+        );
+        assert_eq!(app.chat_layout(40).lines.len(), 0);
+        assert_eq!(
+            AppConfig::load(&root).0.chat.headers,
+            crate::config::HeaderStyle::Compact
+        );
+        assert_eq!(
+            App::with_store_root(root.clone()).interact.chat_cfg.headers,
+            crate::config::HeaderStyle::Compact,
+            "reloads"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn usage_event(input: u64, output: u64, cost: Option<f64>) -> AgentEvent {
+        AgentEvent::Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: cost,
+        }
+    }
+
+    #[test]
+    fn usage_events_become_one_footer_per_turn_in_the_chat() {
+        let mut fx = fixture("footer");
+        let app = &mut fx.app;
+        app.agents
+            .agents
+            .push(AgentInfo::new("s1", "t", "sonnet-x", Status::Running));
+        live(app, AgentEvent::Text("respuesta".into()));
+        live(app, usage_event(1200, 300, Some(0.01)));
+        live(app, usage_event(100, 50, Some(0.02)));
+        let usage: Vec<&Block> = app
+            .messages
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .filter(|b| matches!(b, Block::Usage { .. }))
+            .collect();
+        assert_eq!(usage.len(), 1, "summed in one block");
+        let text = all_text(app);
+        assert!(text.contains("sonnet-x"), "{text}");
+        assert!(text.contains("1.3k ent / 350 sal"), "{text}");
+        assert!(text.contains("$0.0300"), "{text}");
+        app.interact.chat_cfg.turn_footer = false;
+        assert!(!all_text(app).contains("1.3k ent"));
+    }
+
+    #[test]
+    fn usage_without_an_agent_message_is_ignored_in_the_chat() {
+        let mut fx = fixture("footer-none");
+        live(&mut fx.app, usage_event(5, 5, None));
+        assert!(fx.app.messages.is_empty());
+    }
+
+    #[test]
+    fn grouped_tools_are_one_focus_stop_and_expand_with_enter() {
+        let mut fx = fixture("group-focus");
+        let app = &mut fx.app;
+        app.interact.chat_cfg.group_tools = true;
+        for i in 0..3 {
+            live(
+                app,
+                call(
+                    &format!("t{i}"),
+                    "Bash",
+                    serde_json::json!({"command": "ls"}),
+                ),
+            );
+        }
+        let text = all_text(app);
+        assert!(text.contains("3 herramientas"), "{text}");
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.blocks.focus.as_deref(), Some("s1/0/0/g"));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.blocks.is_expanded("s1/0/0/g"));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(
+            app.blocks.focus.as_deref(),
+            Some("s1/0/0/0"),
+            "calls reachable once open"
+        );
+        app.on_key(key(KeyCode::Char('-')));
+        assert!(app.blocks.expanded.is_empty());
+        app.on_key(key(KeyCode::Char('+')));
+        assert!(app.blocks.is_expanded("s1/0/0/g") && app.blocks.is_expanded("s1/0/2/0"));
+    }
+
+    #[test]
+    fn thinking_row_shows_while_the_agent_runs_and_obeys_the_option() {
+        let mut fx = fixture("thinking");
+        let app = &mut fx.app;
+        app.agents
+            .agents
+            .push(AgentInfo::new("s1", "t", "m", Status::Running));
+        app.messages.push(ChatMessage::new(Role::User, "hola"));
+        assert!(
+            app.chat_layout(40)
+                .lines
+                .iter()
+                .any(|l| l.to_string().contains("pensando"))
+        );
+        app.interact.chat_cfg.thinking_indicator = crate::config::ThinkingIndicator::Hidden;
+        assert!(
+            !app.chat_layout(40)
+                .lines
+                .iter()
+                .any(|l| l.to_string().contains("pensando"))
+        );
+        app.interact.chat_cfg.thinking_indicator = crate::config::ThinkingIndicator::Animated;
+        app.agents.agents[0].status = Status::Idle;
+        assert!(
+            !app.chat_layout(40)
+                .lines
+                .iter()
+                .any(|l| l.to_string().contains("pensando"))
+        );
+    }
+
+    #[test]
+    fn reduced_motion_freezes_the_spinner() {
+        let mut fx = fixture("thinking-still");
+        let app = &mut fx.app;
+        app.agents
+            .agents
+            .push(AgentInfo::new("s1", "t", "m", Status::Running));
+        app.messages.push(ChatMessage::new(Role::User, "hola"));
+        app.reduced_motion = true;
+        let a = app.chat_layout(40).lines.last().unwrap().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let b = app.chat_layout(40).lines.last().unwrap().to_string();
+        assert_eq!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn chat_multiline_paste_inserts_whole_text_and_never_sends() {
+        let mut app = App::seeded();
+        app.focus = Focus::Chat;
+        let before = app.messages.len();
+        app.on_paste("uno\r\ndos\rtres");
+        assert_eq!(app.input.as_str(), "uno\ndos\ntres");
+        assert_eq!(app.messages.len(), before, "nothing was sent");
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn chat_paste_over_the_cap_is_cut_with_notice() {
+        let mut app = App::seeded();
+        app.focus = Focus::Chat;
+        app.on_paste(&"a".repeat(crate::text_input::PASTE_MAX_CHARS + 1));
+        assert_eq!(app.input.as_str().len(), crate::text_input::PASTE_MAX_CHARS);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("recortado"))
+        );
+    }
+
+    #[test]
+    fn paste_outside_text_fields_is_ignored() {
+        let mut app = App::seeded();
+        app.focus = Focus::Agents;
+        app.on_paste("texto\nsuelto");
+        assert!(app.input.is_empty());
     }
 }

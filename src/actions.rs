@@ -375,6 +375,15 @@ impl SavePrompt {
         SaveResult::Done(result.map_err(|e| format!("no se pudo guardar: {e}")))
     }
 
+    /// Pasted text goes to the directory field only (feature 070).
+    pub fn paste(&mut self, text: &str) -> bool {
+        if matches!(self.stage, SaveStage::Dir) {
+            crate::text_input::paste_line(&mut self.dir, text)
+        } else {
+            false
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> SaveResult {
         if let SaveStage::Overwrite(target) = self.stage.clone() {
             return match key.code {

@@ -18,7 +18,7 @@ use crate::agent::opencode::{self, OpencodeAdapter};
 use crate::agent::pi::PiAdapter;
 use crate::agent::strata::StrataAdapter;
 use crate::agent::which::resolve_exe;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ENV_PERMISSION_MODE, LaunchOverride};
 use crate::session::store::SessionMeta;
 
 /// Default Strata server address.
@@ -29,12 +29,24 @@ pub const STRATA_BASE_URL: &str = "http://127.0.0.1:8080";
 pub enum LiveMsg {
     Event(AgentEvent),
     Error(String),
+    /// The adapter accepted the last message handed to the hub (feature 071).
+    Sent,
 }
 
 /// Builds the adapter of a conversation. Injectable so tests never touch
 /// the network or spawn processes.
 pub trait AdapterFactory: Send + Sync {
     fn build(&self, meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String>;
+
+    /// Like `build`, with per-launch overrides (the orchestrator's own mode and
+    /// extra args). Default ignores the override.
+    fn build_with(
+        &self,
+        meta: &SessionMeta,
+        _launch: Option<&LaunchOverride>,
+    ) -> Result<Box<dyn AgentAdapter>, String> {
+        self.build(meta)
+    }
 }
 
 /// Factory of the real adapters, chosen by `SessionMeta::agent`.
@@ -57,13 +69,26 @@ fn resolved(name: &str) -> Result<String, String> {
 
 impl AdapterFactory for RealFactory {
     fn build(&self, meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String> {
-        let cwd = (!meta.cwd.trim().is_empty()).then(|| PathBuf::from(meta.cwd.trim()));
+        self.build_with(meta, None)
+    }
+
+    fn build_with(
+        &self,
+        meta: &SessionMeta,
+        override_launch: Option<&LaunchOverride>,
+    ) -> Result<Box<dyn AgentAdapter>, String> {
+        let cwd = override_launch
+            .and_then(|l| l.cwd.clone())
+            .or_else(|| (!meta.cwd.trim().is_empty()).then(|| PathBuf::from(meta.cwd.trim())));
         let model = meta.model.trim();
         // Read on every build so Settings changes apply to new sessions and
         // Enrage instances (which go through this same factory).
-        let launch = AppConfig::load(&self.config_dir)
-            .0
-            .launch_args(meta.agent.as_str());
+        let launch = AppConfig::load(&self.config_dir).0.launch_args_for(
+            meta.agent.as_str(),
+            std::env::var(ENV_PERMISSION_MODE).ok().as_deref(),
+            override_launch,
+        );
+        let isolated = override_launch.is_some_and(|l| l.isolate);
         Ok(match meta.agent.as_str() {
             "strata" => {
                 let mut adapter = StrataAdapter::with_base_url(STRATA_BASE_URL);
@@ -72,12 +97,22 @@ impl AdapterFactory for RealFactory {
                 }
                 Box::new(adapter)
             }
-            "claude-code" => Box::new(
-                ClaudeCodeAdapter::new(cwd, None)
-                    .with_program(resolved("claude")?)
-                    .with_model(model)
-                    .with_extra_args(launch),
-            ),
+            "claude-code" => {
+                // Isolation first, so the user's own extra args stay last.
+                let mut args = if isolated {
+                    crate::agent::claude_code::isolation_args()
+                } else {
+                    Vec::new()
+                };
+                args.extend(launch);
+                Box::new(
+                    ClaudeCodeAdapter::new(cwd, None)
+                        .with_program(resolved("claude")?)
+                        .with_model(model)
+                        .with_extra_args(args)
+                        .with_config_dir(self.config_dir.clone()),
+                )
+            }
             "codex" => Box::new(
                 CodexAdapter::new(cwd)
                     .with_program(resolved("codex")?)
@@ -220,13 +255,15 @@ async fn run_session(
             });
             adapter = Some(fresh);
             if one_shot {
+                report(LiveMsg::Sent);
                 continue;
             }
         }
-        if let Some(current) = adapter.as_mut()
-            && let Err(err) = current.send(text).await
-        {
-            report(LiveMsg::Error(err));
+        if let Some(current) = adapter.as_mut() {
+            match current.send(text).await {
+                Ok(()) => report(LiveMsg::Sent),
+                Err(err) => report(LiveMsg::Error(err)),
+            }
         }
     }
     if let Some(mut current) = adapter {
@@ -290,6 +327,7 @@ mod smoke_tests {
                         events.push(e);
                     }
                     LiveMsg::Error(e) => errors.push(e),
+                    LiveMsg::Sent => {}
                 }
             }
             let has_text = events.iter().any(|e| matches!(e, AgentEvent::Text(_)));

@@ -4,8 +4,10 @@
 //! are coalesced on a plain OS thread (not the UI thread, not the tokio runtime),
 //! so a change re-runs [`detect`] and sends only the state transitions out.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -13,7 +15,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::model::{FeatureState, HarnessState};
-use super::{FeatureInfo, detect};
+use super::{FeatureInfo, detect, workspace_repos};
 
 /// Quiet period after the last raw event before the harness is re-read.
 const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -37,7 +39,48 @@ pub enum HarnessEvent {
 /// Keeps the filesystem watches alive. Dropping it stops watching and ends the
 /// background thread, which then closes the event receiver.
 pub struct HarnessWatcher {
-    _watcher: Option<RecommendedWatcher>,
+    _watcher: Option<Arc<Mutex<Watches>>>,
+}
+
+/// The OS watcher plus the paths already registered, so a re-scan only adds
+/// what appeared since (a repo or a `.claude/features` created later).
+struct Watches {
+    watcher: RecommendedWatcher,
+    done: HashSet<PathBuf>,
+}
+
+impl Watches {
+    fn add(&mut self, path: PathBuf) {
+        if !self.done.contains(&path)
+            && self
+                .watcher
+                .watch(&path, RecursiveMode::NonRecursive)
+                .is_ok()
+        {
+            self.done.insert(path);
+        }
+    }
+
+    /// Register every harness folder under `dir` that exists now. Workspace
+    /// mode also watches the root and each repo folder (non-recursively), so
+    /// a repo or `.claude` that appears later triggers a re-read and a re-scan.
+    fn scan(&mut self, dir: &Path) {
+        let repos = workspace_repos(dir);
+        let mut roots = vec![dir.to_path_buf()];
+        if !repos.is_empty() {
+            self.add(dir.to_path_buf());
+            self.add(dir.join(".agents"));
+            for repo in &repos {
+                self.add(dir.join(repo));
+            }
+            roots.extend(repos.iter().map(|r| dir.join(r)));
+        }
+        for root in roots {
+            let claude = root.join(".claude");
+            self.add(claude.clone());
+            self.add(claude.join("features"));
+        }
+    }
 }
 
 impl HarnessWatcher {
@@ -51,17 +94,20 @@ impl HarnessWatcher {
             let _ = raw_tx.send(res);
         })
         .ok()
-        .map(|mut watcher| {
-            let claude = dir.join(".claude");
-            let _ = watcher.watch(&claude, RecursiveMode::NonRecursive);
-            let _ = watcher.watch(&claude.join("features"), RecursiveMode::NonRecursive);
-            watcher
+        .map(|watcher| {
+            let mut watches = Watches {
+                watcher,
+                done: HashSet::new(),
+            };
+            watches.scan(&dir);
+            Arc::new(Mutex::new(watches))
         });
 
         // Read the baseline after the watches exist, so no change falls in the gap.
         let initial = detect(&dir).unwrap_or_default();
         let (tx, rx) = mpsc::unbounded_channel();
-        thread::spawn(move || run(dir, initial, raw_rx, tx));
+        let rescan = watcher.clone();
+        thread::spawn(move || run(dir, initial, raw_rx, tx, rescan));
 
         (Self { _watcher: watcher }, rx)
     }
@@ -73,6 +119,7 @@ fn run(
     mut state: HarnessState,
     raw_rx: std_mpsc::Receiver<notify::Result<notify::Event>>,
     tx: UnboundedSender<HarnessEvent>,
+    watches: Option<Arc<Mutex<Watches>>>,
 ) {
     while raw_rx.recv().is_ok() {
         loop {
@@ -83,6 +130,11 @@ fn run(
             }
         }
 
+        if let Some(watches) = &watches
+            && let Ok(mut watches) = watches.lock()
+        {
+            watches.scan(&dir);
+        }
         let next = detect(&dir).unwrap_or_default();
         let events = diff_states(&state, &next);
         state = next;
@@ -143,6 +195,8 @@ mod tests {
             role: "backend".to_string(),
             commit: None,
             title: None,
+            board_stage: None,
+            repo: String::new(),
         }
     }
 
@@ -285,5 +339,54 @@ mod tests {
                 to: FeatureState::Ended,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_repo_created_later_is_picked_up() {
+        let fx = Fixture::new("ws-late");
+        fs::remove_dir_all(fx.claude()).unwrap();
+        fs::write(fx.0.join("AGENTS.md"), "x").unwrap();
+        fs::create_dir_all(fx.0.join("srv-a/.claude")).unwrap();
+        fs::write(
+            fx.0.join("srv-a/.claude/history.md"),
+            "001|a|PENDING|backend||\n",
+        )
+        .unwrap();
+
+        let (_watcher, mut rx) = HarnessWatcher::spawn(fx.0.clone());
+        // A second repo appears after the watcher started; then it changes.
+        fs::create_dir_all(fx.0.join("srv-b/.claude")).unwrap();
+        fs::write(
+            fx.0.join("srv-b/.claude/history.md"),
+            "001|b|PENDING|backend||\n",
+        )
+        .unwrap();
+        let wait = |rx: &mut UnboundedReceiver<HarnessEvent>, want: HarnessEvent| {
+            let started = Instant::now();
+            loop {
+                match rx.try_recv() {
+                    Ok(e) if e == want => return true,
+                    Ok(_) => {}
+                    Err(_) if started.elapsed() > Duration::from_secs(5) => return false,
+                    Err(_) => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        };
+        assert!(wait(
+            &mut rx,
+            HarnessEvent::FeatureAdded { id: "b:001".into() }
+        ));
+        rewrite_atomic(
+            &fx.0.join("srv-b/.claude/history.md"),
+            "001|b|ENDED|backend|abc|\n",
+        );
+        assert!(wait(
+            &mut rx,
+            HarnessEvent::FeatureStateChanged {
+                id: "b:001".into(),
+                from: FeatureState::Pending,
+                to: FeatureState::Ended,
+            }
+        ));
     }
 }

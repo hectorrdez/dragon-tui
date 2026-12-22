@@ -6,14 +6,15 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 
 use crate::agent::event::AgentEvent;
 use crate::app::PAGE_LINES;
 use crate::icons::{self, Icon};
 use crate::panels::agents::AgentInfo;
 use crate::theme::{self, Status};
-use crate::ui::wrapped_rows;
+use crate::usage::{self, UsageSnapshot};
+use crate::wrap;
 
 pub const TITLE_HEADER: &str = "Agente";
 pub const TITLE_REASONING: &str = "Razonamiento";
@@ -21,8 +22,10 @@ pub const TITLE_TOOLS: &str = "Herramientas";
 pub const TITLE_SUBAGENTS: &str = "Subagentes";
 
 /// Marker of a collapsed tool call.
+#[cfg(test)]
 pub const COLLAPSED: &str = "▸";
 /// Marker of an expanded tool call.
+#[cfg(test)]
 pub const EXPANDED: &str = "▾";
 
 /// One tool call, paired with its result once the matching `ToolResult` arrives.
@@ -59,7 +62,10 @@ pub struct AgentDetail {
     pub status: Status,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    pub cost_usd: f64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    /// `None` until the CLI reports a cost; shown only when known.
+    pub cost_usd: Option<f64>,
     pub reasoning: String,
     /// Lines scrolled up from the newest reasoning line. 0 = tail-follow.
     pub reasoning_scroll: usize,
@@ -69,6 +75,8 @@ pub struct AgentDetail {
     pub subagents: Vec<SubagentNode>,
     /// Runs without permission checks (shows the YOLO warning badge).
     pub yolo: bool,
+    /// Agent kind, picks the usage bar of the header (feature 080).
+    pub agent: String,
 }
 
 impl AgentDetail {
@@ -76,10 +84,13 @@ impl AgentDetail {
     pub fn new(info: &AgentInfo) -> Self {
         Self {
             name: info.name.clone(),
+            agent: info.agent.clone(),
             model: info.model.clone(),
             status: info.status,
             input_tokens: info.input_tokens,
             output_tokens: info.output_tokens,
+            cache_read_tokens: info.cache_read_tokens,
+            cache_creation_tokens: info.cache_creation_tokens,
             cost_usd: info.cost_usd,
             reasoning: String::new(),
             reasoning_scroll: 0,
@@ -94,7 +105,12 @@ impl AgentDetail {
     /// this view, so it is ignored. A `ToolResult` whose id matches no call is dropped.
     pub fn apply(&mut self, event: &AgentEvent) {
         match event {
-            AgentEvent::Thinking(text) => self.reasoning.push_str(text),
+            // Blank reasoning (e.g. redacted blocks) carries nothing to show.
+            AgentEvent::Thinking(text) => {
+                if !text.trim().is_empty() {
+                    self.reasoning.push_str(text);
+                }
+            }
             // Questions are answered through the picker, not shown here.
             AgentEvent::Text(_) | AgentEvent::Question { .. } => {}
             AgentEvent::ToolCall { id, name, args } => self.tools.push(ToolEntry {
@@ -135,9 +151,19 @@ impl AgentDetail {
             AgentEvent::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                cost_usd,
             } => {
                 self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
                 self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
+                self.cache_read_tokens = self.cache_read_tokens.saturating_add(*cache_read_tokens);
+                self.cache_creation_tokens = self
+                    .cache_creation_tokens
+                    .saturating_add(*cache_creation_tokens);
+                if let Some(cost) = cost_usd {
+                    self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
+                }
             }
             AgentEvent::SubagentEnd { id } => {
                 if let Some(node) = self
@@ -163,6 +189,11 @@ impl AgentDetail {
                 }
             }
         }
+    }
+
+    /// True when there is reasoning to show. The panel is hidden otherwise.
+    pub fn has_reasoning(&self) -> bool {
+        !self.reasoning.trim().is_empty()
     }
 
     /// Handles keys that belong to this view. Returns true when consumed.
@@ -270,6 +301,7 @@ fn push_subagent(
 
 /// Fake event sequence seeding the detail view of each mock agent until the
 /// session layer feeds real events.
+#[cfg(test)]
 pub fn fake_events() -> Vec<AgentEvent> {
     vec![
         AgentEvent::Thinking("Revisar el adaptador de Codex: el ToolCall llega sin id.\n".into()),
@@ -307,37 +339,156 @@ pub fn fake_events() -> Vec<AgentEvent> {
         AgentEvent::Usage {
             input_tokens: 1200,
             output_tokens: 340,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
         },
     ]
 }
 
-/// Draws the detail view into `area` (the whole main area).
-pub fn render(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+/// `cache r N w M` when there is any cache traffic, `None` otherwise.
+pub fn cache_text(cache_read: u64, cache_creation: u64) -> Option<String> {
+    (cache_read > 0 || cache_creation > 0)
+        .then(|| format!("cache r {cache_read} w {cache_creation}"))
+}
+
+/// Token counts as one line: `in N out M`, plus the cache part when present.
+/// Cache tokens are never added to `in`.
+pub fn tokens_text(input: u64, output: u64, cache_read: u64, cache_creation: u64) -> String {
+    let mut text = format!("in {input} out {output}");
+    if let Some(cache) = cache_text(cache_read, cache_creation) {
+        text.push_str("  ");
+        text.push_str(&cache);
+    }
+    text
+}
+
+/// Areas shorter than this many rows use the compact layout (feature 075).
+const COMPACT_BELOW: u16 = 16;
+const HEADER_ROWS: u16 = 5;
+/// Compact header: one row with name, status and tokens, no border.
+const COMPACT_HEADER_ROWS: u16 = 1;
+/// A bordered panel with one visible row.
+const MIN_PANEL_ROWS: u16 = 3;
+
+/// Draws the detail view into `area`. Below `COMPACT_BELOW` rows the header
+/// shrinks to one row, subagents show only when they fit, and the tool list
+/// keeps the selected call in view (the newest ones when it is the last).
+/// `usage` is the agent's usage bar for the header (feature 080), if it has one.
+pub fn render(frame: &mut Frame, area: Rect, detail: &AgentDetail, usage: Option<&UsageSnapshot>) {
+    let compact = area.height < COMPACT_BELOW;
     let subagent_rows = subagent_tree(&detail.subagents);
-    let subagent_height = u16::try_from(subagent_rows.len().max(1))
-        .unwrap_or(u16::MAX)
-        .saturating_add(2);
+    let subagent_height = subagent_height(&subagent_rows, area.height, compact);
+    let header_height = if compact {
+        COMPACT_HEADER_ROWS
+    } else {
+        HEADER_ROWS
+    };
+    // No reasoning: the panel is hidden and the tools take its rows. Too short
+    // for a header and two bordered panels: reasoning gives way and the tools
+    // keep every row left.
+    let show_reasoning = detail.has_reasoning()
+        && (!compact || area.height >= COMPACT_HEADER_ROWS + 2 * MIN_PANEL_ROWS);
+    let reasoning_height = if show_reasoning {
+        Constraint::Fill(1)
+    } else {
+        Constraint::Length(0)
+    };
     let [header, reasoning, tools, subagents] = Layout::vertical([
-        Constraint::Length(5),
-        Constraint::Fill(1),
+        Constraint::Length(header_height),
+        reasoning_height,
         Constraint::Fill(2),
         Constraint::Length(subagent_height),
     ])
     .areas(area);
 
-    render_header(frame, header, detail);
-    render_reasoning(frame, reasoning, detail);
+    if compact {
+        render_header_compact(frame, header, detail, usage);
+    } else {
+        render_header(frame, header, detail, usage);
+    }
+    if show_reasoning {
+        render_reasoning(frame, reasoning, detail);
+    }
     render_tools(frame, tools, detail);
-    render_subagents(frame, subagents, &subagent_rows, detail);
+    if !compact || subagent_height > 0 {
+        render_subagents(frame, subagents, &subagent_rows, detail);
+    }
 }
 
-fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
+/// Rows of the subagent panel. Full layout: always shown (`sin subagentes`).
+/// Compact: hidden without subagents, and only when the tools keep their rows.
+fn subagent_height(rows: &[(String, usize)], area_height: u16, compact: bool) -> u16 {
+    let wanted = u16::try_from(rows.len().max(1))
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    if !compact {
+        return wanted;
+    }
+    if rows.is_empty() {
+        return 0;
+    }
+    let room = area_height.saturating_sub(COMPACT_HEADER_ROWS + MIN_PANEL_ROWS);
+    let height = wanted.min(room);
+    if height < MIN_PANEL_ROWS { 0 } else { height }
+}
+
+/// One-row header of the compact layout: name, status, YOLO and tokens.
+fn render_header_compact(
+    frame: &mut Frame,
+    area: Rect,
+    detail: &AgentDetail,
+    usage: Option<&UsageSnapshot>,
+) {
+    let mut spans = vec![
+        Span::styled(
+            detail.name.as_str(),
+            Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        theme::status_badge(detail.status),
+    ];
+    if detail.yolo {
+        spans.push(Span::raw(" "));
+        spans.push(theme::yolo_badge());
+    }
+    spans.push(Span::styled(
+        format!(
+            "  {}",
+            tokens_text(
+                detail.input_tokens,
+                detail.output_tokens,
+                detail.cache_read_tokens,
+                detail.cache_creation_tokens,
+            )
+        ),
+        Style::new().fg(theme::TEXT_SECONDARY),
+    ));
+    let line = Line::from(spans);
+    let used = line.width() as u16;
+    frame.render_widget(Paragraph::new(line), area);
+    if let Some(snap) = usage {
+        usage::render_after(frame, area, used, snap, Style::new());
+    }
+}
+
+fn render_header(
+    frame: &mut Frame,
+    area: Rect,
+    detail: &AgentDetail,
+    usage: Option<&UsageSnapshot>,
+) {
     let block = theme::panel_block(
         theme::panel_title(icons::agent_icon(&detail.model), TITLE_HEADER, None, false),
         false,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let model = Line::styled(
+        detail.model.as_str(),
+        Style::new().fg(theme::TEXT_SECONDARY),
+    );
+    let model_width = model.width() as u16;
     let lines = vec![
         Line::from(
             vec![
@@ -353,19 +504,33 @@ fn render_header(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
             .chain(detail.yolo.then(theme::yolo_badge))
             .collect::<Vec<_>>(),
         ),
+        model,
         Line::styled(
-            detail.model.as_str(),
-            Style::new().fg(theme::TEXT_SECONDARY),
-        ),
-        Line::styled(
-            format!(
-                "in {} out {}  ${:.4}",
-                detail.input_tokens, detail.output_tokens, detail.cost_usd
-            ),
+            match detail.cost_usd {
+                Some(cost) => format!(
+                    "{}  ${cost:.4}",
+                    tokens_text(
+                        detail.input_tokens,
+                        detail.output_tokens,
+                        detail.cache_read_tokens,
+                        detail.cache_creation_tokens,
+                    )
+                ),
+                None => tokens_text(
+                    detail.input_tokens,
+                    detail.output_tokens,
+                    detail.cache_read_tokens,
+                    detail.cache_creation_tokens,
+                ),
+            },
             Style::new().fg(theme::TEXT),
         ),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
+    if let (Some(snap), true) = (usage, inner.height >= 2) {
+        let model_row = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+        usage::render_after(frame, model_row, model_width, snap, Style::new());
+    }
 }
 
 fn render_reasoning(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
@@ -376,31 +541,21 @@ fn render_reasoning(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines: Vec<Line> = if detail.reasoning.is_empty() {
-        vec![Line::styled(
-            "sin razonamiento",
-            Style::new().fg(theme::TEXT_SECONDARY),
-        )]
-    } else {
-        detail
-            .reasoning
-            .split('\n')
-            .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
-            .collect()
-    };
+    // Only drawn when `has_reasoning()` (see `render`).
+    let lines: Vec<Line> = detail
+        .reasoning
+        .split('\n')
+        .map(|segment| Line::styled(segment, Style::new().fg(theme::TEXT)))
+        .collect();
 
-    // Tail-follow: with no scroll offset the newest lines stay visible.
-    let rows = wrapped_rows(&detail.reasoning, inner.width as usize);
+    // Tail-follow: the same paragraph that is drawn gives the row count (feature 056).
+    let paragraph = wrap::paragraph(lines);
+    let rows = paragraph.line_count(inner.width);
     let max_scroll = rows.saturating_sub(inner.height as usize);
     let from_bottom = detail.reasoning_scroll.min(max_scroll);
     let top = u16::try_from(max_scroll - from_bottom).unwrap_or(u16::MAX);
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((top, 0)),
-        inner,
-    );
+    frame.render_widget(paragraph.scroll((top, 0)), inner);
 }
 
 fn render_tools(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
@@ -498,12 +653,14 @@ fn render_tools(frame: &mut Frame, area: Rect, detail: &AgentDetail) {
     }
 
     // Keep the highlighted tool call on screen. Lines are not wrapped so that
-    // line indexes match rows.
+    // line indexes match rows. A selection in the last `visible` rows shows the
+    // tail (the newest calls); otherwise it sits on the bottom row.
     let visible = inner.height as usize;
-    let top = if selected_line >= visible {
-        selected_line + 1 - visible
+    let tail = lines.len().saturating_sub(visible);
+    let top = if selected_line >= tail {
+        tail
     } else {
-        0
+        (selected_line + 1).saturating_sub(visible)
     };
     frame.render_widget(
         Paragraph::new(lines).scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
@@ -589,13 +746,46 @@ mod tests {
     fn render_detail(detail: &AgentDetail) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), detail))
+            .draw(|frame| render(frame, frame.area(), detail, None))
             .unwrap();
         terminal.backend().buffer().clone()
     }
 
     fn buffer_text(buffer: &Buffer) -> String {
         buffer.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn header_shows_the_usage_bar_on_the_model_row_when_given() {
+        use crate::usage::{UsageSnapshot, UsageWindow};
+        let snap = UsageSnapshot {
+            windows: vec![UsageWindow {
+                label: "7d".into(),
+                percent: 86.0,
+                resets_in: None,
+                cap_percent: None,
+            }],
+            ..Default::default()
+        };
+        let detail = AgentDetail::new(&info());
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), &detail, Some(&snap)))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        // Border row 0, name row 1, model row 2 ("claude-sonnet").
+        let model_row: String = (0..WIDTH)
+            .map(|x| buffer[(x, 2)].symbol().to_string())
+            .collect();
+        assert!(
+            model_row.contains("claude-sonnet") && model_row.contains("86%"),
+            "{model_row:?}"
+        );
+        let name_row: String = (0..WIDTH)
+            .map(|x| buffer[(x, 1)].symbol().to_string())
+            .collect();
+        assert!(!name_row.contains('%'), "{name_row:?}");
+        assert!(!buffer_text(&render_detail(&detail)).contains('%'));
     }
 
     #[test]
@@ -633,10 +823,37 @@ mod tests {
         detail.apply(&AgentEvent::Usage {
             input_tokens: 10,
             output_tokens: 4,
+            cache_read_tokens: 6,
+            cache_creation_tokens: 2,
+            cost_usd: Some(0.5),
         });
         detail.apply(&AgentEvent::Text("ignorado".into()));
         assert_eq!(detail.reasoning, "hola mundo");
         assert_eq!((detail.input_tokens, detail.output_tokens), (10, 4));
+        assert_eq!(
+            (detail.cache_read_tokens, detail.cache_creation_tokens),
+            (6, 2)
+        );
+        assert_eq!(detail.cost_usd, Some(0.5));
+    }
+
+    #[test]
+    fn cost_is_unknown_until_reported() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&AgentEvent::Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
+        });
+        assert_eq!(detail.cost_usd, None);
+    }
+
+    #[test]
+    fn tokens_text_shows_cache_only_when_present() {
+        assert_eq!(tokens_text(5, 7, 0, 0), "in 5 out 7");
+        assert_eq!(tokens_text(5, 7, 20, 10), "in 5 out 7  cache r 20 w 10");
     }
 
     #[test]
@@ -754,6 +971,124 @@ mod tests {
         let text = buffer_text(&render_detail(&detail));
         assert!(text.contains("linea 39"));
         assert!(!text.contains("linea 00"));
+    }
+
+    fn render_detail_sized(detail: &AgentDetail, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
+        terminal
+            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, height), detail, None))
+            .unwrap();
+        buffer_text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn compact_render_shows_header_title_count_and_newest_tools() {
+        let mut detail = AgentDetail::new(&info());
+        for n in 0..6 {
+            detail.apply(&call(&format!("t{n}")));
+        }
+        detail.apply(&AgentEvent::Thinking("pensando".into()));
+        detail.selected_tool = 5;
+        let text = render_detail_sized(&detail, 12);
+        assert!(text.contains("claude-1"), "compact header shows the name");
+        assert!(text.contains("Herramientas"));
+        assert!(text.contains("Razonamiento"));
+        assert!(text.contains("tool-t5"), "newest call visible at the tail");
+        assert!(!text.contains("tool-t0"), "oldest call scrolled out");
+    }
+
+    #[test]
+    fn compact_render_keeps_selected_tool_visible() {
+        let mut detail = AgentDetail::new(&info());
+        for n in 0..6 {
+            detail.apply(&call(&format!("t{n}")));
+        }
+        detail.selected_tool = 0;
+        let text = render_detail_sized(&detail, 12);
+        assert!(text.contains("tool-t0"), "selected call stays on screen");
+        detail.select_next_tool();
+        detail.select_next_tool();
+        let text = render_detail_sized(&detail, 12);
+        assert!(text.contains("tool-t2"), "selected call stays on screen");
+    }
+
+    #[test]
+    fn very_short_compact_drops_reasoning_and_keeps_tools_visible() {
+        let mut detail = AgentDetail::new(&info());
+        for n in 0..6 {
+            detail.apply(&call(&format!("t{n}")));
+        }
+        detail.apply(&AgentEvent::Thinking("pensando".into()));
+        detail.selected_tool = 5;
+        for height in 4..=6 {
+            let text = render_detail_sized(&detail, height);
+            assert!(
+                !text.contains("Razonamiento"),
+                "reasoning dropped at {height}"
+            );
+            assert!(text.contains("Herramientas"), "tools shown at {height}");
+            assert!(
+                text.contains("tool-t5"),
+                "selected tool visible at {height}"
+            );
+        }
+        let text = render_detail_sized(&detail, 7);
+        assert!(text.contains("Razonamiento"), "reasoning back at 7 rows");
+    }
+
+    #[test]
+    fn blank_thinking_is_ignored_and_panel_hidden() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&AgentEvent::Thinking(String::new()));
+        detail.apply(&AgentEvent::Thinking("  \n ".into()));
+        assert_eq!(detail.reasoning, "");
+        assert!(!detail.has_reasoning());
+        detail.apply(&AgentEvent::Thinking("algo".into()));
+        assert!(detail.has_reasoning());
+    }
+
+    #[test]
+    fn hidden_reasoning_gives_rows_to_tools_and_drops_empty_label() {
+        let mut detail = AgentDetail::new(&info());
+        for n in 0..8 {
+            detail.apply(&call(&format!("t{n}")));
+        }
+        let hidden = render_detail_sized(&detail, 20);
+        assert!(!hidden.contains("Razonamiento"));
+        assert!(!hidden.contains("sin razonamiento"));
+        assert!(hidden.contains("tool-t7"), "tools take the reasoning rows");
+
+        detail.apply(&AgentEvent::Thinking("pensando".into()));
+        let shown = render_detail_sized(&detail, 20);
+        assert!(shown.contains("Razonamiento"));
+        assert!(!shown.contains("tool-t7"), "reasoning takes rows back");
+    }
+
+    #[test]
+    fn hidden_reasoning_scroll_and_resize_do_not_panic() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&call("t1"));
+        detail.scroll_reasoning_up(usize::from(PAGE_LINES) * 3);
+        detail.scroll_reasoning_down(1000);
+        detail.scroll_reasoning_up(usize::MAX);
+        for height in 1..=HEIGHT {
+            let _ = render_detail_sized(&detail, height);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 10)).unwrap();
+        terminal
+            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, 0), &detail, None))
+            .unwrap();
+    }
+
+    #[test]
+    fn zero_height_area_renders_without_panic() {
+        let mut detail = AgentDetail::new(&info());
+        detail.apply(&call("t1"));
+        detail.apply(&AgentEvent::Thinking("pensando".into()));
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 10)).unwrap();
+        terminal
+            .draw(|frame| render(frame, Rect::new(0, 0, WIDTH, 0), &detail, None))
+            .unwrap();
     }
 
     #[test]

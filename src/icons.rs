@@ -254,6 +254,17 @@ pub fn g(icon: Icon) -> &'static str {
     icon.glyph()
 }
 
+/// Direction glyph of an inter-agent message (088): `⇠` for what comes in
+/// (an ask), `⇄` for the rest. Two-character ASCII fallback, so it is not an `Icon`.
+pub fn peer_glyph(incoming: bool) -> &'static str {
+    match (ascii_mode(), incoming) {
+        (true, true) => "<-",
+        (true, false) => "<>",
+        (false, true) => "⇠",
+        (false, false) => "⇄",
+    }
+}
+
 fn env_ascii() -> bool {
     static MODE: OnceLock<bool> = OnceLock::new();
     *MODE.get_or_init(|| ascii_from_env(std::env::var("DRAGON_ASCII").ok().as_deref()))

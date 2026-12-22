@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -107,8 +108,9 @@ impl AgentAdapter for CodexAdapter {
 
         let stream = async_stream::stream! {
             let mut lines = BufReader::new(stdout).lines();
+            let mut seen_calls = HashSet::new();
             while let Ok(Some(line)) = lines.next_line().await {
-                for event in map_line(&line) {
+                for event in stream_events(&line, &mut seen_calls) {
                     yield event;
                 }
             }
@@ -136,6 +138,16 @@ impl AgentAdapter for CodexAdapter {
     }
 }
 
+fn stream_events(line: &str, seen_calls: &mut HashSet<String>) -> Vec<AgentEvent> {
+    let mut events = map_line(line);
+    // Completion-only records still carry the call for older Codex output.
+    events.retain(|event| match event {
+        AgentEvent::ToolCall { id, .. } => seen_calls.insert(id.clone()),
+        _ => true,
+    });
+    events
+}
+
 /// Pure mapper: one JSONL line from `codex exec --json` to zero or more events.
 /// Malformed lines and unknown item types yield no events.
 pub fn map_line(line: &str) -> Vec<AgentEvent> {
@@ -143,10 +155,24 @@ pub fn map_line(line: &str) -> Vec<AgentEvent> {
         return Vec::new();
     };
     match str_field(&value, "type") {
+        Some("item.started") => value
+            .get("item")
+            .filter(|item| str_field(item, "type") == Some("command_execution"))
+            .and_then(command_call)
+            .into_iter()
+            .collect(),
         Some("item.completed") => value.get("item").map(map_item).unwrap_or_default(),
         Some("turn.completed") => map_usage(&value),
         _ => Vec::new(),
     }
+}
+
+fn command_call(item: &Value) -> Option<AgentEvent> {
+    Some(AgentEvent::ToolCall {
+        id: str_field(item, "id")?.to_string(),
+        name: "shell".into(),
+        args: serde_json::json!({ "command": str_field(item, "command").unwrap_or_default() }),
+    })
 }
 
 fn map_item(item: &Value) -> Vec<AgentEvent> {
@@ -162,25 +188,20 @@ fn map_item(item: &Value) -> Vec<AgentEvent> {
             .map(|t| vec![AgentEvent::Text(t.to_string())])
             .unwrap_or_default(),
         Some("command_execution") => {
-            let command = str_field(item, "command").unwrap_or_default();
             let output = str_field(item, "aggregated_output")
                 .unwrap_or_default()
                 .to_string();
             let exit_code = item.get("exit_code").and_then(Value::as_i64);
             let is_error = exit_code.is_some_and(|code| code != 0)
                 || str_field(item, "status") == Some("failed");
-            vec![
-                AgentEvent::ToolCall {
-                    id: id.to_string(),
-                    name: "shell".to_string(),
-                    args: serde_json::json!({ "command": command }),
-                },
-                AgentEvent::ToolResult {
+            command_call(item)
+                .into_iter()
+                .chain([AgentEvent::ToolResult {
                     id: id.to_string(),
                     output,
                     is_error,
-                },
-            ]
+                }])
+                .collect()
         }
         Some("mcp_tool_call") => {
             let server = str_field(item, "server").unwrap_or_default();
@@ -218,6 +239,9 @@ fn map_usage(value: &Value) -> Vec<AgentEvent> {
     vec![AgentEvent::Usage {
         input_tokens: count("input_tokens"),
         output_tokens: count("output_tokens"),
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        cost_usd: None,
     }]
 }
 
@@ -327,8 +351,14 @@ mod tests {
     }
 
     #[test]
-    fn command_started_is_ignored_until_completed() {
-        assert!(map_line(COMMAND_STARTED).is_empty());
+    fn command_started_and_completed_emit_one_call_and_one_result() {
+        let mut seen_calls = HashSet::new();
+        let started = stream_events(COMMAND_STARTED, &mut seen_calls);
+        assert!(matches!(started.as_slice(), [AgentEvent::ToolCall { id, .. }] if id == "item_1"));
+        let completed = stream_events(COMMAND_OK, &mut seen_calls);
+        assert!(
+            matches!(completed.as_slice(), [AgentEvent::ToolResult { id, is_error: false, .. }] if id == "item_1")
+        );
     }
 
     #[test]
@@ -403,6 +433,9 @@ mod tests {
             vec![AgentEvent::Usage {
                 input_tokens: 54938,
                 output_tokens: 79,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             }]
         );
     }

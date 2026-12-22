@@ -205,6 +205,9 @@ fn map_message_end(record: &Value) -> Vec<AgentEvent> {
         (input, output) => vec![AgentEvent::Usage {
             input_tokens: input.unwrap_or(0),
             output_tokens: output.unwrap_or(0),
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: None,
         }],
     }
 }
@@ -357,6 +360,9 @@ mod tests {
             vec![AgentEvent::Usage {
                 input_tokens: 100,
                 output_tokens: 25,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: None,
             }]
         );
     }
