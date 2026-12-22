@@ -245,6 +245,8 @@ pub struct App {
     /// Subscription usage monitors (feature 035).
     pub usage_claude: crate::usage::UsageMonitor,
     pub usage_codex: crate::usage::UsageMonitor,
+    /// Gemini keeps no quota data locally, so this monitor has no source (feature 089).
+    pub usage_gemini: crate::usage::UsageMonitor,
     /// Collapse state and focus of the chat blocks (feature 036).
     pub blocks: BlockState,
     /// Full-screen viewer opened by the Ver button.
@@ -359,6 +361,7 @@ impl App {
                 std::sync::Arc::new(crate::usage::CodexUsageSource::new()),
                 crate::usage::REFRESH_INTERVAL,
             ),
+            usage_gemini: crate::usage::UsageMonitor::fixed(None),
             blocks: BlockState::default(),
             viewer: None,
             save_prompt: None,
@@ -379,12 +382,15 @@ impl App {
 
     /// Usage for agent kind `agent` (feature 080): Codex agents read the Codex
     /// monitor, other subscription agents the Claude one. `None` for agents
-    /// without a subscription, and while the source has no fresh data.
+    /// without a subscription, and while the source never had data (old data is
+    /// returned marked `stale`).
     pub fn usage_for(&self, agent: &str) -> Option<crate::usage::UsageSnapshot> {
         if !crate::usage::is_subscription_agent(agent) {
             return None;
         }
-        if crate::usage::is_codex_agent(agent) {
+        if crate::usage::is_gemini_agent(agent) {
+            self.usage_gemini.snapshot()
+        } else if crate::usage::is_codex_agent(agent) {
             self.usage_codex.snapshot()
         } else {
             self.usage_claude.snapshot()
@@ -2364,6 +2370,7 @@ mod tests {
                 resets_in: None,
                 cap_percent: None,
             }],
+            ..Default::default()
         };
         let mut app = App::new();
         app.usage_claude = UsageMonitor::fixed(Some(snap(40.0)));

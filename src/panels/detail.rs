@@ -765,6 +765,7 @@ mod tests {
                 resets_in: None,
                 cap_percent: None,
             }],
+            ..Default::default()
         };
         let detail = AgentDetail::new(&info());
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();

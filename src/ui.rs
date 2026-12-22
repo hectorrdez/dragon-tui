@@ -1049,6 +1049,7 @@ mod tests {
                     cap_percent: None,
                 },
             ],
+            ..Default::default()
         };
         let mut app = App::new();
         app.usage_claude = UsageMonitor::fixed(Some(snap.clone()));
@@ -1090,6 +1091,22 @@ mod tests {
             let row = last_row(&usage_app(agent));
             assert!(!row.contains("85%"), "{agent}: {row:?}");
         }
+    }
+
+    #[test]
+    fn usage_bar_shows_old_data_marked_and_gemini_without_data_has_no_bar() {
+        let mut app = usage_app("claude-code");
+        let mut old = app.usage_claude.snapshot().unwrap();
+        old.stale = true;
+        app.usage_claude = crate::usage::UsageMonitor::fixed(Some(old.clone()));
+        let row = last_row(&app);
+        assert!(row.contains("85%") && row.contains("(viejo)"), "{row:?}");
+        // Gemini is a subscription agent; it has a bar only if its monitor has data.
+        let mut app = usage_app("gemini");
+        assert!(!last_row(&app).contains('%'));
+        app.usage_gemini = crate::usage::UsageMonitor::fixed(Some(old));
+        let row = last_row(&app);
+        assert!(row.contains("85%") && row.contains("(viejo)"), "{row:?}");
     }
 
     #[test]

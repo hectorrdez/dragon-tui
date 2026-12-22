@@ -6,7 +6,15 @@
 //! - Codex: the newest rollout under `~/.codex/sessions`, last `rate_limits` entry
 //!   (`primary` = 5 h, `secondary` = 7 d; `used_percent`, `resets_at`).
 //!
-//! No data (file missing, stale, malformed) means no bar; nothing here panics or blocks the UI.
+//! - Claude Code also reports `rate_limit_event` lines in its own stream-json output
+//!   (`rate_limit_info.unifiedWindows.{five_hour,seven_day}.utilization` as a 0..1 fraction),
+//!   even in isolated sessions (`--setting-sources=`) that never run the statusline. The
+//!   adapter feeds them through `record_claude_rate_limit`; the freshest of file and stream wins.
+//! - Gemini CLI: recognised as a subscription agent, but it keeps no quota data locally
+//!   (checked `~/.gemini`), so it has no source and no bar.
+//!
+//! Old data is shown with a `(viejo)` mark instead of hidden; the bar is absent only when a
+//! source never produced data. Nothing here panics or blocks the UI.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -28,7 +36,7 @@ use crate::{icons, theme};
 
 /// How often the monitor re-reads its source.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-/// Captured data older than this is ignored (the statusline stopped updating).
+/// Captured data older than this is shown marked as old (`UsageSnapshot::stale`).
 const MAX_AGE: Duration = Duration::from_secs(30 * 60);
 /// Cells of the full-size bar.
 pub const BAR_WIDTH: usize = 10;
@@ -45,6 +53,8 @@ pub struct UsageWindow {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageSnapshot {
     pub windows: Vec<UsageWindow>,
+    /// Last known values that are older than `MAX_AGE`: drawn with a `(viejo)` mark.
+    pub stale: bool,
 }
 
 pub trait UsageSource: Send + Sync {
@@ -54,7 +64,11 @@ pub trait UsageSource: Send + Sync {
 /// Agents billed through a subscription show the bar; local or pay-per-use ones do not.
 pub fn is_subscription_agent(agent: &str) -> bool {
     let lower = agent.to_ascii_lowercase();
-    lower.contains("claude") || lower.contains("codex")
+    lower.contains("claude") || lower.contains("codex") || lower.contains("gemini")
+}
+
+pub fn is_gemini_agent(agent: &str) -> bool {
+    agent.to_ascii_lowercase().contains("gemini")
 }
 
 pub fn is_codex_agent(agent: &str) -> bool {
@@ -102,15 +116,17 @@ fn window(
     })
 }
 
-/// Parses the usage-budget capture file. Pure: `now` is epoch seconds.
-pub fn parse_claude_capture(json: &str, now: u64) -> Option<UsageSnapshot> {
+fn is_stale(at: u64, now: u64) -> bool {
+    now.saturating_sub(at) > MAX_AGE.as_secs()
+}
+
+/// Capture file parsed with the moment it was written (`now` when it carries no `updated`).
+fn claude_capture(json: &str, now: u64) -> Option<(UsageSnapshot, u64)> {
     let v: Value = serde_json::from_str(json).ok()?;
-    if let Some(updated_ms) = v.get("updated").and_then(Value::as_f64) {
-        let age = now.saturating_sub((updated_ms / 1000.0) as u64);
-        if age > MAX_AGE.as_secs() {
-            return None;
-        }
-    }
+    let at = v
+        .get("updated")
+        .and_then(Value::as_f64)
+        .map_or(now, |ms| (ms / 1000.0) as u64);
     let mut windows = Vec::new();
     for (label, key) in [("5h", "five_hour"), ("7d", "seven_day")] {
         let Some(w) = v.get(key) else { continue };
@@ -121,7 +137,100 @@ pub fn parse_claude_capture(json: &str, now: u64) -> Option<UsageSnapshot> {
         let reset = w.get("resets_at").and_then(Value::as_f64);
         windows.extend(window(label, pct, reset, now));
     }
-    (!windows.is_empty()).then_some(UsageSnapshot { windows })
+    (!windows.is_empty()).then_some((
+        UsageSnapshot {
+            windows,
+            stale: false,
+        },
+        at,
+    ))
+}
+
+/// Parses the usage-budget capture file. Pure: `now` is epoch seconds. Old data is
+/// returned with `stale` set, not dropped.
+#[cfg(test)]
+pub fn parse_claude_capture(json: &str, now: u64) -> Option<UsageSnapshot> {
+    let (mut snap, at) = claude_capture(json, now)?;
+    snap.stale = is_stale(at, now);
+    Some(snap)
+}
+
+/// Windows of one `rate_limit_event` line: `(label, percent, resets_at)`.
+fn parse_rate_limit_event(v: &Value) -> Vec<(&'static str, f64, Option<f64>)> {
+    let Some(info) = v.get("rate_limit_info") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(unified) = info.get("unifiedWindows") {
+        for (label, key) in [("5h", "five_hour"), ("7d", "seven_day")] {
+            let Some(w) = unified.get(key) else { continue };
+            if let Some(u) = w.get("utilization").and_then(Value::as_f64) {
+                out.push((label, u * 100.0, w.get("resetsAt").and_then(Value::as_f64)));
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(u) = info.get("utilization").and_then(Value::as_f64)
+    {
+        let label = match info.get("rateLimitType").and_then(Value::as_str) {
+            Some("five_hour") => Some("5h"),
+            Some(t) if t.starts_with("seven_day") => Some("7d"),
+            _ => None,
+        };
+        if let Some(label) = label {
+            out.push((
+                label,
+                u * 100.0,
+                info.get("resetsAt").and_then(Value::as_f64),
+            ));
+        }
+    }
+    out
+}
+
+/// Latest limits seen in Claude streams (any session of this process), with the moment seen.
+#[derive(Default)]
+struct StreamStore {
+    windows: Vec<(&'static str, f64, Option<f64>)>,
+    at: u64,
+}
+
+impl StreamStore {
+    fn record(&mut self, v: &Value, now: u64) {
+        for w in parse_rate_limit_event(v) {
+            self.windows.retain(|old| old.0 != w.0);
+            self.windows.push(w);
+            self.at = now;
+        }
+        self.windows.sort_by_key(|w| w.0 != "5h");
+    }
+
+    fn snapshot(&self, now: u64) -> Option<(UsageSnapshot, u64)> {
+        let windows: Vec<_> = self
+            .windows
+            .iter()
+            .filter_map(|&(label, pct, reset)| window(label, Some(pct), reset, now))
+            .collect();
+        (!windows.is_empty()).then_some((
+            UsageSnapshot {
+                windows,
+                stale: false,
+            },
+            self.at,
+        ))
+    }
+}
+
+static CLAUDE_STREAM: Mutex<StreamStore> = Mutex::new(StreamStore {
+    windows: Vec::new(),
+    at: 0,
+});
+
+/// Called by the Claude adapter for every `rate_limit_event` line of a session stream.
+pub fn record_claude_rate_limit(event: &Value) {
+    if let Ok(mut store) = CLAUDE_STREAM.lock() {
+        store.record(event, now_secs());
+    }
 }
 
 /// Parses one Codex rollout line carrying `rate_limits`.
@@ -137,7 +246,10 @@ pub fn parse_codex_line(line: &str, now: u64) -> Option<UsageSnapshot> {
         let reset = w.get("resets_at").and_then(Value::as_f64);
         windows.extend(window(label, pct, reset, now));
     }
-    (!windows.is_empty()).then_some(UsageSnapshot { windows })
+    (!windows.is_empty()).then_some(UsageSnapshot {
+        windows,
+        stale: false,
+    })
 }
 
 /// A cap from `usage-limit.json`: a fixed percent, or `daily[:MAX]` (weekly budget spread per day).
@@ -303,6 +415,8 @@ pub fn marker_cell(cap: f32, width: usize) -> Option<usize> {
 pub struct ClaudeCodeUsageSource {
     path: Option<PathBuf>,
     limit_path: Option<PathBuf>,
+    /// Stream-reported limits; only the real source reads the process-wide store.
+    stream: Option<&'static Mutex<StreamStore>>,
 }
 
 impl ClaudeCodeUsageSource {
@@ -311,6 +425,7 @@ impl ClaudeCodeUsageSource {
         Self {
             path: dir.as_ref().map(|d| d.join("usage.json")),
             limit_path: dir.map(|d| d.join("usage-limit.json")),
+            stream: Some(&CLAUDE_STREAM),
         }
     }
 
@@ -319,6 +434,7 @@ impl ClaudeCodeUsageSource {
         Self {
             path: Some(path),
             limit_path: None,
+            stream: None,
         }
     }
 
@@ -327,6 +443,7 @@ impl ClaudeCodeUsageSource {
         Self {
             path: Some(path),
             limit_path: Some(limit_path),
+            stream: None,
         }
     }
 }
@@ -334,8 +451,28 @@ impl ClaudeCodeUsageSource {
 impl UsageSource for ClaudeCodeUsageSource {
     /// Runs in the refresh thread (every `REFRESH_INTERVAL`), never per frame.
     fn read(&self) -> Option<UsageSnapshot> {
-        let text = fs::read_to_string(self.path.as_ref()?).ok()?;
-        let mut snap = parse_claude_capture(&text, now_secs())?;
+        let now = now_secs();
+        let file = self
+            .path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|t| claude_capture(&t, now));
+        let stream = self
+            .stream
+            .and_then(|m| m.lock().ok())
+            .and_then(|s| s.snapshot(now));
+        // The freshest of the statusline capture and the session streams wins.
+        let (mut snap, at) = match (file, stream) {
+            (Some(f), Some(s)) => {
+                if s.1 > f.1 {
+                    s
+                } else {
+                    f
+                }
+            }
+            (f, s) => f.or(s)?,
+        };
+        snap.stale = is_stale(at, now);
         let limits = self
             .limit_path
             .as_ref()
@@ -365,40 +502,62 @@ impl CodexUsageSource {
     }
 }
 
-/// Newest `.jsonl` under `dir` (dated folders sort lexically), searched newest first.
-fn newest_rollout(dir: &Path, depth: usize) -> Option<PathBuf> {
-    let mut entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
+/// Up to `limit` newest `.jsonl` under `dir` (dated folders sort lexically), newest first.
+fn newest_rollouts(dir: &Path, depth: usize, limit: usize, out: &mut Vec<PathBuf>) {
+    let Ok(read) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = read.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries.into_iter().rev() {
+        if out.len() >= limit {
+            return;
+        }
         let p = e.path();
         if depth == 0 {
             if p.extension().is_some_and(|x| x == "jsonl") {
-                return Some(p);
+                out.push(p);
             }
-        } else if p.is_dir()
-            && let Some(found) = newest_rollout(&p, depth - 1)
-        {
-            return Some(found);
+        } else if p.is_dir() {
+            newest_rollouts(&p, depth - 1, limit, out);
         }
     }
-    None
 }
+
+/// Last `rate_limits` of one rollout plus the file's age basis (mtime, epoch seconds).
+fn rollout_usage(file: &Path, now: u64) -> Option<(UsageSnapshot, u64)> {
+    let mut f = fs::File::open(file).ok()?;
+    let meta = f.metadata().ok()?;
+    let len = meta.len();
+    let at = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map_or(now, |d| d.as_secs());
+    let tail = 512 * 1024;
+    f.seek(SeekFrom::Start(len.saturating_sub(tail))).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    text.lines()
+        .rev()
+        .filter(|l| l.contains("rate_limits"))
+        .find_map(|l| parse_codex_line(l, now))
+        .map(|s| (s, at))
+}
+
+/// Recent rollouts inspected for a `rate_limits` entry: a fresh chat has none until its
+/// first turn, so older rollouts fill in (feature 089).
+const CODEX_ROLLOUTS: usize = 12;
 
 impl UsageSource for CodexUsageSource {
     fn read(&self) -> Option<UsageSnapshot> {
-        let file = newest_rollout(self.root.as_ref()?, 3)?;
-        let mut f = fs::File::open(&file).ok()?;
-        let len = f.metadata().ok()?.len();
-        let tail = 512 * 1024;
-        f.seek(SeekFrom::Start(len.saturating_sub(tail))).ok()?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).ok()?;
-        let text = String::from_utf8_lossy(&buf);
+        let mut files = Vec::new();
+        newest_rollouts(self.root.as_ref()?, 3, CODEX_ROLLOUTS, &mut files);
         let now = now_secs();
-        text.lines()
-            .rev()
-            .filter(|l| l.contains("rate_limits"))
-            .find_map(|l| parse_codex_line(l, now))
+        files.iter().find_map(|file| {
+            let (mut snap, at) = rollout_usage(file, now)?;
+            snap.stale = is_stale(at, now);
+            Some(snap)
+        })
     }
 }
 
@@ -419,7 +578,15 @@ impl UsageMonitor {
                     .ok()
                     .flatten();
                 if let Ok(mut guard) = shared.lock() {
-                    *guard = snap;
+                    match snap {
+                        Some(fresh) => *guard = Some(fresh),
+                        // Source went quiet: keep the last known value, marked old.
+                        None => {
+                            if let Some(old) = guard.as_mut() {
+                                old.stale = true;
+                            }
+                        }
+                    }
                 }
                 // Timeout = next refresh; a message or a dropped sender = stop.
                 if !matches!(
@@ -557,6 +724,9 @@ pub fn spans(snapshot: &UsageSnapshot, bar_width: usize) -> Vec<Span<'static>> {
             ));
         }
     }
+    if snapshot.stale {
+        out.push(Span::styled(" (viejo)", theme::dim()));
+    }
     out
 }
 
@@ -591,6 +761,20 @@ pub type UsageLookup<'a> = &'a dyn Fn(&str) -> Option<UsageSnapshot>;
 #[cfg(test)]
 pub fn no_usage(_agent: &str) -> Option<UsageSnapshot> {
     None
+}
+
+/// One-window snapshot for render tests of the views that take a `UsageLookup`.
+#[cfg(test)]
+pub fn sample(percent: f32, stale: bool) -> UsageSnapshot {
+    UsageSnapshot {
+        windows: vec![UsageWindow {
+            label: "5h".into(),
+            percent,
+            resets_in: None,
+            cap_percent: None,
+        }],
+        stale,
+    }
 }
 
 /// Draws the bar at the right end of `row`, after the `used` cells the row already
@@ -650,6 +834,7 @@ mod tests {
                     cap_percent: None,
                 },
             ],
+            stale: false,
         }
     }
 
@@ -805,9 +990,13 @@ mod tests {
     }
 
     #[test]
-    fn claude_capture_rejects_stale_and_garbage() {
+    fn claude_capture_marks_old_data_and_rejects_garbage() {
         let json = r#"{"updated":1000000,"five_hour":{"pct":53,"resets_at":1797433200}}"#;
-        assert!(parse_claude_capture(json, 1_797_430_000).is_none());
+        let old = parse_claude_capture(json, 1_797_430_000).unwrap();
+        assert!(old.stale);
+        assert_eq!(old.windows[0].percent, 53.0);
+        let fresh = r#"{"updated":1797429990000,"five_hour":{"pct":53}}"#;
+        assert!(!parse_claude_capture(fresh, 1_797_430_000).unwrap().stale);
         assert!(parse_claude_capture("not json", 1).is_none());
         assert!(parse_claude_capture("{}", 1).is_none());
     }
@@ -839,6 +1028,136 @@ mod tests {
         assert!(CodexUsageSource::with_root(dir).read().is_none());
     }
 
+    const RATE_LIMIT_EVENT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797949800,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.03,"resetsAt":1797949800,"status":"allowed"},"seven_day":{"utilization":0.53,"resetsAt":1798074000,"status":"allowed"}}}}"#;
+
+    #[test]
+    fn stream_rate_limit_event_gives_both_windows() {
+        let v: Value = serde_json::from_str(RATE_LIMIT_EVENT).unwrap();
+        let mut store = StreamStore::default();
+        store.record(&v, 1_797_940_000);
+        let (snap, at) = store.snapshot(1_797_940_000).unwrap();
+        assert_eq!(at, 1_797_940_000);
+        assert_eq!(snap.windows[0].label, "5h");
+        assert!((snap.windows[0].percent - 3.0).abs() < 0.01);
+        assert!((snap.windows[1].percent - 53.0).abs() < 0.01);
+        assert_eq!(
+            snap.windows[1].resets_in,
+            Some(Duration::from_secs(134_000))
+        );
+    }
+
+    #[test]
+    fn stream_single_window_event_updates_only_its_window() {
+        let mut store = StreamStore::default();
+        store.record(&serde_json::from_str(RATE_LIMIT_EVENT).unwrap(), 10);
+        let warn = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"seven_day","utilization":0.8,"resetsAt":1798074000}}"#;
+        store.record(&serde_json::from_str(warn).unwrap(), 20);
+        let (snap, at) = store.snapshot(20).unwrap();
+        assert_eq!(at, 20);
+        assert!((snap.windows[0].percent - 3.0).abs() < 0.01);
+        assert!((snap.windows[1].percent - 80.0).abs() < 0.01);
+        // Garbage lines change nothing.
+        store.record(
+            &serde_json::from_str(r#"{"type":"rate_limit_event"}"#).unwrap(),
+            30,
+        );
+        assert_eq!(store.at, 20);
+    }
+
+    #[test]
+    fn claude_source_prefers_the_fresher_stream_over_the_old_capture() {
+        let dir = std::env::temp_dir().join(format!("dragon-usage-089-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("usage.json");
+        // Capture from 1970: very old; the stream value is newer.
+        fs::write(&file, r#"{"updated":1000000,"five_hour":{"pct":90}}"#).unwrap();
+        let store: &'static Mutex<StreamStore> = Box::leak(Box::default());
+        let src = ClaudeCodeUsageSource {
+            path: Some(file.clone()),
+            limit_path: None,
+            stream: Some(store),
+        };
+        let old = src.read().unwrap();
+        assert!(old.stale && old.windows[0].percent == 90.0);
+        store
+            .lock()
+            .unwrap()
+            .record(&serde_json::from_str(RATE_LIMIT_EVENT).unwrap(), now_secs());
+        let live = src.read().unwrap();
+        assert!(!live.stale);
+        assert!((live.windows[0].percent - 3.0).abs() < 0.01);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn gemini_is_a_subscription_agent_without_a_source() {
+        assert!(is_subscription_agent("gemini"));
+        assert!(is_subscription_agent("Gemini-CLI"));
+        assert!(is_gemini_agent("gemini") && !is_gemini_agent("codex"));
+    }
+
+    #[test]
+    fn stale_snapshot_draws_the_old_mark_and_fresh_does_not() {
+        let fresh = icons::with_ascii(false, || text(&snap(45.0, 86.0)));
+        assert!(!fresh.contains("(viejo)"), "{fresh}");
+        let mut old = snap(45.0, 86.0);
+        old.stale = true;
+        let t = icons::with_ascii(false, || text(&old));
+        assert!(t.contains("45%") && t.ends_with("(viejo)"), "{t}");
+        let mut term = Terminal::new(TestBackend::new(90, 1)).unwrap();
+        term.draw(|f| render_bar(f, f.area(), &old)).unwrap();
+        let row: String = (0..90)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(row.contains("(viejo)"), "{row}");
+    }
+
+    #[test]
+    fn monitor_keeps_the_last_value_marked_old_when_the_source_goes_quiet() {
+        let fake = Arc::new(Fake(Mutex::new(Some(snap(40.0, 85.0)))));
+        let m = UsageMonitor::start(fake.clone(), Duration::from_millis(10));
+        let wait = |want_stale: bool| {
+            for _ in 0..100 {
+                if m.snapshot().is_some_and(|s| s.stale == want_stale) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("never reached stale={want_stale}");
+        };
+        wait(false);
+        *fake.0.lock().unwrap() = None;
+        wait(true);
+        let kept = m.snapshot().unwrap();
+        assert_eq!(kept.windows[0].percent, 40.0);
+        // A source that never had data stays empty.
+        let never =
+            UsageMonitor::start(Arc::new(Fake(Mutex::new(None))), Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(60));
+        assert!(never.snapshot().is_none());
+    }
+
+    #[test]
+    fn codex_falls_back_to_an_older_rollout_before_the_first_turn() {
+        let root =
+            std::env::temp_dir().join(format!("dragon-usage-089-codex-{}", std::process::id()));
+        let day = |d: &str| root.join("2026").join("12").join(d);
+        fs::create_dir_all(day("20")).unwrap();
+        fs::create_dir_all(day("22")).unwrap();
+        let line = r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":12.0,"resets_at":1797436790},"secondary":{"used_percent":19.0,"resets_at":1797790415}}}}"#;
+        fs::write(day("20").join("rollout-a.jsonl"), format!("{line}\n")).unwrap();
+        // Newest rollout: a chat that has not taken its first turn (no rate_limits yet).
+        fs::write(
+            day("22").join("rollout-b.jsonl"),
+            "{\"type\":\"session_meta\"}\n",
+        )
+        .unwrap();
+        let snap = CodexUsageSource::with_root(root.clone()).read().unwrap();
+        assert_eq!(snap.windows[0].percent, 12.0);
+        assert!(!snap.stale, "just written");
+        fs::remove_dir_all(&root).ok();
+    }
+
     fn local(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Local> {
         use chrono::TimeZone;
         Local.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
@@ -858,6 +1177,7 @@ mod tests {
                 resets_in,
                 cap_percent: None,
             }],
+            stale: false,
         };
         apply_caps(&mut snap, &limits, now);
         snap.windows[0].cap_percent

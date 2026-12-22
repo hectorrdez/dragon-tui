@@ -2558,6 +2558,32 @@ mod tests {
     }
 
     #[test]
+    fn panel_draws_the_usage_bar_of_the_orchestrator_agent_kind() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, mut enrage, _log) = fixture("usage");
+        ensure(&mut it, &mut enrage, &cfg_with("quiet"), &|_| true).unwrap();
+        let draw = |it: &Interact, lookup: crate::usage::UsageLookup| {
+            let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+            terminal
+                .draw(|f| render_panel(f, f.area(), it, true, Path::new("."), lookup))
+                .unwrap();
+            buffer_rows(terminal.backend())
+        };
+        let fresh = |kind: &str| (kind == "claude-code").then(|| crate::usage::sample(41.0, false));
+        let text = draw(&it, &fresh);
+        assert!(text.contains("41%") && !text.contains("(viejo)"), "{text}");
+        let old = |kind: &str| (kind == "claude-code").then(|| crate::usage::sample(41.0, true));
+        let text = draw(&it, &old);
+        assert!(text.contains("41%") && text.contains("(viejo)"), "{text}");
+        // No data ever (or another agent kind): no bar.
+        let text = draw(&it, &|_: &str| None);
+        assert!(!text.contains('%'), "{text}");
+        let other = |kind: &str| (kind == "codex").then(|| crate::usage::sample(41.0, false));
+        assert!(!draw(&it, &other).contains("41%"));
+    }
+
+    #[test]
     fn panel_offset_is_clamped_to_the_rows_and_zero_follows_the_tail() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;

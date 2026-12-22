@@ -309,6 +309,11 @@ impl StreamMapper {
                 events
             }
             Some("result") => self.result_usage(&value),
+            // Plan limits of the account; feeds the usage bar even for isolated sessions.
+            Some("rate_limit_event") => {
+                crate::usage::record_claude_rate_limit(&value);
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -598,6 +603,13 @@ mod tests {
     /// Single-line mapping with a fresh mapper.
     fn map_line(line: &str) -> Vec<AgentEvent> {
         StreamMapper::default().map_line(line)
+    }
+
+    #[test]
+    fn rate_limit_events_emit_nothing_for_the_chat() {
+        // Real capture (isolated session); they only feed the usage bar.
+        const LINE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797949800,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.03,"resetsAt":1797949800,"status":"allowed"},"seven_day":{"utilization":0.53,"resetsAt":1798074000,"status":"allowed"}}},"session_id":"s"}"#;
+        assert!(map_line(LINE).is_empty());
     }
 
     /// Total (input, output) of all Usage events in `events`.

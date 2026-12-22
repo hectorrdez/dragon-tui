@@ -2407,6 +2407,40 @@ mod tests {
     }
 
     #[test]
+    fn session_view_draws_the_usage_bar_per_agent_kind() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fx, mut it, _enrage, _log) = setup("usage");
+        let codex = it.spawn(Role::Tester, "codex", "gpt").unwrap();
+        let claude = "programador-1";
+        let strata = it.spawn(Role::Tester, "strata", "q").unwrap();
+        let lookup = |kind: &str| match kind {
+            "claude-code" => Some(crate::usage::sample(41.0, false)),
+            "codex" => Some(crate::usage::sample(73.0, true)),
+            _ => None,
+        };
+        let draw = |id: &str| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+            terminal
+                .draw(|f| render_session(f, f.area(), &it, id, std::path::Path::new("."), &lookup))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            text
+        };
+        let text = draw(claude);
+        assert!(text.contains("41%") && !text.contains("(viejo)"), "claude");
+        let text = draw(&codex);
+        assert!(text.contains("73%") && text.contains("(viejo)"), "codex");
+        assert!(!draw(&strata).contains('%'), "no subscription, no bar");
+    }
+
+    #[test]
     fn session_parts_give_the_transcript_most_of_a_tall_view() {
         let it = Interact::new(Arc::new(RecFactory(Arc::default())));
         let [top, chat, queue, input] = session_parts(Rect::new(0, 0, 80, 40), &it, "x");

@@ -645,6 +645,7 @@ mod tests {
                 resets_in: None,
                 cap_percent: None,
             }],
+            ..Default::default()
         };
         // Like `App::usage_for`: only the Claude agent has a source here.
         let lookup = |kind: &str| (kind == "claude-code").then(|| snap.clone());
