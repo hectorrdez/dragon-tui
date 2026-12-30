@@ -47,6 +47,9 @@ pub enum AgentEvent {
         options: Vec<QuestionOption>,
         multi_select: bool,
     },
+    /// The user ran `/clear` (feature 091): the agent starts without the earlier
+    /// context. A chat marker only, never sent to the agent. Old JSONL never has it.
+    ContextCleared,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -112,6 +115,11 @@ mod tests {
         let json = serde_json::to_string(event).expect("serialize");
         let back: AgentEvent = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(&back, event);
+    }
+
+    #[test]
+    fn context_cleared_round_trip() {
+        round_trip(&AgentEvent::ContextCleared);
     }
 
     #[test]

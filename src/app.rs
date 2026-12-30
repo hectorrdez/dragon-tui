@@ -524,6 +524,12 @@ impl App {
     /// matched by id.
     fn apply_to_chat(&mut self, session_id: &str, event: &AgentEvent) {
         match event {
+            AgentEvent::ContextCleared => {
+                self.chat_mut(session_id).push(ChatMessage::new(
+                    Role::System,
+                    lifecycle::CONTEXT_CLEARED_LABEL,
+                ));
+            }
             AgentEvent::Text(text) => {
                 self.append_agent_block(session_id, |blocks| match blocks.last_mut() {
                     Some(Block::Text(t)) => t.push_str(text),
@@ -2302,6 +2308,7 @@ impl App {
     fn run_command(&mut self, action: CommandAction) {
         match action {
             CommandAction::NewConversation => self.dialog = Some(NewConversationDialog::new()),
+            CommandAction::ClearContext => self.clear_context(),
         }
     }
 
@@ -3485,6 +3492,201 @@ mod tests {
         }
     }
 
+    /// Factory whose adapters count builds, record what they are sent and report
+    /// `busy` as their turn state.
+    struct ClearFactory {
+        builds: Arc<std::sync::atomic::AtomicUsize>,
+        sent: Arc<std::sync::Mutex<Vec<String>>>,
+        busy: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AdapterFactory for ClearFactory {
+        fn build(&self, _meta: &SessionMeta) -> Result<Box<dyn AgentAdapter>, String> {
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(ClearAdapter {
+                sent: self.sent.clone(),
+                busy: self.busy.clone(),
+            }))
+        }
+    }
+
+    struct ClearAdapter {
+        sent: Arc<std::sync::Mutex<Vec<String>>>,
+        busy: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentAdapter for ClearAdapter {
+        async fn start(&mut self) -> Result<crate::agent::adapter::EventStream, String> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+        async fn send(&mut self, message: String) -> Result<(), String> {
+            self.sent.lock().unwrap().push(message);
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_busy(&mut self) -> bool {
+            self.busy.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    type ClearParts = (
+        App,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+        PathBuf,
+    );
+
+    /// App with one conversation `s1` on the fake adapter of `ClearFactory`.
+    fn clear_app(tag: &str, busy: bool) -> ClearParts {
+        let root = temp_store_root(tag);
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(busy));
+        let factory = ClearFactory {
+            builds: builds.clone(),
+            sent: sent.clone(),
+            busy: busy.clone(),
+        };
+        let mut app = App::with_hub(root.clone(), Hub::new(Arc::new(factory)));
+        app.add_conversation(SessionMeta {
+            id: "s1".into(),
+            title: "demo".into(),
+            agent: "claude-code".into(),
+            model: String::new(),
+            cwd: root.to_string_lossy().into_owned(),
+            created_at: 1,
+        });
+        (app, builds, sent, busy, root)
+    }
+
+    fn has_separator(app: &App) -> bool {
+        app.messages
+            .iter()
+            .any(|m| m.role == Role::System && m.text() == "contexto limpiado")
+    }
+
+    #[test]
+    fn clear_makes_the_next_send_start_a_new_adapter() {
+        let (mut app, builds, sent, _busy, root) = clear_app("clear-new", false);
+        type_str(&mut app, "hola");
+        app.on_key(key(KeyCode::Enter));
+        let first = sent.clone();
+        tick_until(&mut app, |_| !first.lock().unwrap().is_empty());
+        tick_until(&mut app, |a| a.queues.len("s1") == 0);
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        type_str(&mut app, "/clear");
+        app.on_key(key(KeyCode::Enter));
+        assert!(has_separator(&app));
+        type_str(&mut app, "adios");
+        app.on_key(key(KeyCode::Enter));
+        tick_until(&mut app, |_| sent.lock().unwrap().len() == 2);
+
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(*sent.lock().unwrap(), vec!["hola", "adios"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_separator_is_stored_reloaded_and_never_sent() {
+        let (mut app, _builds, sent, _busy, root) = clear_app("clear-store", false);
+        type_str(&mut app, "/clear");
+        app.on_key(key(KeyCode::Enter));
+        assert!(has_separator(&app));
+        assert!(sent.lock().unwrap().is_empty());
+
+        let (_, events) = SessionStore::new(root.clone()).load("s1").expect("load");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == AgentEvent::ContextCleared)
+                .count(),
+            1
+        );
+
+        // Reopening the conversation shows the separator again.
+        let mut reopened = App::with_store_root(root.clone());
+        reopened.conversations.push(SessionMeta {
+            id: "s1".into(),
+            title: "demo".into(),
+            agent: "claude-code".into(),
+            model: String::new(),
+            cwd: String::new(),
+            created_at: 1,
+        });
+        reopened.activate("s1");
+        assert!(has_separator(&reopened));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_is_refused_while_the_agent_is_busy() {
+        let (mut app, builds, sent, busy, root) = clear_app("clear-busy", false);
+        type_str(&mut app, "hola");
+        app.on_key(key(KeyCode::Enter));
+        let first = sent.clone();
+        tick_until(&mut app, |_| !first.lock().unwrap().is_empty());
+        tick_until(&mut app, |a| a.queues.len("s1") == 0);
+        // The turn is still running on the adapter; the session task polls it.
+        busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        app.tick();
+
+        type_str(&mut app, "/clear");
+        app.on_key(key(KeyCode::Enter));
+        assert!(!has_separator(&app));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("ocupado")));
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_is_refused_while_the_queue_has_messages() {
+        let (mut app, builds, _sent, _busy, root) = clear_app("clear-queue", false);
+        app.queues
+            .entry("s1", 10)
+            .push("pendiente", false)
+            .expect("queue has room");
+        type_str(&mut app, "/clear");
+        app.on_key(key(KeyCode::Enter));
+        assert!(!has_separator(&app));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("cola")));
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_without_active_conversation_only_notices() {
+        let mut app = App::with_store_root(temp_store_root("clear-bare"));
+        type_str(&mut app, "/clear");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.input.is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("sin conversacion"))
+        );
+    }
+
+    #[test]
+    fn clear_with_arguments_or_longer_name_is_sent_as_text() {
+        for text in ["/clear x", "/clearfoo"] {
+            let (mut app, _builds, sent, _busy, root) = clear_app("clear-text", false);
+            type_str(&mut app, text);
+            app.on_key(key(KeyCode::Enter));
+            let sink = sent.clone();
+            tick_until(&mut app, |_| !sink.lock().unwrap().is_empty());
+            assert_eq!(*sent.lock().unwrap(), vec![text.to_string()]);
+            assert!(!has_separator(&app), "{text} is not the command");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
     #[test]
     fn cancelling_new_dialog_returns_to_empty_chat_input() {
         let (mut app, sent, root) = recording_app("cmd-cancel", "claude-code");
@@ -3619,9 +3821,11 @@ mod tests {
             a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
         });
         let menu = app.menu_view(MenuField::Chat).unwrap();
-        // The TUI command comes first, the skill after it.
+        // The TUI commands come first, the skill after them.
         assert_eq!(menu.rows[0].label, "/new");
-        assert_eq!(menu.rows[1].label, "/deploy");
+        assert_eq!(menu.rows[1].label, "/clear");
+        assert_eq!(menu.rows[2].label, "/deploy");
+        app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.input.as_str(), "/deploy ");
@@ -3641,6 +3845,7 @@ mod tests {
             a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
         });
         app.on_key(key(KeyCode::Down)); // past /new
+        app.on_key(key(KeyCode::Down)); // past /clear
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.input.as_str(), "$deploy ");
         let _ = std::fs::remove_dir_all(root);

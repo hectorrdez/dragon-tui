@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
 
 use super::{App, Focus};
+use crate::agent::event::AgentEvent;
 use crate::confirm::{ConfirmAction, ConfirmModal, ConfirmResult};
 use crate::theme::{self, Status};
 
@@ -40,6 +41,9 @@ pub fn conversation_hit(
         && column >= inner.right().saturating_sub(CLOSE_ZONE);
     Some((index, on_close))
 }
+
+/// Text of the separator `/clear` leaves in the chat.
+pub const CONTEXT_CLEARED_LABEL: &str = "contexto limpiado";
 
 impl App {
     fn conversation_title(&self, id: &str) -> Option<String> {
@@ -85,6 +89,40 @@ impl App {
         self.stop_session(id);
         self.set_status(id, Status::Stopped);
         self.notice = Some(format!("{title}: cerrada (enviar un mensaje la reabre)"));
+    }
+
+    /// `/clear`: the next message of the active conversation starts a new agent
+    /// session. The history stays and a separator is stored in the JSONL. Refused
+    /// (notice only) while the agent runs a turn, is waiting for an answer, or
+    /// the conversation has queued messages.
+    pub fn clear_context(&mut self) {
+        let Some(id) = self.active.clone() else {
+            self.notice = Some("sin conversacion activa: Ctrl+N crea una".into());
+            return;
+        };
+        let queued = self
+            .queues
+            .get(&id)
+            .is_some_and(|q| !q.is_empty() || q.in_flight().is_some());
+        if queued {
+            self.notice = Some("hay mensajes en cola: espera a que se envien para limpiar".into());
+            return;
+        }
+        if self.hub.is_busy(&id) || self.pickers.contains_key(&id) {
+            self.notice = Some("agente ocupado: espera a que termine para limpiar".into());
+            return;
+        }
+        // Drops the adapter, so the next send spawns a fresh one. Late events of the
+        // old one are dropped (`closed`); the next send lifts that again.
+        self.stop_session(&id);
+        self.set_status(&id, Status::Idle);
+        let event = AgentEvent::ContextCleared;
+        if let Err(err) = self.store().append(&id, &event) {
+            self.notice = Some(format!("no se pudo guardar el separador: {err}"));
+        }
+        self.on_agent_event(&id, &event);
+        self.apply_to_chat(&id, &event);
+        self.scroll = 0;
     }
 
     /// Asks for confirmation before deleting a conversation.

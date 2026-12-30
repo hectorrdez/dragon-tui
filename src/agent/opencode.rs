@@ -27,10 +27,14 @@
 //! - The stream ends on `session.idle` or `session.error` for our session.
 //! - SSE frames are split on `\n\n` only. CRLF framing is not handled.
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -53,6 +57,40 @@ pub struct OpencodeAdapter {
     session_id: Option<String>,
     model: Option<(String, String)>,
     reader: Option<JoinHandle<()>>,
+    /// Set by `send`, cleared by the reader on the turn end (`session.idle` or
+    /// `session.error` of our session) or when the stream closes.
+    busy: Arc<AtomicBool>,
+}
+
+/// Reads SSE frames of the event stream into events for `session` until the turn
+/// ends (or the receiver or the stream goes away), then clears `busy`.
+async fn pump_turn<S, T, E>(
+    mut bytes: Pin<Box<S>>,
+    session: &str,
+    tx: &UnboundedSender<AgentEvent>,
+    busy: &AtomicBool,
+) where
+    S: Stream<Item = Result<T, E>>,
+    T: AsRef<[u8]>,
+{
+    let mut buf: Vec<u8> = Vec::new();
+    'frames: while let Some(Ok(chunk)) = bytes.next().await {
+        buf.extend_from_slice(chunk.as_ref());
+        for frame in take_sse_frames(&mut buf) {
+            let Ok(value) = serde_json::from_str::<Value>(&frame) else {
+                continue;
+            };
+            for event in map_event(&value, session) {
+                if tx.send(event).is_err() {
+                    break 'frames;
+                }
+            }
+            if is_session_end(&value, session) {
+                break 'frames;
+            }
+        }
+    }
+    busy.store(false, Ordering::SeqCst);
 }
 
 impl OpencodeAdapter {
@@ -63,6 +101,7 @@ impl OpencodeAdapter {
             session_id: None,
             model: None,
             reader: None,
+            busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -123,25 +162,9 @@ impl AgentAdapter for OpencodeAdapter {
             .map_err(|e| e.to_string())?;
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let busy = self.busy.clone();
         let handle = tokio::spawn(async move {
-            let mut bytes = Box::pin(resp.bytes_stream());
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(Ok(chunk)) = bytes.next().await {
-                buf.extend_from_slice(&chunk);
-                for frame in take_sse_frames(&mut buf) {
-                    let Ok(value) = serde_json::from_str::<Value>(&frame) else {
-                        continue;
-                    };
-                    for event in map_event(&value, &session) {
-                        if tx.send(event).is_err() {
-                            return;
-                        }
-                    }
-                    if is_session_end(&value, &session) {
-                        return;
-                    }
-                }
-            }
+            pump_turn(Box::pin(resp.bytes_stream()), &session, &tx, &busy).await;
         });
 
         if let Some(old) = self.reader.replace(handle) {
@@ -156,18 +179,30 @@ impl AgentAdapter for OpencodeAdapter {
         if let Some((provider, model)) = &self.model {
             body["model"] = json!({ "providerID": provider, "modelID": model });
         }
-        self.client
+        // Set before the request: the turn can end before the response arrives.
+        self.busy.store(true, Ordering::SeqCst);
+        let posted = self
+            .client
             .post(self.url(&format!("/session/{session}/prompt_async")))
             .json(&body)
             .send()
             .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .and_then(|r| r.error_for_status());
+        match posted {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.busy.store(false, Ordering::SeqCst);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn is_busy(&mut self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 
     async fn stop(&mut self) -> Result<(), String> {
+        self.busy.store(false, Ordering::SeqCst);
         if let Some(handle) = self.reader.take() {
             handle.abort();
         }
@@ -510,5 +545,84 @@ mod tests {
             &events[1],
             AgentEvent::Question { id, multi_select: true, .. } if id == "call_q-0"
         ));
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const SES: &str = "ses_1";
+
+    fn frame(value: Value) -> Result<Vec<u8>, ()> {
+        Ok(format!("data: {value}\n\n").into_bytes())
+    }
+
+    fn idle(session: &str) -> Value {
+        json!({ "type": "session.idle", "properties": { "sessionID": session } })
+    }
+
+    fn text(session: &str) -> Value {
+        json!({
+            "type": "message.part.updated",
+            "properties": { "part": { "sessionID": session, "type": "text", "text": "hi" } }
+        })
+    }
+
+    #[tokio::test]
+    async fn own_session_idle_clears_busy() {
+        let busy = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let frames = futures::stream::iter(vec![frame(text(SES)), frame(idle(SES))]);
+        // Returns on the idle frame, so the stream never has to end.
+        pump_turn(
+            Box::pin(frames.chain(futures::stream::pending())),
+            SES,
+            &tx,
+            &busy,
+        )
+        .await;
+        assert!(!busy.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn other_session_idle_does_not_clear_busy() {
+        let busy = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let frames = futures::stream::iter(vec![frame(idle("ses_other"))]);
+        let pumped = pump_turn(
+            Box::pin(frames.chain(futures::stream::pending())),
+            SES,
+            &tx,
+            &busy,
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(200), pumped).await;
+        assert!(busy.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn own_session_error_clears_busy() {
+        let busy = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let error = json!({ "type": "session.error", "properties": { "sessionID": SES } });
+        let frames = futures::stream::iter(vec![frame(error)]);
+        pump_turn(
+            Box::pin(frames.chain(futures::stream::pending())),
+            SES,
+            &tx,
+            &busy,
+        )
+        .await;
+        assert!(!busy.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn stream_close_clears_busy() {
+        let busy = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let frames = futures::stream::iter(vec![frame(text(SES))]);
+        pump_turn(Box::pin(frames), SES, &tx, &busy).await;
+        assert!(!busy.load(Ordering::SeqCst));
     }
 }

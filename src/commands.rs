@@ -9,6 +9,8 @@ use crate::skills::MenuRow;
 pub enum CommandAction {
     /// Opens the new-conversation dialog (same as Ctrl+N).
     NewConversation,
+    /// Starts the agent of the active conversation without its earlier context (091).
+    ClearContext,
 }
 
 /// One TUI command: typed as `/name`, listed in the `/` menu with `description`.
@@ -20,11 +22,18 @@ pub struct Command {
 }
 
 /// Every command the TUI handles, in menu order.
-pub const COMMANDS: &[Command] = &[Command {
-    name: "new",
-    description: "Nueva conversacion (como Ctrl+N)",
-    action: CommandAction::NewConversation,
-}];
+pub const COMMANDS: &[Command] = &[
+    Command {
+        name: "new",
+        description: "Nueva conversacion (como Ctrl+N)",
+        action: CommandAction::NewConversation,
+    },
+    Command {
+        name: "clear",
+        description: "Limpia el contexto del agente (el historial se queda)",
+        action: CommandAction::ClearContext,
+    },
+];
 
 /// Tag shown on command rows in the `/` menu, next to the skill origins.
 pub const MENU_TAG: &str = "tui";
@@ -77,6 +86,16 @@ mod tests {
         assert_eq!(exact("new"), None);
         assert_eq!(exact("hola /new"), None);
         assert_eq!(exact("/"), None);
+    }
+
+    #[test]
+    fn clear_is_a_command_and_listed_in_the_menu() {
+        assert_eq!(exact("/clear"), Some(CommandAction::ClearContext));
+        assert_eq!(exact("/clear x"), None);
+        assert!(is_command_name("clear"));
+        let rows = menu_rows("cl");
+        assert!(rows.iter().any(|row| row.label == "/clear"));
+        assert!(menu_rows("").iter().any(|row| row.label == "/clear"));
     }
 
     #[test]

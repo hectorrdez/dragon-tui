@@ -126,6 +126,13 @@ impl AgentAdapter for CodexAdapter {
         Ok(())
     }
 
+    /// One process per prompt: busy while it runs.
+    fn is_busy(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
     async fn stop(&mut self) -> Result<(), String> {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();

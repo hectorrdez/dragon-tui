@@ -16,6 +16,11 @@ pub trait AgentAdapter: Send {
     async fn start(&mut self) -> Result<EventStream, String>;
     async fn send(&mut self, message: String) -> Result<(), String>;
     async fn stop(&mut self) -> Result<(), String>;
+    /// True while the adapter is running a turn. Adapters that cannot tell
+    /// keep the default (idle).
+    fn is_busy(&mut self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

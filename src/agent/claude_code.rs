@@ -252,6 +252,13 @@ impl AgentAdapter for ClaudeCodeAdapter {
         }
         Ok(())
     }
+
+    /// One CLI process per turn: busy while it runs.
+    fn is_busy(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
 }
 
 /// Turns the stream-json lines of one CLI turn into events. Keep one mapper per stream:

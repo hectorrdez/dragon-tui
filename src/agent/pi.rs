@@ -1,8 +1,10 @@
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 use super::adapter::{AgentAdapter, EventStream};
@@ -20,6 +22,46 @@ pub struct PiAdapter {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     extra_args: Vec<String>,
+    /// Set by `send`, cleared when the reader sees the turn end (`agent_settled`)
+    /// or the stream closes.
+    busy: Arc<AtomicBool>,
+}
+
+/// Record that ends a turn in `pi --mode rpc` (the agent has settled after a
+/// `prompt`). Only seen in `lifecycle_records_are_ignored`, not in a full turn fixture.
+const TURN_END: &str = "agent_settled";
+
+/// Event stream of the RPC lines read from `lines`. Clears `busy` on the turn end
+/// and when the stream closes.
+fn rpc_stream<R>(reader: R, busy: Arc<AtomicBool>) -> EventStream
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+{
+    let mut lines = reader.lines();
+    Box::pin(async_stream::stream! {
+        // next_line splits on LF only (strips a trailing CR), as the
+        // RPC framing requires; it never splits on Unicode separators.
+        while let Ok(Some(line)) = lines.next_line().await {
+            if turn_ends(&line) {
+                busy.store(false, Ordering::SeqCst);
+            }
+            for event in map_line(&line) {
+                yield event;
+            }
+        }
+        busy.store(false, Ordering::SeqCst);
+    })
+}
+
+/// True for the record that ends a turn: `agent_settled`, or a `prompt` response
+/// that started no run (rejected, or handled by an extension).
+fn turn_ends(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|v| {
+        v["type"] == TURN_END
+            || (v["type"] == "response"
+                && v["command"] == "prompt"
+                && (v["success"] == false || v["data"]["disposition"] == "handled"))
+    })
 }
 
 /// Pi has no permission flags (`pi --help`; its tools run unprompted), so only
@@ -55,6 +97,7 @@ impl PiAdapter {
             child: None,
             stdin: None,
             extra_args: Vec::new(),
+            busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -107,17 +150,7 @@ impl AgentAdapter for PiAdapter {
         self.stdin = Some(stdin);
         self.child = Some(child);
 
-        let mut lines = BufReader::new(stdout).lines();
-        let stream = async_stream::stream! {
-            // next_line splits on LF only (strips a trailing CR), as the
-            // RPC framing requires; it never splits on Unicode separators.
-            while let Ok(Some(line)) = lines.next_line().await {
-                for event in map_line(&line) {
-                    yield event;
-                }
-            }
-        };
-        Ok(Box::pin(stream))
+        Ok(rpc_stream(BufReader::new(stdout), self.busy.clone()))
     }
 
     async fn send(&mut self, message: String) -> Result<(), String> {
@@ -130,18 +163,31 @@ impl AgentAdapter for PiAdapter {
         let mut line = command.to_string();
         line.push('\n');
 
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("failed to write to pi stdin: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("failed to flush pi stdin: {e}"))
+        self.busy.store(true, Ordering::SeqCst);
+        let written = async {
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| format!("failed to write to pi stdin: {e}"))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| format!("failed to flush pi stdin: {e}"))
+        }
+        .await;
+        if written.is_err() {
+            self.busy.store(false, Ordering::SeqCst);
+        }
+        written
+    }
+
+    fn is_busy(&mut self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 
     async fn stop(&mut self) -> Result<(), String> {
         self.stdin = None;
+        self.busy.store(false, Ordering::SeqCst);
         match self.child.take() {
             Some(mut child) => child
                 .kill()
@@ -257,6 +303,18 @@ fn map_tool_end(record: &Value) -> Vec<AgentEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_runs_that_started_stay_busy_after_the_prompt_response() {
+        let response = |success: bool, disposition: &str| {
+            format!(
+                r#"{{"type":"response","command":"prompt","success":{success},"data":{{"disposition":"{disposition}"}}}}"#
+            )
+        };
+        assert!(!turn_ends(&response(true, "started")));
+        assert!(turn_ends(&response(true, "handled")));
+        assert!(turn_ends(&response(false, "started")));
+    }
 
     #[test]
     fn only_default_permission_mode_is_supported() {
@@ -406,5 +464,60 @@ mod tests {
     fn unicode_separators_inside_json_strings_are_kept() {
         let line = "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"a\u{2028}b\"}}";
         assert_eq!(map_line(line), vec![AgentEvent::Text("a\u{2028}b".into())]);
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    const TEXT: &str = r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"hi"}}"#;
+    const SETTLED: &str = r#"{"type":"agent_settled","aborted":false}"#;
+
+    #[tokio::test]
+    async fn agent_settled_clears_busy_while_the_stream_stays_open() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut stream = rpc_stream(BufReader::new(reader), busy.clone());
+
+        writer
+            .write_all(format!("{TEXT}\n").as_bytes())
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("text yielded");
+        assert_eq!(first, Some(AgentEvent::Text("hi".into())));
+        assert!(
+            busy.load(Ordering::SeqCst),
+            "a text delta is not the turn end"
+        );
+
+        writer
+            .write_all(format!("{SETTLED}\n").as_bytes())
+            .await
+            .unwrap();
+        // The settled record yields nothing; the read happens before the next pending.
+        let _ = tokio::time::timeout(Duration::from_millis(300), stream.next()).await;
+        assert!(!busy.load(Ordering::SeqCst), "agent_settled ends the turn");
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn stream_close_clears_busy() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let stream = rpc_stream(BufReader::new(&b""[..]), busy.clone());
+        let events: Vec<AgentEvent> = stream.collect().await;
+        assert!(events.is_empty());
+        assert!(!busy.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn turn_end_is_only_agent_settled() {
+        assert!(turn_ends(SETTLED));
+        assert!(!turn_ends(TEXT));
+        assert!(!turn_ends("not json"));
     }
 }

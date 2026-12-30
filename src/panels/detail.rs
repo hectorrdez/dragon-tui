@@ -112,7 +112,7 @@ impl AgentDetail {
                 }
             }
             // Questions are answered through the picker, not shown here.
-            AgentEvent::Text(_) | AgentEvent::Question { .. } => {}
+            AgentEvent::Text(_) | AgentEvent::Question { .. } | AgentEvent::ContextCleared => {}
             AgentEvent::ToolCall { id, name, args } => self.tools.push(ToolEntry {
                 id: id.clone(),
                 name: name.clone(),
