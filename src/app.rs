@@ -433,6 +433,23 @@ impl App {
         self.interact.pump_into_with(self.enrage.as_mut(), extra);
         self.flush_orchestrator_outbox();
         self.pump_queues();
+        self.settle_finished_turns();
+    }
+
+    /// Adapters report no turn-end event, so a `Running` conversation whose hub
+    /// session is no longer busy goes back to `Idle` (feature 093).
+    fn settle_finished_turns(&mut self) {
+        let finished: Vec<String> = self
+            .agents
+            .agents
+            .iter()
+            .filter(|a| a.status == Status::Running && !self.hub.is_busy(&a.id))
+            .filter(|a| self.conversations.iter().any(|c| c.id == a.id))
+            .map(|a| a.id.clone())
+            .collect();
+        for id in finished {
+            self.set_status(&id, Status::Idle);
+        }
     }
 
     /// Hands the orchestrator's messages to the bound conversation's agent (046).
@@ -3642,6 +3659,37 @@ mod tests {
         assert!(!has_separator(&app));
         assert!(app.notice.as_deref().is_some_and(|n| n.contains("ocupado")));
         assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_goes_idle_when_the_turn_ends() {
+        let (mut app, _builds, sent, busy, root) = clear_app("turn-end", true);
+        type_str(&mut app, "hola");
+        app.on_key(key(KeyCode::Enter));
+        let first = sent.clone();
+        tick_until(&mut app, |_| !first.lock().unwrap().is_empty());
+        std::thread::sleep(Duration::from_millis(400));
+        app.tick();
+        assert_eq!(app.agents.agents[0].status, Status::Running);
+        assert!(app.active_busy());
+
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        tick_until(&mut app, |a| !a.active_busy());
+        assert_eq!(app.agents.agents[0].status, Status::Idle);
+        assert_eq!(app.details["s1"].status, Status::Idle);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_idle_hub_does_not_overwrite_waiting_or_error() {
+        let (mut app, _builds, _sent, _busy, root) = clear_app("turn-keep", false);
+        app.restore_agent_row(&app.conversations[0].clone());
+        for status in [Status::Waiting, Status::Error, Status::Stopped] {
+            app.set_status("s1", status);
+            app.tick();
+            assert_eq!(app.agents.agents[0].status, status);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
