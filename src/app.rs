@@ -2761,7 +2761,7 @@ mod tests {
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 80,
-            row: 6,
+            row: 7,
             modifiers: KeyModifiers::NONE,
         };
         app.on_mouse(click, screen);
@@ -4014,6 +4014,7 @@ mod tests {
                     cache_read_tokens: 0,
                     cache_creation_tokens: 0,
                     cost_usd: None,
+                    off_context: false,
                 },
             ],
             None,
@@ -4097,6 +4098,7 @@ mod tests {
                     cache_read_tokens: 0,
                     cache_creation_tokens: 0,
                     cost_usd: None,
+                    off_context: false,
                 },
             )
             .expect("append");
@@ -5756,6 +5758,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cost_usd: cost,
+            off_context: false,
         }
     }
 

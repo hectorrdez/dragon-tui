@@ -10,6 +10,7 @@ mod commands;
 mod completion;
 mod config;
 mod confirm;
+mod context_meter;
 mod dialog;
 mod enrage;
 mod enrage_viewer;

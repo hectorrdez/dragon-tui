@@ -251,9 +251,11 @@ fn map_message_end(record: &Value) -> Vec<AgentEvent> {
         (input, output) => vec![AgentEvent::Usage {
             input_tokens: input.unwrap_or(0),
             output_tokens: output.unwrap_or(0),
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            // `input` excludes the cached part (pi-ai).
+            cache_read_tokens: usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0),
+            cache_creation_tokens: usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0),
             cost_usd: None,
+            off_context: false,
         }],
     }
 }
@@ -421,8 +423,16 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
                 cost_usd: None,
+                off_context: false,
             }]
         );
+    }
+
+    #[test]
+    fn cached_prompt_is_part_of_the_context_once() {
+        let line = r#"{"type":"message_end","message":{"role":"assistant","usage":{"input":100,"output":25,"cacheRead":900,"cacheWrite":50}}}"#;
+        let events = map_line(line);
+        assert_eq!(crate::autoclear::context_of(&events[0]), Some(1050));
     }
 
     #[test]

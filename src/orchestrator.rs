@@ -2044,6 +2044,7 @@ mod tests {
             cache_read_tokens: context,
             cache_creation_tokens: 0,
             cost_usd: None,
+            off_context: false,
         }
     }
 

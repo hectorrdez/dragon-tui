@@ -138,6 +138,7 @@ pub fn events_from_chunk(chunk: &Value) -> Result<Vec<AgentEvent>, String> {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cost_usd: None,
+            off_context: false,
         });
     }
 
@@ -319,6 +320,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
                 cost_usd: None,
+                off_context: false,
             },
         ]
     }
@@ -399,6 +401,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
                 cost_usd: None,
+                off_context: false,
             }]
         );
     }

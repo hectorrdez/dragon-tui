@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use async_trait::async_trait;
@@ -10,6 +10,10 @@ use tokio::process::{Child, Command};
 use super::adapter::{AgentAdapter, EventStream};
 use super::event::AgentEvent;
 use crate::config::PermissionMode;
+use crate::usage::newest_rollouts;
+
+/// Newest rollouts searched for the thread of the turn just finished.
+const RECENT_ROLLOUTS: usize = 40;
 
 /// Adapter for the Codex CLI: runs `codex exec --json "<prompt>"` and maps
 /// its JSONL stdout to `AgentEvent`s.
@@ -109,10 +113,19 @@ impl AgentAdapter for CodexAdapter {
         let stream = async_stream::stream! {
             let mut lines = BufReader::new(stdout).lines();
             let mut seen_calls = HashSet::new();
+            let mut thread = None;
             while let Ok(Some(line)) = lines.next_line().await {
+                thread = thread.or_else(|| thread_id(&line));
                 for event in stream_events(&line, &mut seen_calls) {
                     yield event;
                 }
+            }
+            // Once per turn, after the process closed stdout (rollout complete).
+            if let (Some(id), Some(dir)) = (thread, sessions_dir())
+                && let Ok(Some(event)) =
+                    tokio::task::spawn_blocking(move || rollout_context(&dir, &id)).await
+            {
+                yield event;
             }
         };
         Ok(Box::pin(stream))
@@ -143,6 +156,12 @@ impl AgentAdapter for CodexAdapter {
         }
         Ok(())
     }
+}
+
+fn thread_id(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    (str_field(&value, "type") == Some("thread.started"))
+        .then(|| str_field(&value, "thread_id").map(str::to_string))?
 }
 
 fn stream_events(line: &str, seen_calls: &mut HashSet<String>) -> Vec<AgentEvent> {
@@ -249,7 +268,47 @@ fn map_usage(value: &Value) -> Vec<AgentEvent> {
         cache_read_tokens: 0,
         cache_creation_tokens: 0,
         cost_usd: None,
+        // Summed over every call of the turn (and `input_tokens` already holds
+        // the cached part): the context comes from the rollout instead.
+        off_context: true,
     }]
+}
+
+/// Context figures of the thread's rollout: the last `token_count` line has the
+/// prompt of the latest call (cache included) and the window.
+fn rollout_context(sessions: &Path, thread_id: &str) -> Option<AgentEvent> {
+    let mut files = Vec::new();
+    newest_rollouts(sessions, 3, RECENT_ROLLOUTS, &mut files);
+    let suffix = format!("{thread_id}.jsonl");
+    let file = files.iter().find(|f| {
+        f.file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
+    })?;
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines()
+        .rev()
+        .filter(|line| line.contains("last_token_usage"))
+        .find_map(parse_token_count)
+}
+
+fn parse_token_count(line: &str) -> Option<AgentEvent> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let info = &value["payload"]["info"];
+    Some(AgentEvent::Context {
+        tokens: Some(info["last_token_usage"]["input_tokens"].as_u64()?),
+        window: info["model_context_window"].as_u64(),
+    })
+}
+
+fn sessions_dir() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    var("CODEX_HOME")
+        .or_else(|| {
+            var("USERPROFILE")
+                .or_else(|| var("HOME"))
+                .map(|home| home.join(".codex"))
+        })
+        .map(|home| home.join("sessions"))
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -443,8 +502,38 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
                 cost_usd: None,
+                off_context: true,
             }]
         );
+    }
+
+    #[test]
+    fn context_comes_from_the_last_call_of_the_rollout_without_double_count() {
+        // Recorded shape (codex-cli 0.179.0), trimmed. `input_tokens` includes
+        // the cached part; `total_token_usage` sums every call.
+        const LINE: &str = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":140236,"cached_input_tokens":127459},"last_token_usage":{"input_tokens":24260,"cached_input_tokens":24174},"model_context_window":475000}}}"#;
+        let root = std::env::temp_dir().join(format!("dragon-codex-ctx-{}", std::process::id()));
+        let day = root.join("2026").join("12").join("30");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-x-th1.jsonl"), format!("{LINE}\n")).unwrap();
+        let event = rollout_context(&root, "th1").expect("context");
+        assert_eq!(crate::autoclear::context_of(&event), Some(24260));
+        assert_eq!(
+            event,
+            AgentEvent::Context {
+                tokens: Some(24260),
+                window: Some(475000),
+            }
+        );
+        assert_eq!(rollout_context(&root, "other"), None);
+        // The turn total of `exec --json` never counts as context.
+        let total = map_line(TURN_COMPLETED);
+        assert_eq!(total.iter().find_map(crate::autoclear::context_of), None);
+        assert_eq!(
+            thread_id(THREAD_STARTED).as_deref(),
+            Some("01a27e82-1570-7301-ad15-29a6f64ba478")
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

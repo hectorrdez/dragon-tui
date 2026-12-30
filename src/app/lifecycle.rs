@@ -743,7 +743,7 @@ mod tests {
         app.on_agent_event("s2", &spawn("t1"));
         let area = Rect::new(75, 0, 25, 30);
         let panel = &app.agents;
-        // Agent 0 (s2, newest): rows 1..=5 plus one child row.
+        // Agent 0 (s2, newest): rows 1..=6 plus one child row.
         let inner = theme::panel_block("", false).inner(area);
         let close_col = inner.right() - 1;
         let first = panel.agents[0].id.clone();
@@ -751,16 +751,16 @@ mod tests {
         let hit = panel.hit_test(area, close_col, inner.y).unwrap();
         assert_eq!((hit.index, hit.on_close), (0, panel.selected == 0));
         assert!(!panel.hit_test(area, inner.x, inner.y).unwrap().on_close);
-        // s2's block starts after s1's five rows (it has no children yet) -> index 1.
-        assert_eq!(panel.hit_test(area, inner.x, inner.y + 5).unwrap().index, 1);
-        // s2 has one child row: its block is 6 rows (child at +9, blank at +10).
+        // s2's block starts after s1's six rows (it has no children yet) -> index 1.
+        assert_eq!(panel.hit_test(area, inner.x, inner.y + 6).unwrap().index, 1);
+        // s2 has one child row: its block is 7 rows (child at +11, blank at +12).
         assert_eq!(
-            panel.hit_test(area, inner.x, inner.y + 9).unwrap().index,
+            panel.hit_test(area, inner.x, inner.y + 11).unwrap().index,
             1,
             "child row belongs to its parent"
         );
-        assert!(panel.hit_test(area, inner.x, inner.y + 10).is_none());
-        assert!(panel.hit_test(area, inner.x, inner.y + 11).is_none());
+        assert!(panel.hit_test(area, inner.x, inner.y + 12).is_none());
+        assert!(panel.hit_test(area, inner.x, inner.y + 13).is_none());
         std::fs::remove_dir_all(&root).ok();
     }
 

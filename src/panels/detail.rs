@@ -112,7 +112,10 @@ impl AgentDetail {
                 }
             }
             // Questions are answered through the picker, not shown here.
-            AgentEvent::Text(_) | AgentEvent::Question { .. } | AgentEvent::ContextCleared => {}
+            AgentEvent::Text(_)
+            | AgentEvent::Question { .. }
+            | AgentEvent::Context { .. }
+            | AgentEvent::ContextCleared => {}
             AgentEvent::ToolCall { id, name, args } => self.tools.push(ToolEntry {
                 id: id.clone(),
                 name: name.clone(),
@@ -154,6 +157,7 @@ impl AgentDetail {
                 cache_read_tokens,
                 cache_creation_tokens,
                 cost_usd,
+                ..
             } => {
                 self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
                 self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
@@ -342,6 +346,7 @@ pub fn fake_events() -> Vec<AgentEvent> {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cost_usd: None,
+            off_context: false,
         },
     ]
 }
@@ -826,6 +831,7 @@ mod tests {
             cache_read_tokens: 6,
             cache_creation_tokens: 2,
             cost_usd: Some(0.5),
+            off_context: false,
         });
         detail.apply(&AgentEvent::Text("ignorado".into()));
         assert_eq!(detail.reasoning, "hola mundo");
@@ -846,6 +852,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cost_usd: None,
+            off_context: false,
         });
         assert_eq!(detail.cost_usd, None);
     }

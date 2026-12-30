@@ -503,7 +503,7 @@ impl CodexUsageSource {
 }
 
 /// Up to `limit` newest `.jsonl` under `dir` (dated folders sort lexically), newest first.
-fn newest_rollouts(dir: &Path, depth: usize, limit: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn newest_rollouts(dir: &Path, depth: usize, limit: usize, out: &mut Vec<PathBuf>) {
     let Ok(read) = fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = read.flatten().collect();
     entries.sort_by_key(|e| e.file_name());

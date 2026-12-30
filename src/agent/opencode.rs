@@ -263,9 +263,11 @@ pub fn map_event(event: &Value, session_id: &str) -> Vec<AgentEvent> {
             vec![AgentEvent::Usage {
                 input_tokens: tokens["input"].as_u64().unwrap_or(0),
                 output_tokens: tokens["output"].as_u64().unwrap_or(0),
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
+                // `tokens.input` excludes the cached part.
+                cache_read_tokens: tokens["cache"]["read"].as_u64().unwrap_or(0),
+                cache_creation_tokens: tokens["cache"]["write"].as_u64().unwrap_or(0),
                 cost_usd: None,
+                off_context: false,
             }]
         }
         _ => Vec::new(),
@@ -483,8 +485,20 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
                 cost_usd: None,
+                off_context: false,
             }]
         );
+    }
+
+    #[test]
+    fn step_finish_cache_tokens_are_part_of_the_context_once() {
+        let ev = part_event(json!({
+            "sessionID": SES, "type": "step-finish",
+            "tokens": { "total": 56069, "input": 110, "output": 237, "reasoning": 76,
+                        "cache": { "read": 55646, "write": 0 } }
+        }));
+        let events = map_event(&ev, SES);
+        assert_eq!(crate::autoclear::context_of(&events[0]), Some(55756));
     }
 
     #[test]

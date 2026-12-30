@@ -3007,6 +3007,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cost_usd: c,
+            off_context: false,
         };
         let id = "x".to_string();
         it.pump_with(vec![

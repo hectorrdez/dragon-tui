@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::agent::event::AgentEvent;
+use crate::context_meter::ContextMeter;
 use crate::icons::{self, Icon};
 use crate::panels::detail::{SubagentNode, cache_text, subagent_tree};
 use crate::theme::{self, Status};
@@ -21,7 +22,7 @@ const CLOSE_ZONE: u16 = 3;
 pub const TITLE: &str = " Agentes ";
 
 /// Terminal rows used by one agent: four info lines plus a blank separator.
-const ROWS_PER_AGENT: u16 = 5;
+const ROWS_PER_AGENT: u16 = 6;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentInfo {
@@ -39,6 +40,8 @@ pub struct AgentInfo {
     pub yolo: bool,
     /// Agent kind (`claude-code`, `codex`, ...) that picks the usage bar (feature 080).
     pub agent: String,
+    /// Context size of the conversation (feature 092).
+    pub context: ContextMeter,
 }
 
 impl AgentInfo {
@@ -55,6 +58,7 @@ impl AgentInfo {
             cost_usd: None,
             yolo: false,
             agent: String::new(),
+            context: ContextMeter::default(),
         }
     }
 
@@ -132,9 +136,10 @@ impl AgentsPanel {
     /// subagent rows (`SubagentSpawn` adds one, a matching `ToolResult` or
     /// `SubagentEnd` finishes it). Unknown agents and other events are ignored.
     pub fn apply_event(&mut self, agent_id: &str, event: &AgentEvent) {
-        if !self.agents.iter().any(|a| a.id == agent_id) {
+        let Some(agent) = self.agents.iter_mut().find(|a| a.id == agent_id) else {
             return;
-        }
+        };
+        agent.context.observe(event, &agent.model);
         match event {
             AgentEvent::Usage {
                 input_tokens,
@@ -142,6 +147,7 @@ impl AgentsPanel {
                 cache_read_tokens,
                 cache_creation_tokens,
                 cost_usd,
+                ..
             } => {
                 if let Some(agent) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                     agent.input_tokens = agent.input_tokens.saturating_add(*input_tokens);
@@ -403,6 +409,12 @@ pub fn render(
             format!(" {}", parts.join("  "))
         };
         lines.push(Line::from(Span::styled(detail, theme::dim())).style(row_style));
+        let mut context = format!(" {}", agent.context.text(&agent.model));
+        // Narrow panel: a short label keeps the percentage on screen.
+        if context.chars().count() > usize::from(area.width.saturating_sub(2)) {
+            context = context.replacen("contexto", "ctx", 1);
+        }
+        lines.push(Line::from(Span::styled(context, theme::dim())).style(row_style));
         let nodes: Vec<SubagentNode> = panel
             .children
             .iter()
@@ -474,6 +486,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cost_usd: None,
+            off_context: false,
         }
     }
 
@@ -537,6 +550,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cost_usd: Some(cost),
+            off_context: false,
         };
         panel.apply_event("a0", &priced(0.25));
         panel.apply_event("a0", &priced(0.5));
@@ -554,6 +568,7 @@ mod tests {
                 cache_read_tokens: 1907,
                 cache_creation_tokens: 3426,
                 cost_usd: None,
+                off_context: false,
             },
         );
         assert_eq!(panel.agents[0].input_tokens, 2);
@@ -579,10 +594,10 @@ mod tests {
         let area = Rect::new(0, 0, 25, 20);
         // Inner area starts at (1, 1); each agent spans ROWS_PER_AGENT rows.
         assert_eq!(agent_at(area, 3, 2, 1), Some(0));
-        assert_eq!(agent_at(area, 3, 2, 5), Some(0));
-        assert_eq!(agent_at(area, 3, 2, 6), Some(1));
-        assert_eq!(agent_at(area, 3, 2, 11), Some(2));
-        assert_eq!(agent_at(area, 2, 2, 11), None, "row past last agent");
+        assert_eq!(agent_at(area, 3, 2, 6), Some(0));
+        assert_eq!(agent_at(area, 3, 2, 7), Some(1));
+        assert_eq!(agent_at(area, 3, 2, 13), Some(2));
+        assert_eq!(agent_at(area, 2, 2, 13), None, "row past last agent");
         assert_eq!(agent_at(area, 3, 0, 1), None, "border column");
         assert_eq!(agent_at(area, 3, 2, 0), None, "top border");
         assert_eq!(agent_at(area, 3, 30, 1), None, "outside panel");
@@ -673,6 +688,34 @@ mod tests {
     }
 
     #[test]
+    fn each_agent_block_shows_its_context() {
+        let mut panel = panel_of(2);
+        panel.apply_event("a0", &usage(42_000, 5));
+        panel.apply_event(
+            "a0",
+            &AgentEvent::Context {
+                tokens: None,
+                window: Some(200_000),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(34, 20)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), &panel, false, &usage::no_usage))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("contexto 42k / 200k (21%)"), "{text}");
+        assert!(text.contains("contexto desconocido"), "{text}");
+        let mut narrow = Terminal::new(TestBackend::new(25, 20)).unwrap();
+        narrow
+            .draw(|frame| render(frame, frame.area(), &panel, false, &usage::no_usage))
+            .unwrap();
+        let buffer = narrow.backend().buffer().clone();
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("ctx 42k / 200k (21%)"), "{text}");
+    }
+
+    #[test]
     fn render_marks_selected_row_with_bar() {
         let mut panel = AgentsPanel::seeded();
         panel.select_next();
@@ -681,8 +724,8 @@ mod tests {
             .draw(|frame| render(frame, frame.area(), &panel, true, &usage::no_usage))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
-        // Row 6 is the second agent's first line (border row 0, agent 0 at 1..=5).
-        assert_eq!(buffer[(2, 6)].symbol(), theme::SELECTED_BAR);
+        // Row 7 is the second agent's first line (border row 0, agent 0 at 1..=6).
+        assert_eq!(buffer[(2, 7)].symbol(), theme::SELECTED_BAR);
         assert_eq!(buffer[(2, 1)].symbol(), " ");
     }
 

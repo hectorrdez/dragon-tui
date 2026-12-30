@@ -11,7 +11,9 @@
 //! in Claude Code) reports its whole prompt: real input + cache read + cache
 //! creation. The context is that figure of the LATEST message; growth events
 //! with no input (streaming output tokens) leave it untouched. Adapters that
-//! never report input produce no figure and are never cleaned.
+//! never report input produce no figure and are never cleaned. Reports marked
+//! `off_context` (subagents, turn totals) are skipped; Codex gives its figure
+//! in a `Context` event instead.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -38,6 +40,7 @@ pub fn context_of(event: &AgentEvent) -> Option<u64> {
             input_tokens,
             cache_read_tokens,
             cache_creation_tokens,
+            off_context: false,
             ..
         } => {
             let total = input_tokens
@@ -45,6 +48,7 @@ pub fn context_of(event: &AgentEvent) -> Option<u64> {
                 .saturating_add(*cache_creation_tokens);
             (total > 0).then_some(total)
         }
+        AgentEvent::Context { tokens, .. } => tokens.filter(|t| *t > 0),
         _ => None,
     }
 }
@@ -230,6 +234,7 @@ mod tests {
             cache_read_tokens: read,
             cache_creation_tokens: creation,
             cost_usd: None,
+            off_context: false,
         }
     }
 

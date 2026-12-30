@@ -27,6 +27,16 @@ pub enum AgentEvent {
         /// Cost of this usage in USD, `None` when the CLI does not report it.
         #[serde(default)]
         cost_usd: Option<f64>,
+        /// The counts are not the prompt of one call of the main conversation
+        /// (subagent, or a turn total): they add to totals, never to the context.
+        #[serde(default)]
+        off_context: bool,
+    },
+    /// Context figures the adapter knows apart from `Usage` (feature 092):
+    /// prompt of the latest main-conversation call and the model's window.
+    Context {
+        tokens: Option<u64>,
+        window: Option<u64>,
     },
     SubagentSpawn {
         id: String,
@@ -158,6 +168,7 @@ mod tests {
             cache_read_tokens: 3,
             cache_creation_tokens: 2,
             cost_usd: Some(0.25),
+            off_context: false,
         });
         round_trip(&AgentEvent::Usage {
             input_tokens: 10,
@@ -165,6 +176,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cost_usd: None,
+            off_context: false,
         });
     }
 
@@ -225,6 +237,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
                 cost_usd: None,
+                off_context: false,
             }
         );
         // An option stored without description still loads.

@@ -281,6 +281,8 @@ pub struct StreamMapper {
     saw_message_usage: bool,
     /// Ids of the tool_use blocks that spawned a subagent and have not ended yet.
     open_subagents: std::collections::HashSet<String>,
+    /// Model of the latest assistant message of the main conversation.
+    main_model: Option<String>,
 }
 
 impl StreamMapper {
@@ -298,7 +300,17 @@ impl StreamMapper {
                     }
                 }
                 let message = value.get("message").unwrap_or(&Value::Null);
-                events.extend(self.message_usage(message));
+                // Lines of a subagent carry the tool_use id that spawned it.
+                let sidechain = str_field(&value, "parent_tool_use_id").is_some();
+                if !sidechain && let Some(model) = str_field(message, "model") {
+                    self.main_model = Some(model.to_string());
+                }
+                events.extend(self.message_usage(message).map(|mut event| {
+                    if let AgentEvent::Usage { off_context, .. } = &mut event {
+                        *off_context = sidechain;
+                    }
+                    event
+                }));
                 events
             }
             Some("user") => {
@@ -315,7 +327,18 @@ impl StreamMapper {
                 }
                 events
             }
-            Some("result") => self.result_usage(&value),
+            Some("result") => {
+                let mut events = self.result_usage(&value);
+                events.extend(
+                    context_window(&value, self.main_model.as_deref()).map(|window| {
+                        AgentEvent::Context {
+                            tokens: None,
+                            window: Some(window),
+                        }
+                    }),
+                );
+                events
+            }
             // Plan limits of the account; feeds the usage bar even for isolated sessions.
             Some("rate_limit_event") => {
                 crate::usage::record_claude_rate_limit(&value);
@@ -351,8 +374,35 @@ impl StreamMapper {
         if tokens.is_none() && cost.is_none() {
             return Vec::new();
         }
-        vec![usage_event(tokens.unwrap_or_default(), cost)]
+        let mut event = usage_event(tokens.unwrap_or_default(), cost);
+        // A turn total is not the size of any prompt.
+        if let AgentEvent::Usage { off_context, .. } = &mut event {
+            *off_context = true;
+        }
+        vec![event]
     }
+}
+
+/// `contextWindow` of the main model in a `result` line. With several models
+/// (subagents) only the entry matching `model` counts.
+fn context_window(value: &Value, model: Option<&str>) -> Option<u64> {
+    let models = value
+        .get("modelUsage")
+        .or_else(|| value.get("model_usage_since_last_result"))?
+        .as_object()?;
+    let entry = models
+        .iter()
+        .find(|(key, entry)| {
+            model
+                .is_some_and(|m| key.as_str() == m || str_field(entry, "canonicalModel") == Some(m))
+        })
+        .map(|(_, entry)| entry)
+        .or_else(|| {
+            (models.len() == 1)
+                .then(|| models.values().next())
+                .flatten()
+        })?;
+    entry.get("contextWindow").and_then(Value::as_u64)
 }
 
 /// Returns the session id carried by a `system/init` or `result` line.
@@ -494,6 +544,7 @@ fn usage_event(totals: Totals, cost_usd: Option<f64>) -> AgentEvent {
         cache_read_tokens: totals.cache_read,
         cache_creation_tokens: totals.cache_creation,
         cost_usd,
+        off_context: false,
     }
 }
 
@@ -658,6 +709,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cost_usd: None,
+            off_context: false,
         }
     }
 
@@ -787,6 +839,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_creation_tokens: 41978,
                 cost_usd: Some(0.16),
+                off_context: true,
             }]
         );
     }
@@ -873,8 +926,34 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
                 cost_usd: Some(0.16),
+                off_context: true,
             }]
         );
+    }
+
+    #[test]
+    fn subagent_usage_counts_for_totals_but_not_for_context() {
+        const SIDE: &str = r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"id":"msg_s","model":"claude-haiku-4-5","content":[],"usage":{"input_tokens":9,"cache_read_input_tokens":90,"output_tokens":1}}}"#;
+        let events = map_line(SIDE);
+        assert_eq!(usage_sum(&events), (9, 1));
+        assert_eq!(events.iter().find_map(crate::autoclear::context_of), None);
+    }
+
+    #[test]
+    fn result_reports_the_window_of_the_main_model() {
+        const MAIN: &str = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m","model":"claude-sonnet-5-5","content":[]}}"#;
+        const END: &str = r#"{"type":"result","modelUsage":{"claude-haiku-4-5":{"contextWindow":200000},"claude-sonnet-5-5":{"contextWindow":1000000}}}"#;
+        let mut mapper = StreamMapper::default();
+        mapper.map_line(MAIN);
+        assert_eq!(
+            mapper.map_line(END),
+            vec![AgentEvent::Context {
+                tokens: None,
+                window: Some(1_000_000),
+            }]
+        );
+        // Unknown main model among several: no guess.
+        assert!(StreamMapper::default().map_line(END).is_empty());
     }
 
     #[test]
@@ -890,6 +969,7 @@ mod tests {
                     cache_read_tokens: 100,
                     cache_creation_tokens: 20,
                     cost_usd: None,
+                    off_context: false,
                 },
             ]
         );
@@ -1031,6 +1111,7 @@ mod tests {
                 cache_read_tokens: 19070,
                 cache_creation_tokens: 34265,
                 cost_usd: None,
+                off_context: false,
             }]
         );
     }
