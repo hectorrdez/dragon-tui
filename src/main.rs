@@ -6,6 +6,7 @@ mod autoclear;
 mod blocks;
 mod chat_filter;
 mod chat_polish;
+mod commands;
 mod completion;
 mod config;
 mod confirm;

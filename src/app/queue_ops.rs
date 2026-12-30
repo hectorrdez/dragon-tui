@@ -276,7 +276,11 @@ impl App {
             .is_some_and(|ui| ui.focused)
     }
 
-    fn with_queue_ui<R>(&mut self, id: &str, f: impl FnOnce(&mut QueueUi, &mut Self) -> R) -> R {
+    pub(super) fn with_queue_ui<R>(
+        &mut self,
+        id: &str,
+        f: impl FnOnce(&mut QueueUi, &mut Self) -> R,
+    ) -> R {
         let mut ui = self.queue_uis.remove(id).unwrap_or_default();
         let out = f(&mut ui, self);
         self.queue_uis.insert(id.to_string(), ui);

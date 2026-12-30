@@ -10,6 +10,7 @@ use crate::actions::{self, Action, Launcher, SavePrompt, SaveResult};
 use crate::agent::event::AgentEvent;
 use crate::blocks::{self, Block, BlockState, HitTarget};
 use crate::chat_polish::spinner_frame;
+use crate::commands::{self, CommandAction};
 use crate::completion;
 use crate::config::AppConfig;
 use crate::enrage::EnrageState;
@@ -1893,9 +1894,25 @@ impl App {
             MenuKind::Skills => {
                 let (agent, cwd) = self.skill_target();
                 let cached = self.skills.get(agent, &cwd);
-                let found =
-                    cached.map_or_else(Vec::new, |all| crate::skills::filter(all, &word.query));
-                let rows = crate::skills::skill_rows(crate::skills::prefix(agent)?, &found);
+                let skill_prefix = crate::skills::prefix(agent);
+                // Commands are TUI-wide, so only the chat box offers them; Enrage
+                // keeps the skills-only menu and stays closed for agents without one.
+                if field != MenuField::Chat && skill_prefix.is_none() {
+                    return None;
+                }
+                let mut rows = if field == MenuField::Chat {
+                    commands::menu_rows(&word.query)
+                } else {
+                    Vec::new()
+                };
+                if let Some(prefix) = skill_prefix {
+                    let found: Vec<&crate::skills::Skill> = cached
+                        .map_or_else(Vec::new, |all| crate::skills::filter(all, &word.query))
+                        .into_iter()
+                        .filter(|skill| !commands::is_command_name(&skill.name))
+                        .collect();
+                    rows.extend(crate::skills::skill_rows(prefix, &found));
+                }
                 ("Skills", "skills", cached.is_none(), rows)
             }
             MenuKind::Files => {
@@ -1959,6 +1976,13 @@ impl App {
             }
             KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL && count > 0 => {
                 self.menu_selected = (selected + count - 1) % count
+            }
+            // A bare `/new` is the command itself: Enter runs it instead of
+            // completing the menu row (Tab still completes).
+            KeyCode::Enter
+                if field == MenuField::Chat && commands::exact(self.input.as_str()).is_some() =>
+            {
+                return false;
             }
             KeyCode::Enter | KeyCode::Tab => {
                 let Some(insert) = view.rows.get(selected).map(|row| row.insert.clone()) else {
@@ -2245,6 +2269,16 @@ impl App {
         if self.input.as_str().trim().is_empty() {
             return;
         }
+        // TUI commands run before anything else: nothing is sent, stored or queued.
+        if let Some(action) = commands::exact(self.input.as_str()) {
+            self.input.clear();
+            // A queued message being edited stays as it was.
+            if let Some(id) = self.active.clone() {
+                self.with_queue_ui(&id, |ui, _| ui.cancel_edit());
+            }
+            self.run_command(action);
+            return;
+        }
         let Some(meta) = self
             .active
             .as_ref()
@@ -2262,6 +2296,13 @@ impl App {
         }
         let text = self.input.take();
         self.send_user_text(&meta, text);
+    }
+
+    /// Runs a TUI command typed in the chat box.
+    fn run_command(&mut self, action: CommandAction) {
+        match action {
+            CommandAction::NewConversation => self.dialog = Some(NewConversationDialog::new()),
+        }
     }
 
     /// Adds `text` to the chat of `meta` as a user message and hands it to its
@@ -3385,6 +3426,118 @@ mod tests {
         }
     }
 
+    /// App with one conversation of `agent` whose adapter records what it is sent.
+    fn recording_app(tag: &str, agent: &str) -> (App, Arc<std::sync::Mutex<Vec<String>>>, PathBuf) {
+        let root = temp_store_root(tag);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory = RecordingFactory {
+            events: Vec::new(),
+            sent: sent.clone(),
+        };
+        let mut app = App::with_hub(root.clone(), Hub::new(Arc::new(factory)));
+        app.add_conversation(SessionMeta {
+            id: "s1".into(),
+            title: "demo".into(),
+            agent: agent.into(),
+            model: String::new(),
+            cwd: root.to_string_lossy().into_owned(),
+            created_at: 1,
+        });
+        app.skills = crate::skills::SkillCache::with_home(None);
+        (app, sent, root)
+    }
+
+    #[test]
+    fn new_command_opens_dialog_and_nothing_reaches_the_agent() {
+        let (mut app, sent, root) = recording_app("cmd-new", "claude-code");
+        type_str(&mut app, "/new");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.dialog.is_some());
+        assert!(app.input.is_empty());
+        for _ in 0..20 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(app.messages.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_command_works_without_an_active_conversation() {
+        let mut app = App::with_store_root(temp_store_root("cmd-bare"));
+        type_str(&mut app, " /new ");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.dialog.is_some());
+        assert!(app.notice.is_none(), "no 'sin conversacion' notice");
+    }
+
+    #[test]
+    fn new_with_arguments_or_longer_name_is_sent_as_text() {
+        for text in ["/new x", "/newfoo"] {
+            let (mut app, sent, root) = recording_app("cmd-text", "claude-code");
+            type_str(&mut app, text);
+            app.on_key(key(KeyCode::Enter));
+            assert!(app.dialog.is_none(), "{text} is not the command");
+            tick_until(&mut app, |_| !sent.lock().unwrap().is_empty());
+            assert_eq!(*sent.lock().unwrap(), vec![text.to_string()]);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn cancelling_new_dialog_returns_to_empty_chat_input() {
+        let (mut app, sent, root) = recording_app("cmd-cancel", "claude-code");
+        type_str(&mut app, "/new");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.dialog.is_some());
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.dialog.is_none());
+        assert!(app.input.is_empty());
+        assert_eq!(app.focus, Focus::Chat);
+        assert!(sent.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn slash_menu_lists_new_for_any_agent_and_skill_named_new_is_hidden() {
+        let root = temp_store_root("cmd-menu");
+        for name in ["new", "deploy"] {
+            let dir = root.join(".claude/skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: skill {name}\n---\n"),
+            )
+            .unwrap();
+        }
+        let mut app = live_app(&root, vec![], None);
+        app.conversations[0].agent = "claude-code".into();
+        app.conversations[0].cwd = root.to_string_lossy().into_owned();
+        app.skills = crate::skills::SkillCache::with_home(None);
+        type_str(&mut app, "/");
+        // Commands show even before the skills have loaded.
+        let first = app.menu_view(MenuField::Chat).unwrap().rows[0].clone();
+        assert_eq!((first.label.as_str(), first.tag.as_str()), ("/new", "tui"));
+        tick_until(&mut app, |a| {
+            a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
+        });
+        let rows = app.menu_view(MenuField::Chat).unwrap().rows;
+        assert_eq!(rows.iter().filter(|r| r.label == "/new").count(), 1);
+        assert!(rows.iter().any(|r| r.label == "/deploy"));
+        assert!(
+            rows.iter().all(|r| r.label != "/new" || r.tag == "tui"),
+            "the skill named new is hidden"
+        );
+
+        // Codex has `$` for skills, but the command is still listed.
+        app.conversations[0].agent = "codex".into();
+        app.input.set("/ne");
+        let codex = app.menu_view(MenuField::Chat).unwrap();
+        assert_eq!(codex.rows[0].label, "/new");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn skill_menu_filters_inserts_and_dismisses() {
         let root = temp_store_root("skills-menu");
@@ -3466,8 +3619,10 @@ mod tests {
             a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
         });
         let menu = app.menu_view(MenuField::Chat).unwrap();
-        assert!(menu.rows[0].label.starts_with('/'));
-        assert_eq!(menu.rows[0].label, "/deploy");
+        // The TUI command comes first, the skill after it.
+        assert_eq!(menu.rows[0].label, "/new");
+        assert_eq!(menu.rows[1].label, "/deploy");
+        app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.input.as_str(), "/deploy ");
         let _ = std::fs::remove_dir_all(root);
@@ -3485,6 +3640,7 @@ mod tests {
         tick_until(&mut app, |a| {
             a.menu_view(MenuField::Chat).is_some_and(|m| !m.loading)
         });
+        app.on_key(key(KeyCode::Down)); // past /new
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.input.as_str(), "$deploy ");
         let _ = std::fs::remove_dir_all(root);
